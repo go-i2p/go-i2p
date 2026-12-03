@@ -9,7 +9,7 @@ require (
 	github.com/go-i2p/common v0.1.70002-0.20261119215643-04ce16da67a0
 	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
 	github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928
-	github.com/go-i2p/go-noise v0.1.70002-0.20261202052418-4867a2baa770
+	github.com/go-i2p/go-noise v0.1.70002-0.20261203060939-d7e4f6e3f222
 	github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07
 	github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991
 	github.com/go-i2p/i2ptui v0.1.70001
