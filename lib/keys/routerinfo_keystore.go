@@ -13,6 +13,7 @@ import (
 	"github.com/go-i2p/logger"
 
 	"github.com/go-i2p/common/certificate"
+	"github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/key_certificate"
 	"github.com/go-i2p/common/keys_and_cert"
 	"github.com/go-i2p/common/router_address"
@@ -58,6 +59,24 @@ type RouterInfoKeystore struct {
 	// not be a plain unguarded field.
 	cachedPadding []byte
 	paddingMutex  sync.RWMutex
+	// identHashCache caches the router identity hash (SHA256 of the
+	// RouterIdentity). The identity hash depends only on the identity keypair
+	// and certificate — not on transport addresses, caps, or netId — so it is
+	// stable for the lifetime of the identity. Caching it lets the periodic
+	// getOurRouterHash path return the value without reconstructing a throwaway
+	// RouterInfo (and recomputing an unchanged hash) on every tick. The cache is
+	// keyed by an identity fingerprint and is invalidated automatically if the
+	// identity keys change (identity rotation). identHashMutex guards it.
+	identHashCache *identityHashCache
+	identHashMutex sync.RWMutex
+}
+
+// identityHashCache holds a computed identity hash alongside the identity
+// fingerprint it was derived from. A cache entry is valid only while the
+// current identity fingerprint matches the stored one.
+type identityHashCache struct {
+	fingerprint string
+	hash        data.Hash
 }
 
 // Ensure RouterInfoKeystore implements KeyStore interface at compile time
@@ -509,6 +528,92 @@ func (ks *RouterInfoKeystore) ConstructRouterInfo(addresses []*router_address.Ro
 
 	log.WithField("at", "ConstructRouterInfo").Debug("step 5/5: construction complete")
 	return ri, nil
+}
+
+// IdentHash returns the router's identity hash: SHA256 of the RouterIdentity.
+// This is the hash peers use to look the router up in the NetDB, and it is the
+// same value as RouterInfo.IdentHash() for any RouterInfo this keystore
+// constructs.
+//
+// The identity hash depends only on the identity keypair and certificate — not
+// on transport addresses, caps, or netId — so it is stable for the lifetime of
+// the identity. The result is cached and recomputed only when the identity
+// fingerprint changes (i.e. on identity rotation), so callers on a periodic
+// cadence (e.g. the router's getOurRouterHash) do not reconstruct a throwaway
+// RouterInfo or re-hash an unchanged identity on every tick.
+//
+// This is the single source of truth for the local identity hash; it never
+// produces a RouterInfo and therefore never carries default caps/netId.
+//
+// See also [RouterInfoKeystore.ConstructRouterInfo].
+func (ks *RouterInfoKeystore) IdentHash() (data.Hash, error) {
+	fingerprint, err := ks.identityFingerprint()
+	if err != nil {
+		return data.Hash{}, err
+	}
+
+	// Fast path: cached hash for the current identity.
+	ks.identHashMutex.RLock()
+	if c := ks.identHashCache; c != nil && c.fingerprint == fingerprint {
+		hash := c.hash
+		ks.identHashMutex.RUnlock()
+		return hash, nil
+	}
+	ks.identHashMutex.RUnlock()
+
+	// Slow path: compute the identity hash and populate the cache. We build the
+	// RouterIdentity (which uses the cached, stable padding) and hash it
+	// directly, without assembling or signing a full RouterInfo.
+	ks.identHashMutex.Lock()
+	defer ks.identHashMutex.Unlock()
+	// Re-check under the write lock in case another goroutine populated the
+	// cache for this fingerprint while we were waiting.
+	if c := ks.identHashCache; c != nil && c.fingerprint == fingerprint {
+		return c.hash, nil
+	}
+
+	publicKey, _, err := ks.validateAndGetKeys()
+	if err != nil {
+		return data.Hash{}, ks.logAndWrapError(err, "Failed to validate and get keys for identity hash")
+	}
+	cert, err := ks.createEd25519Certificate()
+	if err != nil {
+		return data.Hash{}, ks.logAndWrapError(err, "Failed to create certificate for identity hash")
+	}
+	routerIdentity, err := ks.buildRouterIdentity(publicKey, cert)
+	if err != nil {
+		return data.Hash{}, ks.logAndWrapError(err, "Failed to build router identity for identity hash")
+	}
+	identityBytes, err := routerIdentity.Bytes()
+	if err != nil {
+		return data.Hash{}, ks.logAndWrapError(err, "Failed to serialize router identity for identity hash")
+	}
+	hash := data.HashData(identityBytes)
+
+	ks.identHashCache = &identityHashCache{fingerprint: fingerprint, hash: hash}
+	log.WithFields(map[string]interface{}{
+		"at":               "IdentHash",
+		"hash":             hash.String(),
+		"reason":           "identity hash computed and cached; will be reused until identity keys change",
+		"address_agnostic": true,
+	}).Debug("Router identity hash computed from identity keys (cached)")
+	return hash, nil
+}
+
+// identityFingerprint returns a stable string that changes whenever the
+// router's identity keypair changes. It is used to detect when the cached
+// identity hash must be invalidated. The certificate type and padding are
+// already deterministic / cached, so the signing and encryption public keys
+// fully determine the identity.
+func (ks *RouterInfoKeystore) identityFingerprint() (string, error) {
+	publicKey, _, err := ks.validateAndGetKeys()
+	if err != nil {
+		return "", oops.Wrapf(err, "failed to get signing public key for identity fingerprint")
+	}
+	if ks.encryptionPubKey == nil {
+		return "", oops.Errorf("encryption public key not initialized")
+	}
+	return string(publicKey.Bytes()) + "\x00" + string(ks.encryptionPubKey.Bytes()), nil
 }
 
 // logConstructionStart logs the start of RouterInfo construction.

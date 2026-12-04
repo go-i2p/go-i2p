@@ -530,6 +530,96 @@ func TestX25519KeyGeneration_Uniqueness(t *testing.T) {
 }
 
 // =============================================================================
+// Identity hash cache (N3)
+// =============================================================================
+
+// TestIdentHash_MatchesConstructedRI verifies the cached keystore IdentHash is
+// byte-for-byte equal to RouterInfo.IdentHash() for a RouterInfo this keystore
+// constructs, so caching never changes the value peers look us up by.
+func TestIdentHash_MatchesConstructedRI(t *testing.T) {
+	ks, err := NewRouterInfoKeystore(t.TempDir(), "identhash-test")
+	if err != nil {
+		t.Fatalf("NewRouterInfoKeystore: %v", err)
+	}
+
+	cached, err := ks.IdentHash()
+	if err != nil {
+		t.Fatalf("IdentHash: %v", err)
+	}
+
+	// Construct with default opts (the throwaway path N3 removed) and with
+	// configured-style opts; the identity hash must be identical to the cache
+	// in both cases — it is address/caps/netId agnostic.
+	for _, opts := range [][]RouterInfoOptions{
+		nil,
+		{{BandwidthTier: "P", NetID: "5", Reachable: true}},
+	} {
+		ri, err := ks.ConstructRouterInfo(nil, opts...)
+		if err != nil {
+			t.Fatalf("ConstructRouterInfo: %v", err)
+		}
+		riHash, err := ri.IdentHash()
+		if err != nil {
+			t.Fatalf("ri.IdentHash: %v", err)
+		}
+		if cached != riHash {
+			t.Errorf("cached IdentHash %s != RouterInfo.IdentHash %s", cached.String(), riHash.String())
+		}
+	}
+}
+
+// TestIdentHash_StableAndCached verifies repeated calls return the same value
+// and that the cache is reused (no error, no change) across many calls.
+func TestIdentHash_StableAndCached(t *testing.T) {
+	ks, err := NewRouterInfoKeystore(t.TempDir(), "identhash-stable")
+	if err != nil {
+		t.Fatalf("NewRouterInfoKeystore: %v", err)
+	}
+	first, err := ks.IdentHash()
+	if err != nil {
+		t.Fatalf("IdentHash: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		got, err := ks.IdentHash()
+		if err != nil {
+			t.Fatalf("IdentHash call %d: %v", i, err)
+		}
+		if got != first {
+			t.Fatalf("IdentHash changed on call %d: %s != %s", i, got.String(), first.String())
+		}
+	}
+}
+
+// TestIdentHash_InvalidatesOnKeyRotation verifies the cache is invalidated when
+// the identity keypair changes, so a rotated identity yields a fresh hash
+// rather than a stale cached one.
+func TestIdentHash_InvalidatesOnKeyRotation(t *testing.T) {
+	ks, err := NewRouterInfoKeystore(t.TempDir(), "identhash-rotate")
+	if err != nil {
+		t.Fatalf("NewRouterInfoKeystore: %v", err)
+	}
+	before, err := ks.IdentHash()
+	if err != nil {
+		t.Fatalf("IdentHash: %v", err)
+	}
+
+	// Simulate identity rotation by swapping the encryption keypair.
+	newPub, _, err := curve25519.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	ks.encryptionPubKey = newPub
+
+	after, err := ks.IdentHash()
+	if err != nil {
+		t.Fatalf("IdentHash after rotation: %v", err)
+	}
+	if before == after {
+		t.Fatal("IdentHash did not change after identity key rotation — cache not invalidated")
+	}
+}
+
+// =============================================================================
 // Security: CSPRNG and Entropy
 // =============================================================================
 

@@ -868,26 +868,29 @@ func (r *Router) wireGarlicSessionManager() {
 }
 
 // getOurRouterHash returns our router's identity hash.
+// The identity hash depends only on the identity keypair, so the keystore
+// caches it; this returns the cached value without reconstructing a RouterInfo.
 // Returns an error if the hash cannot be computed.
 func (r *Router) getOurRouterHash() (common.Hash, error) {
-	log.WithField("at", "getOurRouterHash").Debug("constructing RouterInfo to derive identity hash")
-	ri, err := r.keystore.ConstructRouterInfo(nil)
-	if err != nil {
-		return common.Hash{}, oops.Wrapf(err, "failed to construct RouterInfo")
-	}
-	log.WithField("at", "getOurRouterHash").Debug("RouterInfo constructed, computing IdentHash")
-
-	hash, err := ri.IdentHash()
-	if err != nil {
-		return common.Hash{}, oops.Wrapf(err, "failed to get IdentHash")
+	r.keystoreMux.RLock()
+	ks := r.keystore
+	r.keystoreMux.RUnlock()
+	if ks == nil {
+		return common.Hash{}, oops.Errorf("router keystore not available (router may be shutting down)")
 	}
 
-	// DIAGNOSTIC: Log the RouterInfo hash to compare with garlic session manager key
+	// The keystore caches the identity hash keyed by the identity fingerprint,
+	// so this is cheap on the periodic cadence and never builds a default-caps
+	// / netId-2 throwaway RouterInfo.
+	hash, err := ks.IdentHash()
+	if err != nil {
+		return common.Hash{}, oops.Wrapf(err, "failed to compute router identity hash")
+	}
+
 	log.WithFields(logger.Fields{
 		"at":               "getOurRouterHash",
-		"router_info_hash": hash.String()[:16],
-	}).Info("Router identity hash computed - peers will look us up with this hash")
+		"router_info_hash": logutil.HashPrefix(hash),
+	}).Debug("Router identity hash (cached) - peers will look us up with this hash")
 
-	log.WithField("at", "getOurRouterHash").Debug("identity hash computed successfully")
 	return hash, nil
 }
