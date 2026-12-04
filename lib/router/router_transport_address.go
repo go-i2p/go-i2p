@@ -11,9 +11,31 @@ import (
 	"github.com/go-i2p/crypto/types"
 	"github.com/go-i2p/go-i2p/lib/config"
 	"github.com/go-i2p/go-i2p/lib/keys"
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 )
+
+// localRouterInfoUpdater is implemented by both the NTCP2 and SSU2 transports
+// (UpdateLocalRouterInfo). It lets the router push a re-signed RouterInfo into
+// whichever transports exist without a per-type switch, keeping a single source
+// of truth for the local RI.
+type localRouterInfoUpdater interface {
+	UpdateLocalRouterInfo(ri router_info.RouterInfo)
+}
+
+// updateLocalRouterInfoOnTransports pushes the current RouterInfo into every
+// transport that accepts it. Each transport embeds this RouterInfo in its
+// handshake (NTCP2 msg3, SSU2 SessionConfirmed); if it keeps the copy from its
+// own build step it sends a stale, fewer-address RI and peers that read the
+// expected static key from the message's transport address reject the session.
+func updateLocalRouterInfoOnTransports(transports []transport.Transport, ri router_info.RouterInfo) {
+	for _, t := range transports {
+		if u, ok := t.(localRouterInfoUpdater); ok {
+			u.UpdateLocalRouterInfo(ri)
+		}
+	}
+}
 
 // resolveTransportPort returns a listen address string from transport config.
 // Returns ":0" if the configured port is 0 (OS assigns a random port).

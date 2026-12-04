@@ -18,7 +18,6 @@ import (
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/transport"
-	ntcp "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -299,7 +298,6 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 	ssu2Enabled := cfg.Transport != nil && cfg.Transport.SSU2Enabled
 
 	var transports []transport.Transport
-	var ntcp2Transport *ntcp.NTCP2Transport
 
 	if ntcp2Enabled {
 		log.WithField("at", "initializeTransports").Debug("building NTCP2 transport")
@@ -307,7 +305,6 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 		if err != nil {
 			return nil, err
 		}
-		ntcp2Transport = t
 		transports = append(transports, t)
 		log.WithField("at", "initializeTransports").Debug("NTCP2 transport built successfully")
 	} else {
@@ -320,12 +317,10 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 			log.WithError(err).Warn("SSU2 transport setup failed; continuing without SSU2")
 		} else {
 			transports = append(transports, ssu2Transport)
-			// Propagate the final dual-transport RI to NTCP2 so msg3 sends
-			// ri_addr_count=2 instead of the stale 1-address RI stored during
-			// buildNTCP2Transport. No-op when NTCP2 is disabled.
-			if ntcp2Transport != nil {
-				ntcp2Transport.UpdateLocalRouterInfo(*ri)
-			}
+			// Propagate the final dual-transport RI to both transports so NTCP2
+			// msg3 and SSU2 SessionConfirmed send ri_addr_count=2 instead of the
+			// stale 1-address RI each transport stored during its own build step.
+			updateLocalRouterInfoOnTransports(transports, *ri)
 		}
 	}
 
@@ -339,8 +334,9 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 	// Now that all transport addresses have been added, recompute the
 	// 'R' / 'U' capability flag based on whether any of those addresses
 	// carries a publishable host. If we end up upgrading caps to 'R',
-	// re-publish the corrected RI to NTCP2 so msg3 reflects it.
-	if err := recomputeReachabilityCaps(r, ri, ntcp2Transport); err != nil {
+	// re-publish the corrected RI to the transports so their handshakes
+	// reflect it.
+	if err := recomputeReachabilityCaps(r, ri, transports); err != nil {
 		log.WithError(err).Warn("failed to recompute reachability caps after transport setup")
 	}
 
@@ -354,7 +350,7 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 // have only caps-only / private-host transport addresses, which causes
 // peers to silently reject our RI and close the NTCP2 session right after
 // msg3 (manifests as 100% tunnel build expiry).
-func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, ntcp2Transport *ntcp.NTCP2Transport) error {
+func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, transports []transport.Transport) error {
 	addrs := ri.RouterAddresses()
 	wantReachable := hasReachableAddress(addrs)
 	currentCaps := ri.RouterCapabilities()
@@ -372,9 +368,7 @@ func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, ntcp2Trans
 		return oops.Wrapf(err, "rebuilding RouterInfo with Reachable=%v", wantReachable)
 	}
 	*ri = *rebuilt
-	if ntcp2Transport != nil {
-		ntcp2Transport.UpdateLocalRouterInfo(*ri)
-	}
+	updateLocalRouterInfoOnTransports(transports, *ri)
 	logAt("recomputeReachabilityCaps").WithFields(logger.Fields{
 		"old_caps":      string(currentCaps),
 		"new_caps":      string(ri.RouterCapabilities()),

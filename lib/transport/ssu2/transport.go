@@ -3,6 +3,7 @@ package ssu2
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	ssu2noise "github.com/go-i2p/go-noise/ssu2"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
+	"golang.org/x/crypto/curve25519"
 	"golang.org/x/time/rate"
 )
 
@@ -1178,6 +1180,112 @@ func (t *SSU2Transport) SetIdentity(ident router_info.RouterInfo) error {
 	// in-place update and are deliberately left running.
 	t.logger.WithField("address", t.Addr().String()).Info("SSU2 transport identity updated in place")
 	return nil
+}
+
+// UpdateLocalRouterInfo replaces the stored local RouterInfo with a re-signed
+// version that carries this transport's address, without touching anything else.
+// It is the SSU2 counterpart of [NTCP2Transport.UpdateLocalRouterInfo] and exists
+// because the RouterInfo the transport was constructed with is a snapshot: the
+// router adds each transport address to its RouterInfo and re-signs it as it
+// builds the transports in turn, so the copy handed to this constructor predates
+// any address added afterwards.
+//
+// That staleness is not cosmetic. [SSU2Transport.attachLocalRouterInfo] embeds
+// this RouterInfo in the SessionConfirmed message, and i2pd's
+// SSU2Session::ProcessSessionConfirmed takes the expected static key from the
+// SSU2 address of the RouterInfo *in that message*. A RouterInfo still holding
+// only the NTCP2 address has no SSU2 address to read, so i2pd logs "Wrong static
+// key in SessionConfirmed" and drops the session even though the Noise-authenticated
+// key is correct.
+//
+// Unlike [SSU2Transport.SetIdentity] this is a plain address/caps refresh: the
+// identity, the crypto keys, the listener, the intro key, the obfuscation config
+// and the NAT managers are all left exactly as they are, because none of them
+// change when a transport address is added to an already-published identity.
+//
+// The new RouterInfo's SSU2 `s=` must match the live static key; if it does not,
+// the update is rejected and the previous RouterInfo is kept, since every
+// subsequent outbound handshake would otherwise be closed by the peer.
+func (t *SSU2Transport) UpdateLocalRouterInfo(ri router_info.RouterInfo) {
+	cfg := t.config.Load()
+	if cfg == nil || cfg.SSU2Config == nil {
+		t.logger.Error("UpdateLocalRouterInfo: transport config is not initialized, keeping the current RouterInfo")
+		return
+	}
+
+	if err := verifyLocalRouterInfoMatchesStaticKey(ri, cfg.SSU2Config.StaticKey); err != nil {
+		t.logger.WithError(err).Error(
+			"UpdateLocalRouterInfo: new RouterInfo's SSU2 `s=` does not match the " +
+				"live static key — all subsequent outbound SSU2 handshakes will " +
+				"succeed cryptographically but be closed by remote peers (i2pd " +
+				"\"Wrong static key in SessionConfirmed\"). Investigate the call " +
+				"site that supplied this RouterInfo.",
+		)
+		return
+	}
+
+	t.identityMu.Lock()
+	prevCount := t.identity.RouterAddressCount()
+	t.identity = ri
+	t.identityMu.Unlock()
+
+	t.logger.WithFields(logger.Fields{
+		"prev_addr_count": prevCount,
+		"addr_count":      ri.RouterAddressCount(),
+	}).Debug("SSU2 local RouterInfo refreshed for SessionConfirmed")
+}
+
+// LocalRouterInfo returns the RouterInfo this transport sends in outbound
+// SessionConfirmed messages. It is the read side of [UpdateLocalRouterInfo] and
+// is exposed so callers (and tests) can confirm the transport holds the same
+// RouterInfo the router publishes and floods.
+func (t *SSU2Transport) LocalRouterInfo() router_info.RouterInfo {
+	t.identityMu.RLock()
+	defer t.identityMu.RUnlock()
+	return t.identity
+}
+
+// verifyLocalRouterInfoMatchesStaticKey derives the X25519 public key from the
+// transport's static private key and checks that at least one SSU2 RouterAddress
+// in localRI publishes that exact key as its "s=" option. This mirrors the check
+// i2pd performs on the RouterInfo carried in SessionConfirmed: it reads the
+// expected key from that message's SSU2 address, so a RouterInfo with no SSU2
+// address — or with a stale one — fails regardless of the handshake key.
+func verifyLocalRouterInfoMatchesStaticKey(localRI router_info.RouterInfo, staticPriv []byte) error {
+	if len(staticPriv) != staticKeySize {
+		return oops.Errorf("static key is %d bytes (want %d)", len(staticPriv), staticKeySize)
+	}
+	derivedPubKey, err := curve25519.X25519(staticPriv, curve25519.Basepoint)
+	if err != nil {
+		return oops.Wrapf(err, "failed to derive Curve25519 public key from static private key")
+	}
+
+	var publishedKeys [][]byte
+	var ssu2Count int
+	for _, addr := range localRI.RouterAddresses() {
+		if !isSSU2Transport(addr) {
+			continue
+		}
+		ssu2Count++
+		published, err := addr.StaticKey()
+		if err != nil {
+			continue
+		}
+		publishedKeys = append(publishedKeys, published[:])
+	}
+
+	for _, pubKey := range publishedKeys {
+		if subtle.ConstantTimeCompare(pubKey, derivedPubKey) == 1 {
+			return nil
+		}
+	}
+
+	return oops.
+		Code("STATIC_KEY_RI_MISMATCH").
+		With("derived_public_key_b64", encodeBase64(derivedPubKey)).
+		With("ssu2_address_count", ssu2Count).
+		Errorf("derived public key from live SSU2 static private key is not "+
+			"published as `s=` in any of %d SSU2 router addresses", ssu2Count)
 }
 
 // GetSession obtains a transport session with a router given its RouterInfo.

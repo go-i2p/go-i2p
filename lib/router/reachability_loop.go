@@ -7,7 +7,6 @@ import (
 
 	"github.com/go-i2p/common/router_address"
 	"github.com/go-i2p/common/router_info"
-	ntcp2 "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
 	"github.com/go-i2p/logger"
 )
 
@@ -117,7 +116,7 @@ func (r *Router) handleAddressLoss(ext, prev string, lastPublished *atomic.Value
 	if r.publisher != nil {
 		r.publisher.PublishOurRouterInfo()
 	}
-	r.refreshNTCP2LocalRouterInfo()
+	r.refreshTransportLocalRouterInfo()
 	lastPublished.Store(ext)
 	*lastResignAt = time.Now()
 	return true
@@ -158,39 +157,36 @@ func (r *Router) republishWithNewAddress(ext, prev string, lastPublished *atomic
 	// this, the NTCP2 transport keeps shipping the stale handshake-time
 	// RouterInfo to peers and they will not learn we became reachable until
 	// our floodfill publication propagates back to them.
-	r.refreshNTCP2LocalRouterInfo()
+	r.refreshTransportLocalRouterInfo()
 
 	lastPublished.Store(ext)
 	*lastResignAt = time.Now()
 }
 
-// refreshNTCP2LocalRouterInfo asks the routerInfoProvider for a fresh
+// refreshTransportLocalRouterInfo asks the routerInfoProvider for a fresh
 // RouterInfo (with caps recomputed from current transport addresses) and
-// pushes it into the NTCP2 transport for use as the msg3 payload.
+// pushes it into every transport for use as its handshake RouterInfo payload
+// (NTCP2 msg3, SSU2 SessionConfirmed).
 // Best-effort: silently no-ops when any required component is unavailable.
-func (r *Router) refreshNTCP2LocalRouterInfo() {
+func (r *Router) refreshTransportLocalRouterInfo() {
 	if r.routerInfoProv == nil {
 		return
 	}
 	ri, err := r.routerInfoProv.GetRouterInfo()
 	if err != nil || ri == nil {
-		log.WithError(err).Debug("could not refresh NTCP2 local RouterInfo")
+		log.WithError(err).Debug("could not refresh transport local RouterInfo")
 		return
 	}
 	muxer := r.transports.Load()
 	if muxer == nil {
 		return
 	}
-	for _, t := range muxer.GetTransports() {
-		if nt, ok := t.(*ntcp2.NTCP2Transport); ok {
-			nt.UpdateLocalRouterInfo(*ri)
-			log.WithFields(logger.Fields{
-				"at":   "refreshNTCP2LocalRouterInfo",
-				"caps": ri.RouterCapabilities(),
-			}).Info("NTCP2 local RouterInfo refreshed for msg3")
-			return
-		}
-	}
+	transports := muxer.GetTransports()
+	updateLocalRouterInfoOnTransports(transports, *ri)
+	log.WithFields(logger.Fields{
+		"at":   "refreshTransportLocalRouterInfo",
+		"caps": ri.RouterCapabilities(),
+	}).Info("transport local RouterInfo refreshed for handshake payloads")
 }
 
 // collectBestExternalAddr returns the best confirmed external address from

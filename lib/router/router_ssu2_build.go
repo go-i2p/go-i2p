@@ -133,5 +133,14 @@ func publishSSU2Address(r *Router, ri *router_info.RouterInfo, ssu2Transport *ss
 		log.WithError(err).Error("Failed to re-sign RouterInfo after adding SSU2 address")
 		return err
 	}
+	// Push the re-signed RouterInfo back into the SSU2 transport, exactly as
+	// publishNTCP2Address does for NTCP2. The transport holds the copy it was
+	// constructed with, which predates this address, and it embeds that copy in
+	// every outbound SessionConfirmed. i2pd reads the expected static key from
+	// the SSU2 address of the RouterInfo in that message, so a RouterInfo still
+	// holding only the NTCP2 address makes i2pd log "Wrong static key in
+	// SessionConfirmed" and drop the session.
+	ssu2Transport.UpdateLocalRouterInfo(*ri)
+	log.WithField("at", "buildSSU2Transport").Debug("RouterInfo re-signed with SSU2 address and pushed to transport")
 	return nil
 }
