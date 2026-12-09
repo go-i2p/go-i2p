@@ -90,7 +90,7 @@ retract (
 // commented for local co-development; CI and published builds resolve the
 // require line (the replace directory does not exist in CI, so an active
 // replace there fails the build — Phase-0 hygiene).
-//replace github.com/go-i2p/go-noise => ../go-noise
+replace github.com/go-i2p/go-noise => ../go-noise
 
 // github.com/go-i2p/noise is developed alongside this repo, like the sibling
 // modules replaced below. The require line above records the published version
