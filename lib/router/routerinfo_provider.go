@@ -73,7 +73,14 @@ func (p *routerInfoProvider) GetRouterInfo() (*router_info.RouterInfo, error) {
 	// address actually carries a publishable network endpoint (host:port).
 	// Caps-only addresses (s + i + caps="4" / "6", no host) signify that
 	// we are firewalled/unintroduced and should advertise 'U' (unreachable).
-	opts.Reachable = !hidden && hasReachableAddress(addresses)
+	//
+	// The operator-configured router.external_address is an explicit assertion
+	// that the router is reachable at that address (e.g. a Docker container
+	// behind a published port). When it is set and valid, treat the router as
+	// reachable regardless of whether the published host is publicly routable,
+	// so we advertise 'R' instead of 'U'. Otherwise peers' tunnel peer-selector
+	// rejects us for a caps 'U' even though the RI carries a real host:port.
+	opts.Reachable = !hidden && (p.externalAddressConfigured() || hasReachableAddress(addresses))
 
 	ri, err := ks.ConstructRouterInfo(addresses, opts)
 	if err != nil {
@@ -247,4 +254,18 @@ func isPubliclyReachableRouterAddress(addr *router_address.RouterAddress) bool {
 // publication all agree on what "publicly reachable" means.
 func isPubliclyRoutableHost(host string) bool {
 	return nat.IsPubliclyRoutableHost(host)
+}
+
+// externalAddressConfigured reports whether the operator set a valid
+// router.external_address. When true, the operator is asserting the router is
+// reachable at that address, so the RouterInfo should advertise 'R' even if the
+// published host is a private (e.g. Docker bridge) IP. Uses the same IP-literal
+// validation as the reachability loop and the NTCP2/SSU2 transports.
+func (p *routerInfoProvider) externalAddressConfigured() bool {
+	cfg := p.routerConfig()
+	if cfg == nil {
+		return false
+	}
+	_, _, ok := parseExternalOverrideHost(cfg.ExternalAddress)
+	return ok
 }

@@ -2,6 +2,8 @@ package router
 
 import (
 	"fmt"
+	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -191,6 +193,13 @@ func (r *Router) refreshTransportLocalRouterInfo() {
 
 // collectBestExternalAddr returns the best confirmed external address from
 // available evidence sources, in priority order:
+// 0. Operator-configured router.external_address. When set, the operator is
+// asserting they know the reachable address (e.g. a Docker container with a
+// published port on a public host), so it is authoritative and bypasses the
+// public-routability gate. Without this, a router whose published transport
+// host is a private bridge IP would have every auto-detection source below
+// return "", the loop would treat the address as "lost", and it would
+// republish a caps-only RouterInfo (caps 'U') that peers reject for tunnels.
 // 1. SSU2 PeerTest / NAT-PMP confirmed address (cached in natStateCache)
 // 2. NTCP2 published host:port from the current RouterInfo addresses
 // (BUG-2 fix: NTCP2-only routers were always returning "" here)
@@ -201,6 +210,11 @@ func (r *Router) refreshTransportLocalRouterInfo() {
 // misclassified as FIREWALLED.
 // Returns "" when no evidence is available.
 func (r *Router) collectBestExternalAddr() string {
+	// 0. Operator override is authoritative when configured and valid.
+	if addr := r.configuredExternalAddr(); addr != "" {
+		return addr
+	}
+
 	// 1. SSU2 PeerTest / NAT-PMP is the highest-quality source.
 	if addr := r.getSSU2ExternalAddr(); addr != "" {
 		return addr
@@ -214,6 +228,44 @@ func (r *Router) collectBestExternalAddr() string {
 
 	// 3. Final fallback: locally-detected public IPv4 (directly reachable).
 	return r.directPublicExternalAddr()
+}
+
+// configuredExternalAddr returns the operator-configured router.external_address
+// normalized to "host" or "host:port", or "" when unset or not a valid IP
+// literal. It mirrors the validation the NTCP2/SSU2 transports apply when
+// publishing the override, so the reachability loop and the published RouterInfo
+// agree on whether the override is usable.
+func (r *Router) configuredExternalAddr() string {
+	if r.cfg == nil {
+		return ""
+	}
+	host, port, ok := parseExternalOverrideHost(r.cfg.ExternalAddress)
+	if !ok {
+		return ""
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+// parseExternalOverrideHost parses an operator external-address override into a
+// host IP literal and an optional port. Accepts "ip", "ip:port", and bracketed
+// IPv6 "[ip]:port". Returns ok=false when the host component is not a valid IP.
+func parseExternalOverrideHost(override string) (host, port string, ok bool) {
+	override = strings.TrimSpace(override)
+	if override == "" {
+		return "", "", false
+	}
+	h := override
+	if h2, p, err := net.SplitHostPort(override); err == nil {
+		h, port = h2, p
+	}
+	ip := net.ParseIP(strings.TrimSpace(h))
+	if ip == nil {
+		return "", "", false
+	}
+	return ip.String(), port, true
 }
 
 // directPublicExternalAddr returns the locally-determined public IPv4

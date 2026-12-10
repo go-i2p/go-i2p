@@ -327,6 +327,79 @@ func TestRouterInfoProvider_CongestionFlagTransitions(t *testing.T) {
 	}
 }
 
+// TestRouterInfoProvider_ExternalAddressForcesReachable verifies that when the
+// operator configures router.external_address, the RouterInfo advertises 'R'
+// (reachable) even though the published host is a private (e.g. Docker bridge)
+// IP that the public-routability policy would otherwise reject as 'U'. This is
+// the N5 fix: peers' tunnel peer-selector rejects caps 'U', so a router that
+// knows its reachable address must advertise 'R'.
+func TestRouterInfoProvider_ExternalAddressForcesReachable(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.RouterConfig{
+		WorkingDir:      tempDir,
+		ExternalAddress: "172.28.0.6", // private bridge IP, operator-asserted reachable
+	}
+	router, err := FromConfig(cfg)
+	require.NoError(t, err)
+	require.NoError(t, initializeRouterKeystore(router, cfg))
+	provider := newRouterInfoProvider(router)
+
+	ri, err := provider.GetRouterInfo()
+	require.NoError(t, err)
+	require.NotNil(t, ri)
+
+	caps := ri.RouterCapabilities()
+	assert.Contains(t, caps, "R", "configured external_address must advertise reachable 'R'")
+	assert.NotContains(t, caps, "U", "configured external_address must not advertise unreachable 'U'")
+}
+
+// TestRouterInfoProvider_ExternalAddressInvalidKeepsUnreachable verifies that an
+// invalid (non-IP) external_address does NOT force 'R'; the router falls back to
+// the normal public-routability decision and stays 'U' with no publishable host.
+func TestRouterInfoProvider_ExternalAddressInvalidKeepsUnreachable(t *testing.T) {
+	tempDir := t.TempDir()
+	cfg := &config.RouterConfig{
+		WorkingDir:      tempDir,
+		ExternalAddress: "not-an-ip",
+	}
+	router, err := FromConfig(cfg)
+	require.NoError(t, err)
+	require.NoError(t, initializeRouterKeystore(router, cfg))
+	provider := newRouterInfoProvider(router)
+
+	ri, err := provider.GetRouterInfo()
+	require.NoError(t, err)
+	require.NotNil(t, ri)
+
+	caps := ri.RouterCapabilities()
+	assert.Contains(t, caps, "U", "invalid external_address must not force reachable; stays 'U'")
+}
+
+// TestExternalAddressConfigured verifies the provider's external-address
+// validation matches the IP-literal rules used by the transports.
+func TestExternalAddressConfigured(t *testing.T) {
+	tests := []struct {
+		name      string
+		override  string
+		want      bool
+	}{
+		{name: "empty", override: "", want: false},
+		{name: "private ipv4", override: "172.28.0.6", want: true},
+		{name: "public ipv4", override: "8.8.8.8", want: true},
+		{name: "ipv4 with port", override: "172.28.0.6:8080", want: true},
+		{name: "ipv6", override: "2001:4860:4860::8888", want: true},
+		{name: "bracketed ipv6 with port", override: "[2001:db8::1]:8080", want: true},
+		{name: "hostname", override: "example.com", want: false},
+		{name: "garbage", override: "172.28.0.999", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &routerInfoProvider{router: &Router{cfg: &config.RouterConfig{ExternalAddress: tt.override}}}
+			assert.Equal(t, tt.want, p.externalAddressConfigured())
+		})
+	}
+}
+
 // TestIsPubliclyRoutableHost verifies the policy that decides whether a host address
 // is publicly routable, which controls what the router advertises in its RouterInfo.
 func TestIsPubliclyRoutableHost(t *testing.T) {
