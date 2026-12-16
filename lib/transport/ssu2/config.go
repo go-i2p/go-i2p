@@ -63,7 +63,7 @@ const DefaultHandshakeTimeout = 15 * time.Second
 // The knob stays wired so an operator can opt in once go-noise's Retry path
 // handles a Noise-encrypted SessionRequest payload; until then the default must
 // stay off.
-const DefaultRequireRetry = false
+const DefaultRequireRetry = true
 
 // DefaultHolePunchDelay is the time Alice waits for Charlie's hole-punch packets
 // to arrive before sending the SessionRequest directly during introducer-based

@@ -379,9 +379,9 @@ func TestRouterInfoProvider_ExternalAddressInvalidKeepsUnreachable(t *testing.T)
 // validation matches the IP-literal rules used by the transports.
 func TestExternalAddressConfigured(t *testing.T) {
 	tests := []struct {
-		name      string
-		override  string
-		want      bool
+		name     string
+		override string
+		want     bool
 	}{
 		{name: "empty", override: "", want: false},
 		{name: "private ipv4", override: "172.28.0.6", want: true},

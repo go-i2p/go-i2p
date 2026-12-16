@@ -623,7 +623,7 @@ func buildTransportDefaults() TransportDefaults {
 		SSU2MaxConnections:         0,
 		SSU2MaxInflightHandshakes:  0,
 		SSU2MaxHandshakesPerSource: 0,
-		SSU2RequireRetry:           false,
+		SSU2RequireRetry:           true,
 		ConnectionTimeout:          DefaultTransportConnectionTimeout,
 		IdleTimeout:                DefaultTransportIdleTimeout,
 		MaxMessageSize:             DefaultTransportMaxMessageSizeBytes, // 32 KiB

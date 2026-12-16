@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	gontcp2 "github.com/go-i2p/go-noise/ntcp2"
 	transportpkg "github.com/go-i2p/go-i2p/lib/transport"
+	gontcp2 "github.com/go-i2p/go-noise/ntcp2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
