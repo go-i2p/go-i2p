@@ -66,10 +66,9 @@ func NewServer(cfg *config.I2PControlConfig, stats RouterStatsProvider) (*Server
 
 // validateServerConfig checks that required server configuration parameters are valid.
 // Returns an error if config is nil, stats is nil, or password is empty.
-// It additionally refuses to start when (a) the password is the well-known
-// default, or (b) the bind address resolves to a non-loopback interface while
-// the insecure defaults (default password or plaintext HTTP) are in effect and
-// no explicit opt-in has been granted.
+// The well-known default password is acceptable on a loopback bind; the
+// insecure-defaults refusals (default password or plaintext HTTP) are scoped to
+// non-loopback binds by validateBindPolicy, which this function delegates to.
 func validateServerConfig(cfg *config.I2PControlConfig, stats RouterStatsProvider) error {
 	if cfg == nil {
 		return oops.Errorf("i2pcontrol: config cannot be nil")
@@ -80,13 +79,9 @@ func validateServerConfig(cfg *config.I2PControlConfig, stats RouterStatsProvide
 	if cfg.Password == "" {
 		return oops.Errorf("i2pcontrol: password cannot be empty")
 	}
-	// The well-known default password is refused unless the operator explicitly
-	// opts back in via allow_default_password_non_loopback (legacy-compatibility
-	// escape hatch). validateBindPolicy still applies its own non-loopback
-	// checks below.
-	if cfg.Password == defaultI2PControlPassword && !cfg.AllowDefaultPasswordNonLoopback {
-		return oops.Errorf("i2pcontrol: password is the well-known default; set a non-default password or set allow_default_password_non_loopback=true")
-	}
+	// The default password is only refused on non-loopback binds (handled by
+	// validateBindPolicy). On a loopback bind it is the safe, documented default
+	// and the router should start.
 	return validateBindPolicy(cfg)
 }
 

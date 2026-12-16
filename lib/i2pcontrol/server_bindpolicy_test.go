@@ -91,7 +91,7 @@ func TestValidateServerConfig_RejectsNonLoopbackPlaintext(t *testing.T) {
 		}
 	})
 
-	t.Run("default_password_rejected", func(t *testing.T) {
+	t.Run("loopback_default_password_allowed", func(t *testing.T) {
 		cfg := &config.I2PControlConfig{
 			Enabled:         true,
 			Address:         "localhost:7650",
@@ -99,12 +99,8 @@ func TestValidateServerConfig_RejectsNonLoopbackPlaintext(t *testing.T) {
 			UseHTTPS:        false,
 			TokenExpiration: 10 * time.Minute,
 		}
-		_, err := NewServer(cfg, stats)
-		if err == nil {
-			t.Fatal("expected error for default password")
-		}
-		if !strings.Contains(err.Error(), "default") {
-			t.Fatalf("expected error to mention default password, got %q", err.Error())
+		if _, err := NewServer(cfg, stats); err != nil {
+			t.Fatalf("expected loopback default password to be accepted, got %v", err)
 		}
 	})
 

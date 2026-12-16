@@ -967,7 +967,8 @@ func validateI2PControlSecurity(i2pcontrol I2PControlDefaults) error {
 		}).Warn("I2PControl is bound to a non-localhost address over HTTP — auth tokens will be sent in cleartext; enable HTTPS for production use")
 	}
 
-	// Warn: default password on localhost (server startup enforces refusal)
+	// Warn: default password on localhost (acceptable for local use, but
+	// should be changed for production).
 	if i2pcontrol.Password == DefaultI2PControlPassword {
 		log.WithFields(logger.Fields{
 			"at":     "validateI2PControlConfig",

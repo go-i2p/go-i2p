@@ -242,9 +242,9 @@ i2pcontrol:
   address: "localhost:7650"
   
   # Password for authentication
-  # The well-known default "itoopie" is REFUSED at startup. A random password
-  # is generated when the config file is first created. Operators must set a
-  # non-default password here.
+  # The well-known default "itoopie" is accepted only on a loopback bind; it is
+  # refused on any non-loopback address. A random password is generated when the
+  # config file is first created, so this placeholder should be replaced.
   password: "CHANGE_ME"
   
   # Enable HTTPS (recommended for remote access)
