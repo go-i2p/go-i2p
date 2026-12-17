@@ -157,10 +157,12 @@ func TestTransportHandshakeBoundFlagsDefaultToZero(t *testing.T) {
 			"an unset %s must stay 0 so the transport resolves its own default", key)
 	}
 
-	// RequireRetry must default off via the flag too: enabling it makes the pinned
-	// go-noise reject every inbound SessionRequest.
-	assert.False(t, v.GetBool("transport.ssu2_require_retry"),
-		"an unset transport.ssu2_require_retry must stay false; enabling it breaks all inbound SSU2")
+	// RequireRetry now defaults ON via the flag too: source-address validation is
+	// spec-default (ssu2.rst ships Address Validation / Retry enabled since 0.9.56)
+	// and the pinned go-noise handles the Retry path. The flag default is read from
+	// config.DefaultTransportConfig.SSU2RequireRetry, so it must match.
+	assert.True(t, v.GetBool("transport.ssu2_require_retry"),
+		"an unset transport.ssu2_require_retry must default true (source-address validation is on by default)")
 }
 
 // TestBindAllRejectsUnregisteredFlag pins the one failure mode bind() does catch,

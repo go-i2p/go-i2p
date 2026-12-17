@@ -46,23 +46,23 @@ const DefaultHandshakeTimeout = 15 * time.Second
 
 // DefaultRequireRetry is the transport's default for [Config.RequireRetry].
 //
-// It is FALSE, and deliberately so, even though source-address validation is a
-// real hardening: go-i2p pins a go-noise whose Retry-issuance path
-// (SSU2Listener.processTokenRequest → verifyIntroKeyMessage) AEAD-opens the
-// inbound packet's payload with the intro key as if it were a Token Request. A
-// SessionRequest's payload is Noise-encrypted, not intro-key-sealed, so that
-// check always fails and the SessionRequest is dropped with
-// "failed to send Retry: no token present in SessionRequest" — before any session
-// is created. Turning RequireRetry on therefore rejects EVERY inbound
-// SessionRequest, including valid peers, which is a total inbound SSU2 outage:
-// strictly worse than the stall it was meant to prevent.
+// It is TRUE. Source-address validation (the Retry round-trip) is part of SSU2's
+// basic handshake and is enabled by default in the reference implementations:
+// ssu2.rst's rollout table lists "Address Validation (Retry)" as enabled by
+// default since 0.9.56. An earlier go-noise pinned here routed a tokenless
+// SessionRequest through its Token-Request path and AEAD-opened the payload with
+// the intro key, which a Noise-encrypted SessionRequest payload can never
+// satisfy, so enabling the gate dropped every inbound SessionRequest. That
+// upstream path is fixed: the listener now answers a tokenless SessionRequest
+// from header values alone (ssu2.md §"Session Request" -> §"Notes" places the
+// token in header bytes 24-31 and scopes the pre-AEAD exception to the Session
+// Request), so the spec-default behaviour is safe to ship.
 //
-// The pre-authentication stall in finding 005 is fixed by the other controls here
-// (the responder handshake moved off the accept path, CloseImmediate, and the
-// [Config.MaxInflightHandshakes] budget), none of which depend on RequireRetry.
-// The knob stays wired so an operator can opt in once go-noise's Retry path
-// handles a Noise-encrypted SessionRequest payload; until then the default must
-// stay off.
+// The pre-authentication stall in finding 005 is bounded independently by the
+// other controls here (the responder handshake moved off the accept path,
+// CloseImmediate, and the [Config.MaxInflightHandshakes] budget), so an operator
+// can still turn this off with transport.ssu2_require_retry without losing that
+// protection.
 const DefaultRequireRetry = true
 
 // DefaultHolePunchDelay is the time Alice waits for Charlie's hole-punch packets
@@ -132,21 +132,19 @@ type Config struct {
 	// RequireRetry makes the listener answer a SessionRequest that carries no
 	// valid token with a Retry, so the initiator must prove it can receive
 	// packets at the claimed source address before this router spends a
-	// handshake on it. This is SSU2's own source-address validation, and in
-	// principle it is the reason a spoofed-source flood should cost the spoofer
-	// more than it costs us.
+	// handshake on it. This is SSU2's own source-address validation, and it is
+	// the reason a spoofed-source flood costs the spoofer more than it costs us.
 	//
-	// Do NOT turn this on yet. The pinned go-noise treats the SessionRequest as
-	// if it were a Token Request when issuing the Retry token and AEAD-opens its
-	// payload with the intro key, which a Noise-encrypted SessionRequest payload
-	// can never satisfy — so every inbound SessionRequest is dropped. See
-	// [DefaultRequireRetry] for the full failure mode. The transport's own
-	// pre-authentication bounds ([Config.MaxInflightHandshakes],
-	// [Config.MaxHandshakesPerSource]) are what actually cap the cost of a
-	// spoofed flood today.
+	// It is enabled by default: ssu2.rst's rollout table ships Address Validation
+	// (Retry) on since 0.9.56, and the pinned go-noise answers a tokenless
+	// SessionRequest from header values alone, so the Retry round-trip completes
+	// with conformant peers. The transport's own pre-authentication bounds
+	// ([Config.MaxInflightHandshakes], [Config.MaxHandshakesPerSource]) still cap
+	// the cost of a flood independently, so an operator who turns this off does
+	// not lose that protection.
 	//
-	// Defaults to [DefaultRequireRetry] (off). Opt in with
-	// transport.ssu2_require_retry once go-noise's Retry path is fixed.
+	// Defaults to [DefaultRequireRetry] (on). Override with
+	// transport.ssu2_require_retry.
 	RequireRetry bool
 
 	// RouterLookupFunc looks up a RouterInfo by identity hash.

@@ -224,8 +224,8 @@ func TestNewRouterConfigSSU2BoundKeys(t *testing.T) {
 		"default transport config must round-trip SSU2MaxInflightHandshakes")
 	assert.Equal(t, defaults.Transport.SSU2MaxHandshakesPerSource, cfg.Transport.SSU2MaxHandshakesPerSource,
 		"default transport config must round-trip SSU2MaxHandshakesPerSource")
-	assert.False(t, cfg.Transport.SSU2RequireRetry,
-		"the default must leave SSU2RequireRetry off (enabling it breaks all inbound SSU2 on the pinned go-noise)")
+	assert.Equal(t, defaults.Transport.SSU2RequireRetry, cfg.Transport.SSU2RequireRetry,
+		"default transport config must round-trip SSU2RequireRetry (now on by default: source-address validation is spec-default and the pinned go-noise handles the Retry path)")
 
 	viper.Set("transport.ssu2_max_connections", 250)
 	viper.Set("transport.ssu2_max_inflight_handshakes", 24)
