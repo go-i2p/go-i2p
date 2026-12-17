@@ -124,12 +124,20 @@ func (h *InboundMessageHandler) RegisterTunnel(tunnelID tunnel.TunnelID, session
 	defer h.mu.Unlock()
 
 	if _, exists := h.tunnelSessions[tunnelID]; exists {
+		// A duplicate registration is an expected, explicitly-handled condition,
+		// not a failure. The exploratory build path deliberately registers a
+		// tunnel twice (early in prepareAndSendBuild so the build reply can be
+		// routed, then again in finalizePendingBuild as a fallback), and the
+		// caller checks for this error and treats it as fine. Logging at Error
+		// here produced hundreds of false-alarm "Failed to register tunnel"
+		// lines per run. The error is still returned so callers can classify it;
+		// severity is left to them.
 		log.WithFields(logger.Fields{
 			"at":         "RegisterTunnel",
 			"tunnel_id":  tunnelID,
 			"session_id": sessionID,
 			"reason":     "tunnel already registered",
-		}).Error("Failed to register tunnel")
+		}).Debug("tunnel already registered (expected on fallback re-registration)")
 		return oops.Errorf("tunnel %d already registered", tunnelID)
 	}
 
