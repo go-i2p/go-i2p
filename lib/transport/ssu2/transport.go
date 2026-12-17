@@ -364,10 +364,10 @@ func createSSU2Config(identity router_info.RouterInfo) (*ssu2noise.SSU2Config, e
 // and the transport's pool limit only rejects them after the fact; the router's
 // limit is never passed down.
 //
-// RequireRetry is the listener's source-address gate. Left at go-noise's
-// default of false, an unauthenticated SessionRequest with a spoofed source
-// reserves a full listener session and reaches Accept(). Turning it on makes
-// the peer answer a Retry before anything is reserved.
+// RequireRetry is the listener's source-address gate. Enabled by default
+// (ssu2.rst ships Address Validation / Retry on since 0.9.56), it makes the peer
+// answer a Retry before anything is reserved, so a spoofed-source SessionRequest
+// never reserves a listener session or reaches Accept().
 func applyListenerLimits(noiseCfg *ssu2noise.SSU2Config, transportCfg *Config) {
 	if noiseCfg == nil || transportCfg == nil {
 		return

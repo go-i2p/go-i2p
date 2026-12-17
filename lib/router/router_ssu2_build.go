@@ -45,10 +45,11 @@ func buildSSU2Transport(r *Router, ri *router_info.RouterInfo) (*ssu2.SSU2Transp
 // cannot import the transport package without a cycle, so restating the numbers
 // here is exactly what would let the two drift.
 //
-// RequireRetry is a plain opt-in copied straight through. It defaults to false in
-// both lib/config and the transport, because the pinned go-noise rejects every
-// inbound SessionRequest when it is enabled (see ssu2.DefaultRequireRetry); an
-// operator who opts in is deliberately overriding that.
+// RequireRetry is a plain pass-through copied straight through. It defaults to
+// true in both lib/config and the transport (source-address validation is
+// spec-default per ssu2.rst; see ssu2.DefaultRequireRetry); an operator who sets
+// it false is deliberately opting out. A zero-valued TransportDefaults still
+// passes its zero through, which the transport resolves elsewhere.
 func applySSU2SessionLimits(dst *ssu2.Config, src *config.TransportDefaults) {
 	if dst == nil || src == nil {
 		return

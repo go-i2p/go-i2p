@@ -421,23 +421,22 @@ type TransportDefaults struct {
 	// SSU2RequireRetry turns on the SSU2 listener's source-address validation:
 	// the listener answers a SessionRequest that carries no valid retry token
 	// with a Retry, so the initiator must prove it can receive packets at the
-	// claimed source address before this router spends a handshake on it. In
-	// principle that makes a spoofed-source flood cost the spoofer more than it
-	// costs us.
+	// claimed source address before this router spends a handshake on it. That
+	// makes a spoofed-source flood cost the spoofer more than it costs us.
 	//
-	// Do NOT enable this yet. The go-noise version this repo pins treats the
-	// SessionRequest as if it were a Token Request when issuing the Retry token
-	// and AEAD-opens its payload with the intro key; a Noise-encrypted
-	// SessionRequest payload can never satisfy that, so every inbound
-	// SessionRequest — including valid peers — is dropped. Enabling it is a
-	// total inbound SSU2 outage. See ssu2.DefaultRequireRetry for the full
-	// failure mode.
+	// It is enabled by default: ssu2.rst's rollout table ships Address Validation
+	// (Retry) on since 0.9.56, and the pinned go-noise answers a tokenless
+	// SessionRequest from header values alone, so the Retry round-trip completes
+	// with conformant peers. An earlier go-noise pinned here routed the
+	// SessionRequest through its Token-Request path and AEAD-opened the
+	// Noise-encrypted payload with the intro key, which always failed and dropped
+	// every inbound SessionRequest; that upstream path is now fixed.
 	//
 	// The transport's pre-authentication bounds (SSU2MaxInflightHandshakes,
-	// SSU2MaxHandshakesPerSource) are what cap the cost of a spoofed flood today,
-	// and they do not depend on this knob.
+	// SSU2MaxHandshakesPerSource) cap the cost of a spoofed flood independently,
+	// so turning this off does not lose that protection.
 	//
-	// Default: false (opt-in).
+	// Default: true (matches ssu2.DefaultRequireRetry).
 	SSU2RequireRetry bool
 
 	// ConnectionTimeout is maximum time to establish connection

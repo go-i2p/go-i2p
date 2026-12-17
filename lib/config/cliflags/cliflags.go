@@ -270,7 +270,7 @@ func registerTransportFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Bool("transport.ssu2-require-retry",
 		config.DefaultTransportConfig.SSU2RequireRetry,
 		"Require SSU2 SessionRequests to carry a valid retry token (source-address validation). "+
-			"DANGEROUS: the pinned go-noise rejects every inbound SessionRequest when this is on, so leave it off")
+			"On by default per ssu2.rst; set false to disable the Retry round-trip")
 	cmd.PersistentFlags().Duration("transport.connection-timeout",
 		config.DefaultTransportConfig.ConnectionTimeout,
 		"Maximum time to establish a connection")

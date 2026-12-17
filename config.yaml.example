@@ -336,12 +336,12 @@ transport:
   ssu2_max_inflight_handshakes: 0
   ssu2_max_handshakes_per_source: 0
   # Source-address validation: answer a tokenless SessionRequest with a Retry so a
-  # spoofed source costs the spoofer more than it costs us. LEAVE THIS OFF: the
-  # go-noise version this build pins mishandles the Retry issuance for a
-  # Noise-encrypted SessionRequest and drops EVERY inbound SessionRequest when it
-  # is enabled, causing a total inbound SSU2 outage. Kept as an opt-in only for
-  # when that upstream path is fixed.
-  ssu2_require_retry: false
+  # spoofed source costs the spoofer more than it costs us. ON by default per
+  # ssu2.rst (Address Validation / Retry ships enabled since 0.9.56); the pinned
+  # go-noise answers a tokenless SessionRequest from header values alone, so the
+  # Retry round-trip completes with conformant peers. Set false to opt out; the
+  # transport's own handshake budget bounds a spoofed flood either way.
+  ssu2_require_retry: true
   
   # Connection parameters
   # connection_timeout bounds the TCP connect phase of an outbound dial.

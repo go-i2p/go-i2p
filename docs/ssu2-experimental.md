@@ -284,14 +284,17 @@ Two things deliberately left alone:
   built-in 65536 was never bounded by the router's 512-slot pool), and exposes
   `ssu2_max_inflight_handshakes` / `ssu2_max_handshakes_per_source` to cap
   pre-authentication work. See `config.yaml.example`.
-- **`ssu2_require_retry` must stay off.** Source-address validation is the right
-  hardening in principle, but the go-noise version pinned here routes a tokenless
-  SessionRequest through its Token-Request path and AEAD-opens the payload with the
-  intro key. A SessionRequest payload is Noise-encrypted, not intro-key-sealed, so
-  the check always fails and the request is dropped — every inbound SessionRequest,
-  valid peers included. Enabling it is a total inbound SSU2 outage. The knob is
-  plumbed so it can be turned on once that upstream path is fixed; the transport's
-  own handshake budget is what bounds a spoofed flood today.
+- **`ssu2_require_retry` is on by default.** Source-address validation (the
+  Retry round-trip) is part of SSU2's basic handshake and ships enabled by
+  default in the reference implementations (ssu2.rst's rollout table lists
+  "Address Validation (Retry)" as enabled by default since 0.9.56). An earlier
+  go-noise pinned here routed a tokenless SessionRequest through its Token-Request
+  path and AEAD-opened the Noise-encrypted payload with the intro key, which
+  always failed and dropped every inbound SessionRequest; that upstream path is
+  now fixed (the listener answers a tokenless SessionRequest from header values
+  alone), so the spec-default behaviour is safe to ship. The transport's own
+  handshake budget still bounds a spoofed flood independently, so an operator can
+  set this false without losing that protection.
 
 ## Production-readiness checklist
 
