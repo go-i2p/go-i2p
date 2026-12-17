@@ -13,7 +13,7 @@
         <a href="../index.html">go-i2p/go-i2p</a>
       </h2>
       <div class="repo-meta">
-        📝 2765 commits
+        📝 2767 commits
          • 📜 MIT License
       </div>
     </div>
@@ -419,14 +419,17 @@ sessions are not closed on a race.</li>
 built-in 65536 was never bounded by the router&rsquo;s 512-slot pool), and exposes
 <code>ssu2_max_inflight_handshakes</code> / <code>ssu2_max_handshakes_per_source</code> to cap
 pre-authentication work. See <code>config.yaml.example</code>.</li>
-<li><strong><code>ssu2_require_retry</code> must stay off.</strong> Source-address validation is the right
-hardening in principle, but the go-noise version pinned here routes a tokenless
-SessionRequest through its Token-Request path and AEAD-opens the payload with the
-intro key. A SessionRequest payload is Noise-encrypted, not intro-key-sealed, so
-the check always fails and the request is dropped — every inbound SessionRequest,
-valid peers included. Enabling it is a total inbound SSU2 outage. The knob is
-plumbed so it can be turned on once that upstream path is fixed; the transport&rsquo;s
-own handshake budget is what bounds a spoofed flood today.</li>
+<li><strong><code>ssu2_require_retry</code> is on by default.</strong> Source-address validation (the
+Retry round-trip) is part of SSU2&rsquo;s basic handshake and ships enabled by
+default in the reference implementations (ssu2.rst&rsquo;s rollout table lists
+&ldquo;Address Validation (Retry)&rdquo; as enabled by default since 0.9.56). An earlier
+go-noise pinned here routed a tokenless SessionRequest through its Token-Request
+path and AEAD-opened the Noise-encrypted payload with the intro key, which
+always failed and dropped every inbound SessionRequest; that upstream path is
+now fixed (the listener answers a tokenless SessionRequest from header values
+alone), so the spec-default behaviour is safe to ship. The transport&rsquo;s own
+handshake budget still bounds a spoofed flood independently, so an operator can
+set this false without losing that protection.</li>
 </ul>
 
 <h2 id="production-readiness-checklist">Production-readiness checklist</h2>
@@ -468,7 +471,7 @@ alongside it, but its real-network behaviour is unverified.</p>
     </main>
     
     <footer class="page-footer">
-      <p>Generated on 2026-12-17 03:09:58 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
+      <p>Generated on 2026-12-17 04:16:10 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
     </footer>
   </div>
 </body>
