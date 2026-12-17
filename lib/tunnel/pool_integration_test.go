@@ -681,3 +681,53 @@ func TestMaintenanceLoop(t *testing.T) {
 	// Should have built replacement
 	assert.Greater(t, builder.GetBuildCount(), initialBuildCount)
 }
+
+// TestPoolReachesActiveTunnelWithinDeadline is the F-04 regression guard: it
+// asserts the pool invariant that, given healthy peers and a builder whose
+// builds complete, the pool reaches at least one active (TunnelReady) tunnel
+// within a bounded time. In the field failure the pool held tunnels
+// (pool_size=3) but none ever reached TunnelReady (0 active), so every send
+// logged "no active tunnels available" and every build eventually timed out.
+// This test pins the healthy-path contract that the metric test the F-04
+// remediation asked for: N working build attempts must yield >=1 active tunnel
+// within T.
+func TestPoolReachesActiveTunnelWithinDeadline(t *testing.T) {
+	selector := &MockPeerSelector{}
+	config := PoolConfig{
+		MinTunnels:        4,
+		MaxTunnels:        8,
+		TunnelLifetime:    11 * time.Minute,
+		RebuildThreshold:  1 * time.Minute,
+		BuildRetryDelay:   10 * time.Millisecond,
+		MaxBuildRetries:   3,
+		HopCount:          3,
+		MaintenanceInterval: 50 * time.Millisecond,
+		IsInbound:         false,
+	}
+	pool := NewTunnelPoolWithConfig(selector, config)
+	defer pool.Stop()
+
+	// Builder that registers each completed build into the pool as TunnelReady,
+	// modelling a healthy reply path (the opposite of the F-04 stuck-in-Building
+	// state).
+	builder := &MockTunnelBuilder{callbackPool: pool}
+	pool.SetTunnelBuilder(builder)
+
+	// Drive one maintenance pass, which should launch async builds to reach the
+	// minimum, then poll for the invariant within a deadline.
+	pool.RunMaintenanceNow()
+
+	const deadline = 2 * time.Second
+	timeout := time.After(deadline)
+	for {
+		if len(pool.GetActiveTunnels()) >= 1 {
+			return // invariant satisfied within T
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("pool never reached an active tunnel within %s: pool_size=%d active=%d build_count=%d",
+				deadline, pool.getTunnelCount(), len(pool.GetActiveTunnels()), builder.GetBuildCount())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
