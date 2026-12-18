@@ -642,11 +642,13 @@ func (tm *TunnelManager) createSerializedShortTunnelBuildMessage(result *tunnel.
 		return nil, err
 	}
 
-	// Only an outbound build's last hop is an OBEP that wraps its reply in
-	// garlic addressed to us. Inbound builds' last hop is a plain participant,
-	// so registering a garlic reply key there would leave a dead entry (I2P-B-2).
+	// An outbound build's last hop is an OBEP that wraps its reply in garlic
+	// addressed to us. An inbound build's last hop also wraps its reply in
+	// garlic when its nextIdent is not itself - which is always true for our
+	// inbound builds, because the last record names our own hash as the reply
+	// gateway. Both therefore need the one-time garlic reply key registered.
 	lastIsOBEP := len(i2npRecords) > 0 && i2npRecords[len(i2npRecords)-1].Flag&tunnel.FlagOBEP != 0
-	if err := tm.registerGarlicReplyKeys(preReplyCKs, lastIsOBEP, messageID, result.TunnelID); err != nil {
+	if err := tm.registerGarlicReplyKeys(preReplyCKs, lastIsOBEP, result.IsInbound, messageID, result.TunnelID); err != nil {
 		return nil, err
 	}
 
@@ -831,23 +833,35 @@ func (tm *TunnelManager) updateLayerKeys(result *tunnel.TunnelBuildResult, hopKe
 	return nil
 }
 
-// registerGarlicReplyKeys derives and registers the one-time garlic key for OBEP
-// reply decryption. The OBEP branch of the shared KDF produces the garlic reply
-// key/tag (SMTunnelLayerKey -> TunnelLayerIVKey -> RGarlicKeyAndTag).
+// registerGarlicReplyKeys derives and registers the one-time garlic key used to
+// receive a build reply wrapped in ECIESX25519 garlic. The OBEP branch of the
+// shared KDF produces the garlic reply key/tag (SMTunnelLayerKey ->
+// TunnelLayerIVKey -> RGarlicKeyAndTag).
 //
-// Registration is gated on lastIsOBEP: only an outbound build's last hop is an
-// OBEP that wraps its OutboundTunnelBuildReply in garlic addressed to the
-// creator. For an inbound build the last hop is a plain participant that never
-// sends us a garlic-wrapped reply, so registering a key there would leave an
-// entry that is never consumed — a dead entry (I2P-B-2).
-func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][x25519KeySize]byte, lastIsOBEP bool, messageID int, tunnelID tunnel.TunnelID) error {
-	if tm.garlicKeyRegistrar == nil || len(preReplyCKs) == 0 || !lastIsOBEP {
+// Registration is required in two cases:
+//
+//   - Outbound builds, whose last hop is an OBEP that wraps its
+//     OutboundTunnelBuildReply in garlic addressed to the creator.
+//   - Inbound builds, whose reply arrives as a TunnelData message addressed to
+//     tunnelID 0 carrying garlic keyed by a one-time tag. The reference creator
+//     registers exactly this key for short inbound builds (i2pd Tunnel::Build:
+//     "add garlic key/tag for reply" -> SubmitECIESx25519Key(key, tag)).
+//
+// The earlier I2P-B-2 rationale - that an inbound build's last hop is a plain
+// participant that never sends a garlic-wrapped reply - holds only for the
+// plain type-25 dialect. The garlic dialect is what the reference implementation
+// speaks, and registering nothing for it left every inbound reply undecryptable.
+//
+// Registration is skipped when no registrar is wired or there are no hops, so a
+// build that can never receive a garlic reply does not leave a dead entry.
+func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][x25519KeySize]byte, lastIsOBEP, isInbound bool, messageID int, tunnelID tunnel.TunnelID) error {
+	if tm.garlicKeyRegistrar == nil || len(preReplyCKs) == 0 || (!lastIsOBEP && !isInbound) {
 		return nil
 	}
 
-	// The OBEP wraps its OutboundTunnelBuildReply in garlic addressed to the
-	// creator, so the creator derives the one-time garlic key/tag from the last
-	// hop's pre-reply chaining key using the OBEP branch of the KDF.
+	// The hop wrapping its reply in garlic derives the one-time key/tag from its
+	// pre-reply chaining key with the OBEP branch of the KDF, so the creator must
+	// run the same branch to learn the key and tag.
 	lastHop := len(preReplyCKs) - 1
 	obepKeys, obepErr := deriveSTBMHopKeys(preReplyCKs[lastHop], true)
 	if obepErr != nil {
@@ -864,6 +878,7 @@ func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][x25519KeySize]by
 		"tag":        fmt.Sprintf("%x", obepTag),
 		"last_hop":   lastHop,
 		"tag_source": "obep_rgarlickey",
+		"is_inbound": isInbound,
 		"message_id": messageID,
 		"tunnel_id":  tunnelID,
 	}).Debug("Registered one-time garlic reply key for STBM build")

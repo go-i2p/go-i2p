@@ -854,6 +854,14 @@ func (r *Router) wireGarlicSessionManager() {
 	if r.tunnelManager != nil {
 		r.tunnelManager.SetGarlicKeyRegistrar(garlicMgr)
 	}
+	// Give the inbound handler the same manager so it can decrypt TunnelData
+	// frames addressed to tunnelID 0 - the dialect peers use to answer an inbound
+	// short-tunnel build (garlic keyed by the one-time tag the tunnel manager
+	// registered). Without this, those frames hit the unregistered-tunnel error
+	// and every inbound build reply is dropped before decryption (L-01).
+	if r.inboundHandler != nil {
+		r.inboundHandler.SetRouterGarlicSessionManager(garlicMgr)
+	}
 	// Start the ratchet cleanup loop, bounded by the router's lifecycle context.
 	// It periodically evicts expired sessions AND one-time garlic reply keys
 	// whose build reply never arrived (GN-009); without it those keys grow

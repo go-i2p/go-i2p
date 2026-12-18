@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	common "github.com/go-i2p/common/data"
 	cryptotunnel "github.com/go-i2p/crypto/tunnel"
@@ -56,6 +57,18 @@ type InboundMessageHandler struct {
 	// processor is the I2NP message processor used for control-plane (exploratory)
 	// tunnel message delivery. Set via SetProcessor after construction.
 	processor *i2np.MessageProcessor
+
+	// routerGarlic is the router's own ECIES-X25519 garlic session manager, used
+	// to decrypt TunnelData frames addressed to tunnelID 0 (build replies the
+	// reference implementation wraps in one-time-keyed garlic and addresses to
+	// the creator's router rather than a tunnel). Set via
+	// SetRouterGarlicSessionManager after construction.
+	routerGarlic *i2np.GarlicSessionManager
+
+	// tunnelZeroTagMisses rate-limits the per-tag-miss drop log so a flood of
+	// undecryptable tunnel-0 frames (e.g. a dialect regression) does not emit a
+	// line per frame while still keeping the drop signal observable.
+	tunnelZeroTagMisses uint64
 }
 
 // SetProcessor wires the I2NP message processor into this handler so that
@@ -66,6 +79,16 @@ func (h *InboundMessageHandler) SetProcessor(p *i2np.MessageProcessor) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.processor = p
+}
+
+// SetRouterGarlicSessionManager wires the router's own garlic session manager so
+// that TunnelData frames addressed to tunnelID 0 - the dialect the reference
+// implementation uses to answer an inbound short-tunnel build - can be decrypted
+// by their one-time garlic tag and dispatched to the processor.
+func (h *InboundMessageHandler) SetRouterGarlicSessionManager(g *i2np.GarlicSessionManager) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.routerGarlic = g
 }
 
 // inboundTunnelEntry tracks the session and endpoint for an inbound tunnel
@@ -272,10 +295,115 @@ func (h *InboundMessageHandler) HandleTunnelData(msg i2np.Message) error {
 	// are not silently dropped.
 	entry, ok := h.lookupTunnelEntry(tunnelID)
 	if !ok {
+		// TunnelID 0 is not a registered tunnel: it is the address the reference
+		// implementation uses to answer an inbound short-tunnel build. The reply
+		// arrives here as a TunnelData frame whose payload is ECIES-X25519 garlic
+		// keyed by a one-time tag the creator registered (see
+		// TunnelManager.registerGarlicReplyKeys). Decrypt it and dispatch the
+		// unwrapped build reply through the processor.
+		if tunnelID == 0 {
+			if handled, zeroErr := h.handleTunnelZeroGarlic(data); handled {
+				return zeroErr
+			}
+		}
 		return oops.Errorf("tunnel %d is not registered for inbound delivery", tunnelID)
 	}
 
 	return h.decryptAndDeliver(tunnelID, data, entry)
+}
+
+// handleTunnelZeroGarlic decrypts a TunnelData payload addressed to tunnelID 0 as
+// tagged ECIES-X25519 garlic and dispatches the unwrapped build reply through the
+// I2NP processor. This is the receive-side completion of an inbound short-tunnel
+// build: the reference implementation answers such a build with a garlic frame
+// keyed by a one-time tag the creator registered (see
+// TunnelManager.registerGarlicReplyKeys); its LOCAL-delivery clove carries the
+// ShortTunnelBuild (type 25) reply set, which the processor routes to
+// tryCompleteInboundBuild.
+//
+// The payload is the garlic ciphertext block [4-byte length][8-byte tag][AEAD],
+// padded out to the 1024-byte tunnel block size. We slice to the declared length
+// so the AEAD sees exactly the bytes the peer encrypted, then hand it to the
+// processor's garlic path (WrapInGarlicMessage -> processGarlicMessage), which
+// performs the one-time-tag decryption and LOCAL-clove dispatch.
+//
+// It returns handled=true when the payload was consumed as a garlic frame (err
+// reports the outcome) and handled=false when the caller should fall back to the
+// unregistered-tunnel error - either because no router garlic manager is wired or
+// because the payload did not decrypt as garlic addressed to us (a tag miss).
+//
+// Tag misses are expected at volume (transit traffic and stale replies also
+// arrive at tunnelID 0), so the drop is logged at a rate-limited cadence rather
+// than once per frame, while still keeping the signal observable.
+func (h *InboundMessageHandler) handleTunnelZeroGarlic(data []byte) (handled bool, err error) {
+	h.mu.RLock()
+	garlicMgr := h.routerGarlic
+	proc := h.processor
+	h.mu.RUnlock()
+
+	if garlicMgr == nil || proc == nil {
+		return false, nil
+	}
+
+	ciphertext, ok := sliceGarlicPayload(data)
+	if !ok {
+		h.logTunnelZeroDrop(oops.Errorf("tunnel-0 payload too short for garlic length prefix"))
+		return false, nil
+	}
+
+	garlicMsg, err := i2np.WrapInGarlicMessage(ciphertext)
+	if err != nil {
+		h.logTunnelZeroDrop(err)
+		return false, nil
+	}
+	// The reply arrived over the network addressed to our router (tunnelID 0), so
+	// mark it tunnel-received for the DatabaseStore reply-token security rule,
+	// consistent with createControlPlaneHandler.
+	garlicMsg.SetReceivedViaTunnel(true)
+
+	if err := proc.ProcessMessage(garlicMsg); err != nil {
+		// A garlic message that fails to decrypt (tag miss / transit traffic) is
+		// swallowed by the processor and returns nil; a non-nil error here is a
+		// post-decrypt dispatch failure worth surfacing.
+		log.WithFields(logger.Fields{
+			"at":       "handleTunnelZeroGarlic",
+			"msg_size": len(ciphertext),
+			"error":    err,
+		}).Debug("tunnel-0 garlic dispatch returned error")
+	}
+	return true, nil
+}
+
+// sliceGarlicPayload extracts the exact garlic ciphertext from a padded
+// tunnel-0 payload. The peer frames it as [4-byte big-endian length][ciphertext]
+// and pads the surrounding tunnel block with zeros; we return data[4:4+len] so
+// the AEAD decrypt operates on precisely the encrypted bytes. If the length
+// prefix is absent or inconsistent, the payload is returned unchanged.
+func sliceGarlicPayload(data []byte) ([]byte, bool) {
+	const lengthFieldSize = 4
+	if len(data) < lengthFieldSize {
+		return nil, false
+	}
+	declaredLen := int(binary.BigEndian.Uint32(data[:lengthFieldSize]))
+	if declaredLen <= 0 || lengthFieldSize+declaredLen > len(data) {
+		// No usable length prefix; fall back to the whole payload.
+		return data, true
+	}
+	return data[lengthFieldSize : lengthFieldSize+declaredLen], true
+}
+
+// logTunnelZeroDrop emits a rate-limited debug log for a tunnel-0 frame that did
+// not decrypt as garlic addressed to us, so a dialect regression stays visible
+// without emitting a line per frame.
+func (h *InboundMessageHandler) logTunnelZeroDrop(err error) {
+	n := atomic.AddUint64(&h.tunnelZeroTagMisses, 1)
+	if n == 1 || n%100 == 0 {
+		log.WithFields(logger.Fields{
+			"at":         "handleTunnelZeroGarlic",
+			"tag_misses": n,
+			"error":      err,
+		}).Debug("tunnel-0 frame not decryptable as garlic addressed to us (dropped)")
+	}
 }
 
 // extractTunnelPayload validates the message type and data size, returning

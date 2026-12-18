@@ -192,7 +192,43 @@ const (
 	hardFailureCooldown   = 10 * time.Minute
 	minAdaptiveCooldown   = 30 * time.Second
 	maxAdaptiveCooldown   = 15 * time.Minute
+
+	// softRejectBaseCooldown is the starting penalty for a SOFT build rejection
+	// (reply code 10 probabilistic, 30 bandwidth). Unlike a critical rejection
+	// (code 50) or a transport failure, a soft rejection does not mean the peer
+	// is unusable - it means the peer is momentarily full or load-balancing and
+	// will likely accept us shortly. A flat 10-minute hard cooldown on these
+	// decimates the candidate pool when a cold router is rate-limited network-wide
+	// (L-02), so the base is short and grows exponentially per consecutive soft
+	// rejection from that peer (see softRejectCooldown).
+	softRejectBaseCooldown = 60 * time.Second
+
+	// softRejectStreakCap bounds the exponential exponent. 60s doubled 7 times
+	// (streak 8) already exceeds maxAdaptiveCooldown, so higher streaks add
+	// nothing; capping keeps the multiplier bounded and the math cheap.
+	softRejectStreakCap = 8
+
+	// softRejectStreakDecay is how long a peer may go without another soft
+	// rejection before its backoff streak resets to a fresh start. A peer that
+	// was full an hour ago and has since been quiet should not still be at the
+	// top of its backoff curve.
+	softRejectStreakDecay = 30 * time.Minute
 )
+
+// reasonSoftReject is the failure-reason string for a recoverable build
+// rejection (reply code 10 or 30). It is kept distinct from
+// "tunnel_build_failed_permanent" so the cooldown path can apply exponential
+// backoff instead of the flat hard penalty.
+const reasonSoftReject = "tunnel_build_failed_soft_reject"
+
+// softRejectStreak tracks how many consecutive soft rejections (reply code 10
+// or 30) a peer has issued, and when the most recent one was seen. The count
+// drives an exponential backoff; the timestamp lets the streak decay so a peer
+// that has been quiet since is not penalized as if it were still full.
+type softRejectStreak struct {
+	count int
+	last  time.Time
+}
 
 // BuildResponse represents a response from a tunnel hop.
 // Each hop in the build chain replies with its own success or rejection
@@ -335,6 +371,7 @@ type Pool struct {
 	maintWg              sync.WaitGroup                       // Track maintenance goroutine
 	failedPeers          map[common.Hash]time.Time            // FIX #5: Track failed peer connection attempts
 	failedPeerCooldown   map[common.Hash]time.Duration        // Adaptive cooldown per failed peer
+	softRejectStreaks    map[common.Hash]softRejectStreak     // L-02: consecutive soft rejections (code 10/30) per peer, drives exponential backoff
 	failedPeersMu        sync.RWMutex                         // FIX #5: Protect failed peers map
 	peerTracker          PeerTracker                          // Optional peer reputation tracking (netdb integration)
 	cachedActive         atomic.Value                         // []*TunnelState - lock-free cached sorted active tunnels
@@ -413,6 +450,7 @@ func NewTunnelPoolWithConfig(selector PeerSelector, config PoolConfig) *Pool {
 		lastBuildTime:      time.Time{},                     // Zero time
 		failedPeers:        make(map[common.Hash]time.Time), // FIX #5: Track failed connection attempts
 		failedPeerCooldown: make(map[common.Hash]time.Duration),
+		softRejectStreaks:  make(map[common.Hash]softRejectStreak), // L-02: per-peer soft-rejection backoff streaks
 		ctx:                ctx,
 		cancel:             cancel,
 		peerTracker:        nil, // Will be set via SetPeerTracker if NetDB integration is enabled
@@ -1619,6 +1657,16 @@ func classifyReplyCodeToReason(reply []byte) string {
 	if code == replycodes.TunnelBuildReplyTransientOverload {
 		return "tunnel_build_failed_transient"
 	}
+	// L-02: a probabilistic reject (10) or a bandwidth reject (30) is a SOFT
+	// rejection - the peer is momentarily full or load-balancing, not unusable.
+	// Treating these as permanent (a flat 10-minute hard cooldown) decimated the
+	// candidate pool when a cold router was rate-limited network-wide, so they
+	// now draw an exponential backoff that starts short and grows only while the
+	// peer keeps refusing us. A critical reject (50) stays permanent.
+	if code == replycodes.TunnelBuildReplyProbabilisticReject ||
+		code == replycodes.TunnelBuildReplyBandwidth {
+		return reasonSoftReject
+	}
 	return "tunnel_build_failed_permanent"
 }
 
@@ -1665,6 +1713,14 @@ func (p *Pool) MarkPeerFailedWithReason(peerHash common.Hash, reason string) {
 }
 
 func (p *Pool) computePeerCooldown(peerHash common.Hash, reason string) time.Duration {
+	// L-02: a soft rejection (reply code 10/30) gets an exponential backoff keyed
+	// to how many consecutive soft rejections this peer has issued, rather than
+	// the flat base the other reasons use. The streak is recorded here because
+	// this is the single point every failure marking flows through.
+	if reason == reasonSoftReject {
+		return p.softRejectCooldown(peerHash)
+	}
+
 	base := baseCooldownForFailureReason(reason)
 
 	p.mutex.RLock()
@@ -1692,6 +1748,70 @@ func (p *Pool) computePeerCooldown(peerHash common.Hash, reason string) time.Dur
 	}
 
 	return cooldown
+}
+
+// softRejectCooldown records one more consecutive soft rejection from peerHash
+// and returns the resulting exponential backoff: softRejectBaseCooldown doubled
+// once per consecutive rejection, capped at softRejectStreakCap doublings and
+// bounded by the adaptive cooldown floor/ceiling. A peer that has been quiet
+// longer than softRejectStreakDecay starts a fresh streak, so a peer that was
+// full an hour ago is not still held at the top of its backoff curve.
+func (p *Pool) softRejectCooldown(peerHash common.Hash) time.Duration {
+	now := time.Now()
+
+	p.failedPeersMu.Lock()
+	streak := p.softRejectStreaks[peerHash]
+	if streak.count == 0 || now.Sub(streak.last) > softRejectStreakDecay {
+		streak.count = 0
+	}
+	streak.count++
+	streak.last = now
+	p.softRejectStreaks[peerHash] = streak
+	count := streak.count
+	p.failedPeersMu.Unlock()
+
+	exp := count
+	if exp > softRejectStreakCap {
+		exp = softRejectStreakCap
+	}
+	cooldown := softRejectBaseCooldown
+	for i := 1; i < exp; i++ {
+		cooldown *= 2
+	}
+
+	if cooldown < minAdaptiveCooldown {
+		cooldown = minAdaptiveCooldown
+	}
+	if cooldown > maxAdaptiveCooldown {
+		cooldown = maxAdaptiveCooldown
+	}
+
+	log.WithFields(logger.Fields{
+		"at":             "Pool.softRejectCooldown",
+		"phase":          "tunnel_build",
+		"peer_hash":      logutil.HashPrefix(peerHash),
+		"streak":         count,
+		"cooldown":       cooldown,
+		"failure_reason": reasonSoftReject,
+	}).Debug("applying exponential backoff for soft build rejection")
+
+	return cooldown
+}
+
+// ResetSoftRejectStreaks clears the L-02 soft-rejection backoff streak for each
+// peer that just accepted a tunnel build. A peer that accepted is demonstrably
+// not full, so its escalating backoff must not carry over from earlier refusals;
+// without this, a peer that soft-rejected a few times before eventually
+// accepting would stay penalized even after proving healthy.
+func (p *Pool) ResetSoftRejectStreaks(hops []common.Hash) {
+	if len(hops) == 0 {
+		return
+	}
+	p.failedPeersMu.Lock()
+	for _, h := range hops {
+		delete(p.softRejectStreaks, h)
+	}
+	p.failedPeersMu.Unlock()
 }
 
 func baseCooldownForFailureReason(reason string) time.Duration {
@@ -1859,14 +1979,27 @@ func (p *Pool) CleanupFailedPeers() {
 		}
 	}
 
-	if len(cleaned) > 0 {
+	// L-02: evict soft-rejection backoff streaks that have decayed (no rejection
+	// for softRejectStreakDecay). A peer that has been quiet is no longer
+	// considered full, so its escalating backoff must not linger indefinitely.
+	var streaksCleaned int
+	for hash, streak := range p.softRejectStreaks {
+		if now.Sub(streak.last) > softRejectStreakDecay {
+			delete(p.softRejectStreaks, hash)
+			streaksCleaned++
+		}
+	}
+
+	if len(cleaned) > 0 || streaksCleaned > 0 {
 		log.WithFields(logger.Fields{
-			"at":            "Pool.CleanupFailedPeers",
-			"phase":         "tunnel_build",
-			"cleaned_count": len(cleaned),
-			"remaining":     len(p.failedPeers),
-			"cooldown":      "adaptive",
-		}).Debug("cleaned up expired failed peer entries")
+			"at":                "Pool.CleanupFailedPeers",
+			"phase":             "tunnel_build",
+			"cleaned_count":     len(cleaned),
+			"remaining":         len(p.failedPeers),
+			"streaks_cleaned":   streaksCleaned,
+			"streaks_remaining": len(p.softRejectStreaks),
+			"cooldown":          "adaptive",
+		}).Debug("cleaned up expired failed peer entries and soft-reject streaks")
 	}
 }
 

@@ -83,7 +83,7 @@ func (p *Pool) recordPeerPenalized(reason string) {
 	switch reason {
 	case "tunnel_build_failed_gateway_unreachable":
 		p.counters.penalizedUnreach.Add(1)
-	case "tunnel_build_failed_refused", "tunnel_build_failed_permanent":
+	case "tunnel_build_failed_refused", "tunnel_build_failed_permanent", reasonSoftReject:
 		p.counters.penalizedRefused.Add(1)
 	default:
 		p.counters.penalizedUnknown.Add(1)

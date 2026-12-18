@@ -391,6 +391,9 @@ func (tm *TunnelManager) handleSuccessfulBuild(matchingTunnel *tunnel.TunnelStat
 	matchingTunnel.SetState(tunnel.TunnelReady)
 	if pool := tm.getPoolForTunnel(matchingTunnel.IsInbound); pool != nil {
 		pool.InvalidateActiveCache()
+		// L-02: every hop that accepted this build proved itself not-full, so
+		// clear any soft-rejection backoff streak they had accumulated.
+		pool.ResetSoftRejectStreaks(matchingTunnel.Hops)
 	}
 
 	// Route the build success event to the appropriate window based on tunnel origin.
