@@ -81,8 +81,17 @@ type BindResult struct {
 // bindLoopback creates a listener on a loopback address without NAT traversal.
 // Extracted from BindWithNATTraversal to reduce nesting depth.
 func bindLoopback(cfg *BindConfig, host string) (*BindResult, error) {
+	return bindPlain(cfg, host, "loopback listener")
+}
+
+// bindPlain performs a local bind without NAT traversal, substituting
+// cfg.RequestedPort into the address when set. It is used both for loopback
+// bindings and as the bounded fallback when NAT traversal times out: a local
+// bind needs no NAT budget, so it must remain reachable on hosts where the
+// gateway is unresponsive.
+func bindPlain(cfg *BindConfig, host, logContext string) (*BindResult, error) {
 	listenCfg := net.ListenConfig{
-		Control: createReuseAddrControl("loopback listener"),
+		Control: createReuseAddrControl(logContext),
 	}
 
 	// Reconstruct the bind address, adding brackets for IPv6 addresses
@@ -123,32 +132,78 @@ func bindLoopback(cfg *BindConfig, host string) (*BindResult, error) {
 
 // bindWithNAT creates a listener with NAT traversal for non-loopback addresses.
 // Extracted from BindWithNATTraversal to reduce nesting depth.
-func bindWithNAT(cfg *BindConfig) (*BindResult, error) {
+//
+// The NAT-traversal library only checks the context at coarse checkpoints, so a
+// blocking protocol RPC (e.g. NAT-PMP GetExternalAddress, which can run ~128s
+// against an unresponsive gateway) is not interrupted by cfg.NATTimeout. To make
+// the timeout authoritative, the traversal call runs in a goroutine and we race
+// it against the deadline: on expiry we fall back to a plain local bind (which
+// needs no NAT budget) and close the listener if the goroutine finishes late.
+func bindWithNAT(cfg *BindConfig, host string) (*BindResult, error) {
 	natCtx, natCancel := context.WithTimeout(context.Background(), cfg.NATTimeout)
 	defer natCancel()
 
 	isTCP := strings.HasPrefix(strings.ToLower(cfg.Network), "tcp")
 
-	if isTCP {
-		listener, err := nattraversal.ListenWithFallbackContext(natCtx, cfg.RequestedPort)
-		if err != nil {
-			return nil, oops.Wrapf(err, "failed to create TCP listener with NAT traversal")
-		}
-		return &BindResult{
-			Listener:     listener,
-			BoundAddress: listener.Addr().String(),
-		}, nil
+	// The goroutine reports either a bound result or an error. Buffered so it
+	// never blocks if we have already returned on the deadline.
+	type bindOutcome struct {
+		result *BindResult
+		err    error
 	}
+	done := make(chan bindOutcome, 1)
 
-	// UDP
-	natPL, err := nattraversal.ListenPacketWithFallbackContext(natCtx, cfg.RequestedPort)
-	if err != nil {
-		return nil, oops.Wrapf(err, "failed to create UDP listener with NAT traversal")
+	go func() {
+		if isTCP {
+			listener, err := nattraversal.ListenWithFallbackContext(natCtx, cfg.RequestedPort)
+			if err != nil {
+				done <- bindOutcome{err: oops.Wrapf(err, "failed to create TCP listener with NAT traversal")}
+				return
+			}
+			done <- bindOutcome{result: &BindResult{
+				Listener:     listener,
+				BoundAddress: listener.Addr().String(),
+			}}
+			return
+		}
+
+		// UDP
+		natPL, err := nattraversal.ListenPacketWithFallbackContext(natCtx, cfg.RequestedPort)
+		if err != nil {
+			done <- bindOutcome{err: oops.Wrapf(err, "failed to create UDP listener with NAT traversal")}
+			return
+		}
+		done <- bindOutcome{result: &BindResult{
+			PacketConn:   natPL.PacketConn(),
+			BoundAddress: natPL.Addr().String(),
+		}}
+	}()
+
+	select {
+	case outcome := <-done:
+		return outcome.result, outcome.err
+	case <-natCtx.Done():
+		// Deadline exceeded: the underlying RPC is still running. Fall back to a
+		// plain local bind so the transport can still start, and close the NAT
+		// listener if the goroutine eventually succeeds so we don't leak the socket.
+		go func() {
+			outcome := <-done
+			if outcome.result != nil {
+				if outcome.result.Listener != nil {
+					_ = outcome.result.Listener.Close()
+				}
+				if outcome.result.PacketConn != nil {
+					_ = outcome.result.PacketConn.Close()
+				}
+			}
+		}()
+		log.WithFields(map[string]interface{}{
+			"at":     "bindWithNAT",
+			"port":   cfg.RequestedPort,
+			"reason": "NAT traversal exceeded timeout; using plain bind fallback",
+		}).Warnf("NAT traversal timed out after %v, falling back to plain bind", cfg.NATTimeout)
+		return bindPlain(cfg, host, "NAT-timeout fallback listener")
 	}
-	return &BindResult{
-		PacketConn:   natPL.PacketConn(),
-		BoundAddress: natPL.Addr().String(),
-	}, nil
 }
 
 // BindWithNATTraversal binds the specified port with NAT traversal.
@@ -178,7 +233,7 @@ func BindWithNATTraversal(cfg *BindConfig) (*BindResult, error) {
 	}
 
 	// Non-loopback — attempt NAT traversal with timeout
-	return bindWithNAT(cfg)
+	return bindWithNAT(cfg, host)
 }
 
 // extractHostFromListenerAddress parses and returns the host from ListenerAddress.

@@ -366,6 +366,35 @@ func TestProbeAndBindWithNATTraversal_UDPWildcard(t *testing.T) {
 	t.Logf("UDP wildcard probed and bound to %s", result.BoundAddress)
 }
 
+// TestBindWithNATTraversal_TimeoutIsEnforced guards against the regression where
+// a blocking NAT-PMP RPC (go-nat-pmp can run ~128s against an unresponsive
+// gateway) ignored cfg.NATTimeout and hung the whole bind. The bind must complete
+// within a wall-clock bound far shorter than that, falling back to a plain bind.
+// Skipped in CI where NAT probing is unavailable.
+func TestBindWithNATTraversal_TimeoutIsEnforced(t *testing.T) {
+	if os.Getenv("GO_I2P_INTEGRATION_NAT") != "" {
+		t.Skip("Skipping NAT timeout test in CI: UPnP/NAT-PMP fails in action runners")
+	}
+
+	cfg := DefaultBindConfig("tcp", ":0")
+	cfg.NATTimeout = 2 * time.Second
+
+	start := time.Now()
+	result, err := BindWithNATTraversal(cfg)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err, "bind should fall back to a plain bind rather than error on NAT timeout")
+	require.NotNil(t, result)
+	defer result.Listener.Close()
+
+	// The go-nat-pmp RPC can take up to ~128s; with the timeout enforced we must
+	// return within the NAT budget plus a generous scheduling margin.
+	assert.Less(t, elapsed, 30*time.Second,
+		"bind took %v; NAT timeout is not being enforced (NAT-PMP RPC likely unbounded)", elapsed)
+
+	t.Logf("bind completed in %v (NATTimeout=%v)", elapsed, cfg.NATTimeout)
+}
+
 // TestBindWithNATTraversal_InvalidAddress tests binding with an invalid address
 func TestBindWithNATTraversal_InvalidAddress(t *testing.T) {
 	cfg := DefaultBindConfig("tcp", "not-a-valid-address")
