@@ -122,6 +122,15 @@ func createTestRouterConfig(tmpDir string) *config.RouterConfig {
 		// ~410s wall-clock and the round-0 Start() error seen on CI. Testnet
 		// routes bootstrap through the single best-effort path instead.
 		Testnet: true,
+		// Disable UPnP/NAT-PMP so the transports bind plainly and never touch the
+		// gateway. With upnp_enabled=false the transports skip bind-time NAT
+		// discovery entirely (DisablePortMapping gates the bind, not just the
+		// post-bind port mapper). Otherwise a public/wildcard bind runs NAT-PMP
+		// discovery, whose GetExternalAddress RPC ignores the context and can block
+		// ~128s against an unresponsive gateway — leaking the traversal goroutine
+		// and its cleanup partner across every restart (the leak this guards).
+		// Unit-test routers must not touch the network.
+		UpnpEnabled: false,
 		I2CP: &config.I2CPConfig{
 			Enabled: false,
 		},

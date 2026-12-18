@@ -556,6 +556,16 @@ func bindOSAssignedPort(config *Config) (net.Listener, string, error) {
 // any other value binds that specific port. Both share the same fallback here
 // so the two paths cannot drift apart.
 func bindListenerWithFallback(transport *NTCP2Transport, config *Config, iport int) (net.Listener, string, error) {
+	// router.upnp_enabled=false (threaded in as DisablePortMapping) means "do not
+	// touch the gateway at all", so skip bind-time NAT discovery/mapping and bind
+	// plainly. Previously only the post-bind port mapper honored this flag, so a
+	// public bind still ran UPnP/NAT-PMP discovery — which can block ~128s against
+	// an unresponsive gateway and leak the traversal goroutine — even when the
+	// operator had disabled UPnP.
+	if config.DisablePortMapping {
+		return bindPlainTCPListener(config.ListenerAddress, iport)
+	}
+
 	if iport == 0 {
 		listener, boundAddr, err := bindOSAssignedPort(config)
 		if err == nil {

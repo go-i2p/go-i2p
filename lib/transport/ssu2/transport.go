@@ -448,6 +448,16 @@ func setupUDPListener(t *SSU2Transport, config *Config, ssu2Config *ssu2noise.SS
 // any other value binds that specific port. Both share the same fallback here
 // so the two paths cannot drift apart, mirroring ntcp2.bindListenerWithFallback.
 func bindPacketConnWithFallback(t *SSU2Transport, config *Config, iport int) (net.PacketConn, string, error) {
+	// router.upnp_enabled=false (threaded in as DisablePortMapping) means "do not
+	// touch the gateway at all", so skip bind-time NAT discovery/mapping and bind
+	// plainly. Previously only the post-bind port mapper honored this flag, so a
+	// public bind still ran UPnP/NAT-PMP discovery — which can block ~128s against
+	// an unresponsive gateway and leak the traversal goroutine — even when the
+	// operator had disabled UPnP. Mirrors ntcp2.bindListenerWithFallback.
+	if config.DisablePortMapping {
+		return bindPlainUDPConn(config.ListenerAddress, iport)
+	}
+
 	if iport == 0 {
 		conn, boundAddr, err := listenWithOSPort(config)
 		if err == nil {
