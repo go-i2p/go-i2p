@@ -181,7 +181,11 @@ func TestE2E_InboundTunnelCarriesDataToSession(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	destKey := h.inbound.buildSessionGarlicDecryptor(session.ID()).GetPublicKey()
+	key, ok := session.ECIESDecryptionKey()
+	require.True(t, ok)
+	receiver, err := i2np.NewGarlicSessionManager(key)
+	require.NoError(t, err)
+	destKey := receiver.GetPublicKey()
 	sender, err := i2np.GenerateGarlicSessionManager()
 	require.NoError(t, err)
 	builder, err := i2np.NewGarlicBuilderWithDefaults()
