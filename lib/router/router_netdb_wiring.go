@@ -201,7 +201,7 @@ func (r *Router) lookupLeaseSetFromNetwork(hash common.Hash) bool {
 		return false
 	}
 
-	floodfills, err := r.netdb.SelectFloodfillRouters(hash, leaseSetNetworkLookupFloodfillCount)
+	floodfills, err := r.netdb.SelectFloodfillRouters(netdb.RoutingKey(hash, time.Now()), leaseSetNetworkLookupFloodfillCount)
 	if err != nil || len(floodfills) == 0 {
 		log.WithError(err).WithFields(logger.Fields{
 			"at":   "lookupLeaseSetFromNetwork",

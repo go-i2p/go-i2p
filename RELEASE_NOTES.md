@@ -48,6 +48,9 @@ NTCP2 options serializer (11 bytes where the spec requires 12), `I2NPUnframer` (
 the spec defines two), the SSU2 `FragmentI2NPMessage`/`FrameI2NPToBlock` pair, and
 `ShortTunnelBuild.Bytes()`, which emitted unsendable cleartext records.
 
+LeaseSet lookups now ask the floodfills closest to the daily routing key, where LeaseSets are published.
+They used the bare destination hash and mostly asked routers that did not have the answer.
+
 A note on I2NP TunnelBuild (21) and TunnelBuildReply (22), which an earlier release removed as
 "deprecated": the specification's message registry does label them deprecated, but the normative notes
 for those same two messages state they "has not been deprecated. Routers must implement." The removed
