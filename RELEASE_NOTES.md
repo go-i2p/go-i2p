@@ -43,6 +43,9 @@ the framing, validation and NetDB record type instead of being parsed and discar
 reported in KBps as the spec defines rather than bytes per second. `[String]` fields use the specified
 one-byte length prefix.
 
+Application data now names the destination it is for, as Java I2P requires. Java routers discard data sent
+with local delivery instructions.
+
 Noncompliant dead APIs were deleted after confirming the live path uses a conformant replacement: the
 NTCP2 options serializer (11 bytes where the spec requires 12), `I2NPUnframer` (a four-byte prefix where
 the spec defines two), the SSU2 `FragmentI2NPMessage`/`FrameI2NPToBlock` pair, and

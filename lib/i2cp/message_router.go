@@ -312,7 +312,7 @@ func (mr *MessageRouter) buildPlaintextGarlicMessage(
 		return nil, oops.Errorf("failed to create garlic builder: %w", err)
 	}
 
-	if err := garlicBuilder.AddLocalDeliveryClove(dataMsg, 1); err != nil {
+	if err := garlicBuilder.AddDestinationDeliveryClove(dataMsg, 1, destinationHash); err != nil {
 		log.WithFields(logger.Fields{
 			"at":          "i2cp.MessageRouter.buildPlaintextGarlicMessage",
 			"sessionID":   session.ID(),
