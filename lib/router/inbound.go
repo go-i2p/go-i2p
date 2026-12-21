@@ -195,12 +195,8 @@ func (h *InboundMessageHandler) CreateEndpointForSession(tunnelID tunnel.TunnelI
 		return nil, oops.Errorf("cannot create endpoint for session %d: I2CP session manager not configured", sessionID)
 	}
 
-	// Build the per-session garlic decryptor from the destination's ECIES key so
-	// inbound end-to-end-encrypted garlic can be decrypted before delivery.
-	decryptor := h.buildSessionGarlicDecryptor(sessionID)
-
 	// Create the message handler that decrypts and delivers messages to the I2CP session
-	messageHandler := h.createMessageHandler(sessionID, decryptor)
+	messageHandler := h.createMessageHandler(sessionID)
 
 	// Create the endpoint with the handler wired in
 	endpoint, err := tunnel.NewEndpoint(tunnelID, decryption, messageHandler)
@@ -500,13 +496,11 @@ func (h *InboundMessageHandler) decryptAndDeliver(tunnelID tunnel.TunnelID, data
 //     application payload from the Data clove(s).
 //  3. Looks up the I2CP session and queues each payload for delivery to the client.
 //
-// decryptor is the per-session garlic decryptor built from the destination's
-// encryption private key. When nil (no usable key), the handler falls back to
-// queuing the raw bytes so control/testing paths still function; this fallback
-// path cannot deliver real application data.
+// The key is looked up for every message, because a client supplies it with its
+// LeaseSet, after its first inbound tunnel exists.
 //
 // Returns a MessageHandler callback function.
-func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor *i2np.GarlicSessionManager) tunnel.MessageHandler {
+func (h *InboundMessageHandler) createMessageHandler(sessionID uint16) tunnel.MessageHandler {
 	return func(msgBytes []byte) error {
 		if h.sessionManager == nil {
 			return oops.Errorf("cannot deliver message for session %d: I2CP session manager not configured", sessionID)
@@ -522,7 +516,7 @@ func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor
 			return oops.Errorf("session %d not found", sessionID)
 		}
 
-		payloads, err := h.extractClientPayloads(sessionID, msgBytes, decryptor)
+		payloads, err := h.extractClientPayloads(session, msgBytes)
 		if err != nil {
 			return err
 		}
@@ -545,24 +539,11 @@ func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor
 	}
 }
 
-// extractClientPayloads turns the reassembled inbound message bytes into the
-// application payload(s) that should be delivered to the I2CP client.
-//
-// For client traffic the bytes are an I2NP Garlic message encrypted to the
-// destination: it is decrypted with the session's ECIES key and the Data clove
-// payload(s) are returned. If the bytes are not a garlic message, or no
-// decryptor is available, the raw bytes are returned unchanged (best-effort
-// fallback) so non-garlic/control and legacy paths keep working.
-func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes []byte, decryptor *i2np.GarlicSessionManager) ([][]byte, error) {
-	if decryptor == nil {
-		log.WithFields(logger.Fields{
-			"at":         "extractClientPayloads",
-			"session_id": sessionID,
-			"reason":     "no garlic decryptor for session",
-		}).Error("refusing inbound payload without garlic decryptor")
-		return nil, oops.Errorf("no garlic decryptor available for session %d", sessionID)
-	}
-
+// extractClientPayloads decrypts the I2NP Garlic message addressed to the
+// session's destination and returns the payloads of its Data cloves. Anything
+// that is not garlic is rejected.
+func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msgBytes []byte) ([][]byte, error) {
+	sessionID := session.ID()
 	inner := &i2np.BaseI2NPMessage{}
 	if err := inner.UnmarshalBinary(msgBytes); err != nil {
 		if err2 := inner.UnmarshalShortI2NP(msgBytes); err2 != nil {
@@ -574,7 +555,12 @@ func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes
 		return nil, oops.Errorf("expected I2NP garlic message for session %d, got %v", sessionID, inner.Type())
 	}
 
-	payloads, err := i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
+	var payloads [][]byte
+	err := session.WithGarlicDecryptor(func(decryptor *i2np.GarlicSessionManager) error {
+		var err error
+		payloads, err = i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
+		return err
+	})
 	if err != nil {
 		log.WithFields(logger.Fields{
 			"at":         "extractClientPayloads",
@@ -585,37 +571,6 @@ func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes
 	}
 
 	return payloads, nil
-}
-
-// buildSessionGarlicDecryptor constructs a per-session garlic decryptor from the
-// destination's ECIES-X25519 private key. Returns nil (with a warning) when the
-// session has no usable key, in which case inbound application data cannot be
-// decrypted for that session.
-func (h *InboundMessageHandler) buildSessionGarlicDecryptor(sessionID uint16) *i2np.GarlicSessionManager {
-	session, ok := h.sessionManager.GetSession(sessionID)
-	if !ok {
-		return nil
-	}
-
-	key, ok := session.ECIESDecryptionKey()
-	if !ok {
-		log.WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-			"reason":     "no ECIES private key available",
-		}).Warn("cannot build inbound garlic decryptor; inbound data delivery will be impaired")
-		return nil
-	}
-
-	decryptor, err := i2np.NewGarlicSessionManager(key)
-	if err != nil {
-		log.WithError(err).WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-		}).Error("failed to create inbound garlic decryptor for session")
-		return nil
-	}
-	return decryptor
 }
 
 // passthroughTunnelEncryptor is a no-op TunnelEncryptor used for exploratory /

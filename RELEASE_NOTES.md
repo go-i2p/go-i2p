@@ -17,6 +17,10 @@ it returns byte-identical, which is what lets us detect records modified in tran
 performed and a tampered tunnel is discarded. The default build expiration moved from 480 to the
 specified 600 seconds.
 
+Inbound session tunnels now decrypt with the session's current key. Each tunnel used to keep the key it saw
+when it was created, so a key supplied later with CreateLeaseSet2 was ignored and messages to that client were
+dropped. A session's tunnels also share their garlic state, so a peer can switch between them.
+
 NTCP2 now performs the protocol handshake on inbound connections instead of the generic transport one,
 validates block ordering, verifies the `s=`/`i=`/`v=` address options before dialing, accepts unpadded
 I2P base64 and addresses published as `"NTCP"`, stops fragmenting I2NP messages across ChaChaPoly
