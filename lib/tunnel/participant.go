@@ -97,6 +97,11 @@ type Participant struct {
 	// persistent next-hop failure to a single logged error per tunnel instead
 	// of one per arriving record.
 	failed atomic.Bool
+
+	// gateway is set when this hop is the tunnel's inbound gateway, and
+	// endpoint when it is the outbound endpoint. Both are nil in between.
+	gateway  *Gateway
+	endpoint *Endpoint
 }
 
 var (
@@ -115,6 +120,14 @@ var (
 	// than the tunnel's pinned previous hop (previous-hop pinning). The caller
 	// should drop the record; only the previous hop holds the layer key.
 	ErrWrongPrevHop = errors.New("transit record from wrong previous hop")
+
+	// ErrNotGateway is returned when wrapping messages at a hop that is not an
+	// inbound gateway.
+	ErrNotGateway = errors.New("participant is not an inbound gateway")
+
+	// ErrNotEndpoint is returned when delivering messages at a hop that is not an
+	// outbound endpoint.
+	ErrNotEndpoint = errors.New("participant is not an outbound endpoint")
 )
 
 // isDuplicateIV implements the per-tunnel IV-bloom: a 256-entry table indexed by
@@ -293,17 +306,7 @@ func (p *Participant) NextHopTunnel() TunnelID {
 //   - Every hop encrypts, in both directions. The tunnel's creator is the one that
 //     decrypts: in advance for outbound tunnels, on receipt for inbound ones.
 func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, processedData []byte, err error) {
-	// Update last activity timestamp to track tunnel usage (configurable granularity)
-	// This helps detect idle tunnels that may be part of a resource exhaustion attack
-	// Only update if >= activityTimestampGranularitySec seconds have passed to reduce time.Now() syscall overhead
-	now := time.Now()
-	nowNano := now.UnixNano()
-	lastNano := p.lastActivity.Load()
-	// Check if enough seconds have passed (convert nanoseconds to seconds for comparison)
-	if (nowNano-lastNano)/1e9 >= activityTimestampGranularitySec {
-		// Use CompareAndSwap to handle concurrent updates without mutex
-		p.lastActivity.CompareAndSwap(lastNano, nowNano)
-	}
+	p.touch()
 
 	// Validate input size
 	if len(encryptedData) != TunnelMessageSize {
@@ -369,6 +372,62 @@ func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, process
 	}).Debug("Participant processed tunnel message")
 
 	return nextHopID, processed, nil
+}
+
+// touch updates the last activity timestamp to track tunnel usage.
+// It only updates if >= activityTimestampGranularitySec seconds have passed.
+func (p *Participant) touch() {
+	nowNano := time.Now().UnixNano()
+	lastNano := p.lastActivity.Load()
+	if (nowNano-lastNano)/1e9 >= activityTimestampGranularitySec {
+		// Use CompareAndSwap to handle concurrent updates without mutex
+		p.lastActivity.CompareAndSwap(lastNano, nowNano)
+	}
+}
+
+// IsGateway reports whether this hop is the tunnel's inbound gateway.
+func (p *Participant) IsGateway() bool {
+	return p.gateway != nil
+}
+
+// IsEndpoint reports whether this hop is the tunnel's outbound endpoint.
+func (p *Participant) IsEndpoint() bool {
+	return p.endpoint != nil
+}
+
+// Wrap splits an I2NP message into encrypted tunnel messages for the next hop.
+// Only valid for an inbound gateway.
+func (p *Participant) Wrap(msgBytes []byte) ([][]byte, error) {
+	if p.gateway == nil {
+		return nil, ErrNotGateway
+	}
+	p.touch()
+	records, err := p.gateway.SendWithDelivery(msgBytes, LocalDelivery())
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i], err = p.encryption.Encrypt(records[i]); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
+// Deliver unpacks a processed tunnel message and hands on the messages in it.
+// Only valid for an outbound endpoint.
+func (p *Participant) Deliver(processed []byte) error {
+	if p.endpoint == nil {
+		return ErrNotEndpoint
+	}
+	return p.endpoint.Receive(processed)
+}
+
+// stop releases the endpoint's background cleanup, if there is one.
+func (p *Participant) stop() {
+	if p.endpoint != nil {
+		p.endpoint.Stop()
+	}
 }
 
 // TunnelID returns this participant's tunnel ID.

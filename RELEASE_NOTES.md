@@ -22,6 +22,10 @@ tunnel's creator decrypts. It was reversed, so tunnel data could not cross Java 
 tunnels also get their own endpoint ID, instead of telling the last hop to forward to tunnel 0, and all hop
 layers are removed on receipt. Routers running earlier go-i2p versions cannot relay tunnel data for this one.
 
+The router now does its job at both ends of other routers' tunnels. As an inbound gateway it splits, encrypts
+and sends the messages it is given, and as an outbound endpoint it reassembles and delivers what comes out. It
+used to accept both roles and then drop the traffic.
+
 NTCP2 now performs the protocol handshake on inbound connections instead of the generic transport one,
 validates block ordering, verifies the `s=`/`i=`/`v=` address options before dialing, accepts unpadded
 I2P base64 and addresses published as `"NTCP"`, stops fragmenting I2NP messages across ChaChaPoly

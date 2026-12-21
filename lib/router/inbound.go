@@ -902,6 +902,10 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 		return oops.Wrapf(err, "previous-hop verification failed")
 	}
 
+	if participant.IsGateway() {
+		return oops.Errorf("tunnel %d starts here, it only takes TunnelGateway messages", tunnelID)
+	}
+
 	// Participant.Process expects exactly 1028 bytes: 4-byte tunnel ID + 1024-byte data.
 	// Reconstruct the wire-format message by prepending the tunnel ID.
 	fullMsg := make([]byte, 1028)
@@ -924,7 +928,22 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 		return oops.Wrapf(err, "failed to decrypt transit tunnel data")
 	}
 
-	// Forward to the next hop
+	if participant.IsEndpoint() {
+		if err := participant.Deliver(processed); err != nil {
+			return oops.Wrapf(err, "failed to deliver data leaving tunnel %d", tunnelID)
+		}
+		if h.participantManager != nil {
+			h.participantManager.ObserveTransitForwardedBytes(len(processed))
+		}
+		return nil
+	}
+
+	return h.relayToNextHop(tunnelID, participant, nextHopID, processed)
+}
+
+// relayToNextHop forwards a processed tunnel message and tears the tunnel down
+// if its next hop is gone.
+func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, participant *tunnel.Participant, nextHopID tunnel.TunnelID, processed []byte) error {
 	if err := h.forwardToNextHop(participant, nextHopID, processed); err != nil {
 		// A next-hop that cannot be resolved (no session / RouterInfo) is a
 		// persistent condition for this tunnel, not a transient one: mark the
