@@ -596,23 +596,23 @@ func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash c
 		return oops.Errorf("cannot register participant for tunnel %d: IV key is zero", tunnelID)
 	}
 
-	// Create the tunnel decryption using the layer and IV keys from the build request
+	// Create the tunnel encryption using the layer and IV keys from the build request
 	// Convert session_key.SessionKey to tunnel.TunnelKey (both are [32]byte)
 	var tunnelLayerKey, tunnelIVKey tunnel.TunnelKey
 	copy(tunnelLayerKey[:], layerKey[:])
 	copy(tunnelIVKey[:], ivKey[:])
 
-	decryption, err := tunnel.NewAESEncryptor(tunnelLayerKey, tunnelIVKey)
+	encryption, err := tunnel.NewAESEncryptor(tunnelLayerKey, tunnelIVKey)
 	if err != nil {
-		return oops.Errorf("failed to create tunnel decryption: %w", err)
+		return oops.Errorf("failed to create tunnel encryption: %w", err)
 	}
 
-	// Create the participant with proper decryption and next hop routing info
+	// Create the participant with proper encryption and next hop routing info
 	now := time.Now()
 	participant := &Participant{
 		tunnelID:      tunnelID,
 		createdAt:     now,
-		decryption:    decryption,
+		encryption:    encryption,
 		nextHopIdent:  nextHopIdent,
 		nextHopTunnel: nextHopTunnel,
 	}

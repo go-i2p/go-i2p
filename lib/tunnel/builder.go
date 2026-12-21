@@ -73,16 +73,17 @@ type BuildTunnelRequest struct {
 // and tunnel IDs needed to encrypt and route data through the new tunnel.
 // See [I2P Spec: Tunnel Creation ECIES](https://github.com/i2p/i2p.www/blob/master/i2p2www/spec/tunnel-creation-ecies.rst) for the build protocol.
 type TunnelBuildResult struct {
-	TunnelID        TunnelID                       // The generated tunnel ID
-	GatewayTunnelID TunnelID                       // Inbound gateway receive tunnel ID
-	Hops            []router_info.RouterInfo       // Selected router hops
-	Records         []BuildRequestRecord           // Build records for each hop
-	OurIdentity     common.Hash                    // Our router identity hash, needed to build the inbound phony record
-	ReplyKeys       []session_key.SessionKey       // Reply decryption keys for each hop
-	ReplyIVs        [][buildrecord.ReplyIVLen]byte // Reply IVs for each hop
-	NoiseHashes     [][32]byte                     // Per-hop Noise transcript hashes (m_H) for STBM reply AEAD decryption
-	UseShortBuild   bool                           // True if using Short Tunnel Build (STBM), false for Variable Tunnel Build
-	IsInbound       bool                           // True if this is an inbound tunnel
+	TunnelID         TunnelID                       // The generated tunnel ID
+	GatewayTunnelID  TunnelID                       // Inbound gateway receive tunnel ID
+	EndpointTunnelID TunnelID                       // Our own receive tunnel ID (inbound only)
+	Hops             []router_info.RouterInfo       // Selected router hops
+	Records          []BuildRequestRecord           // Build records for each hop
+	OurIdentity      common.Hash                    // Our router identity hash, needed to build the inbound phony record
+	ReplyKeys        []session_key.SessionKey       // Reply decryption keys for each hop
+	ReplyIVs         [][buildrecord.ReplyIVLen]byte // Reply IVs for each hop
+	NoiseHashes      [][32]byte                     // Per-hop Noise transcript hashes (m_H) for STBM reply AEAD decryption
+	UseShortBuild    bool                           // True if using Short Tunnel Build (STBM), false for Variable Tunnel Build
+	IsInbound        bool                           // True if this is an inbound tunnel
 
 	// RecordSlots maps PATH ENTRY index -> wire slot index, populated when the
 	// build message is serialized. Build record order is randomized so middle
@@ -232,6 +233,16 @@ func (tb *TunnelBuilder) CreateBuildRequest(req BuildTunnelRequest) (*TunnelBuil
 	// The primary tunnel ID is the first hop's receive tunnel ID
 	logTunnelIDGenerated(hopTunnelIDs[0])
 
+	// The last hop of an inbound tunnel always forwards to us.
+	var endpointTunnelID TunnelID
+	if req.IsInbound {
+		if endpointTunnelID, err = generateTunnelID(); err != nil {
+			return nil, oops.Errorf("failed to generate endpoint tunnel ID: %w", err)
+		}
+		req.ReplyTunnelID = endpointTunnelID
+		req.ReplyGateway = req.OurIdentity
+	}
+
 	records, replyKeys, replyIVs, err := tb.createAllHopRecords(req, hopTunnelIDs, peers)
 	if err != nil {
 		return nil, err
@@ -242,15 +253,16 @@ func (tb *TunnelBuilder) CreateBuildRequest(req BuildTunnelRequest) (*TunnelBuil
 	gatewayTunnelID := hopTunnelIDs[0]
 
 	return &TunnelBuildResult{
-		TunnelID:        hopTunnelIDs[0],
-		GatewayTunnelID: gatewayTunnelID,
-		Hops:            peers,
-		Records:         records,
-		OurIdentity:     req.OurIdentity,
-		ReplyKeys:       replyKeys,
-		ReplyIVs:        replyIVs,
-		UseShortBuild:   req.UseShortBuild,
-		IsInbound:       req.IsInbound,
+		TunnelID:         hopTunnelIDs[0],
+		GatewayTunnelID:  gatewayTunnelID,
+		EndpointTunnelID: endpointTunnelID,
+		Hops:             peers,
+		Records:          records,
+		OurIdentity:      req.OurIdentity,
+		ReplyKeys:        replyKeys,
+		ReplyIVs:         replyIVs,
+		UseShortBuild:    req.UseShortBuild,
+		IsInbound:        req.IsInbound,
 	}, nil
 }
 
@@ -356,14 +368,15 @@ func (tb *TunnelBuilder) createZeroHopInboundResult(req BuildTunnelRequest) (*Tu
 		"reason":    "zero-hop inbound tunnel built locally; no build message required",
 	}).Debug("created zero-hop inbound tunnel")
 	return &TunnelBuildResult{
-		TunnelID:        tunnelID,
-		GatewayTunnelID: tunnelID,
-		Hops:            nil,
-		Records:         nil,
-		ReplyKeys:       nil,
-		ReplyIVs:        nil,
-		UseShortBuild:   req.UseShortBuild,
-		IsInbound:       true,
+		TunnelID:         tunnelID,
+		GatewayTunnelID:  tunnelID,
+		EndpointTunnelID: tunnelID,
+		Hops:             nil,
+		Records:          nil,
+		ReplyKeys:        nil,
+		ReplyIVs:         nil,
+		UseShortBuild:    req.UseShortBuild,
+		IsInbound:        true,
 	}, nil
 }
 

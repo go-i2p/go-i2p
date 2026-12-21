@@ -438,8 +438,8 @@ func (tm *TunnelManager) handleFailedBuild(matchingTunnel *tunnel.TunnelState, m
 	// W-1 fix: Unregister inbound exploratory tunnels that failed to complete
 	// their build, so they don't receive messages intended for tunnels that
 	// might reuse the same tunnel ID.
-	if matchingTunnel.IsInbound && (!known || !req.isClientTunnel) && tm.inboundHandler != nil {
-		tm.inboundHandler.UnregisterTunnel(matchingTunnel.ID)
+	if matchingTunnel.IsInbound && known && !req.isClientTunnel && tm.inboundHandler != nil {
+		tm.inboundHandler.UnregisterTunnel(req.endpointID)
 	}
 
 	tm.cleanupFailedTunnel(matchingTunnel.ID, matchingTunnel.IsInbound)
@@ -593,7 +593,7 @@ func (tm *TunnelManager) handleExpiredRequest(req *buildRequest, msgID int, now 
 	// W-1 fix: Unregister inbound exploratory tunnels that expired, so they don't
 	// receive messages intended for tunnels that might reuse the same tunnel ID.
 	if req.isInbound && !req.isClientTunnel && tm.inboundHandler != nil {
-		tm.inboundHandler.UnregisterTunnel(req.tunnelID)
+		tm.inboundHandler.UnregisterTunnel(req.endpointID)
 	}
 
 	log.WithFields(logger.Fields{
@@ -610,7 +610,7 @@ func (tm *TunnelManager) handleExpiredRequest(req *buildRequest, msgID int, now 
 	// W-1 fix: Unregister inbound exploratory tunnels that have timed out,
 	// so they don't receive messages if the tunnel ID is reused.
 	if req.isInbound && !req.isClientTunnel && tm.inboundHandler != nil {
-		tm.inboundHandler.UnregisterTunnel(req.tunnelID)
+		tm.inboundHandler.UnregisterTunnel(req.endpointID)
 	}
 
 	tm.cleanupFailedTunnel(req.tunnelID, req.isInbound)
@@ -663,7 +663,7 @@ func (tm *TunnelManager) processExpiredBuild(messageID int, req *buildRequest) {
 	// W-1 fix: unregister inbound exploratory endpoints on build expiry so that
 	// the tunnel ID can be safely reused without receiving stale messages
 	if req.isInbound && tm.inboundHandler != nil {
-		tm.inboundHandler.UnregisterTunnel(req.tunnelID)
+		tm.inboundHandler.UnregisterTunnel(req.endpointID)
 	}
 
 	log.WithFields(logger.Fields{
