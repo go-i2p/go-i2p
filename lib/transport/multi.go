@@ -50,9 +50,8 @@ type TransportMuxer struct {
 	failedPeers    map[[32]byte]time.Time
 	peerCooldownMu sync.Mutex
 
-	// peerConnNotifier receives transport-layer connection feedback so that
-	// higher-level routing components (e.g. PeerTracker) can update peer
-	// reputation without coupling the transport packages to netdb.
+	// peerConnNotifier is told about peers no transport can reach. The outcome
+	// of each dial is reported by the transport that made it.
 	peerConnNotifier PeerConnNotifier
 
 	// acceptChan is a persistent channel fed by long-lived accept goroutines.
@@ -295,16 +294,9 @@ func (tmux *TransportMuxer) tryGetSessionFromTransport(t Transport, routerInfo r
 		"transport_index": index,
 	}).Debug("found compatible transport, attempting session")
 
-	if tmux.peerConnNotifier != nil {
-		tmux.peerConnNotifier.RecordTransportAttempt(peerHash, t.Name())
-	}
-
 	s, err := t.GetSession(routerInfo)
 	if err != nil {
 		elapsedMs := time.Since(startTime).Milliseconds()
-		if tmux.peerConnNotifier != nil {
-			tmux.peerConnNotifier.RecordTransportFailure(peerHash, t.Name(), err.Error())
-		}
 		logAt("(TransportMuxer) GetSession").WithFields(logger.Fields{
 			"phase":           "session_establishment",
 			"reason":          "session_creation_failed",
@@ -320,10 +312,6 @@ func (tmux *TransportMuxer) tryGetSessionFromTransport(t Transport, routerInfo r
 	}
 
 	elapsedMs := time.Since(startTime).Milliseconds()
-	if tmux.peerConnNotifier != nil {
-		tmux.peerConnNotifier.RecordTransportSuccess(peerHash, t.Name(), elapsedMs)
-	}
-
 	logAt("(TransportMuxer) GetSession").WithFields(logger.Fields{
 		"reason":          "session_established",
 		"transport_index": index,
@@ -508,11 +496,6 @@ func (tmux *TransportMuxer) handleSessionFailure(routerInfo router_info.RouterIn
 	if compatibleFound {
 		atomic.AddUint64(&tmux.sessionAllFailedTotal, 1)
 		tmux.logAllTransportsFailed(routerInfo)
-
-		// Notify peer tracker of transport failure
-		if tmux.peerConnNotifier != nil {
-			tmux.peerConnNotifier.RecordTransportFailure(peerHash, "all", "all compatible transports failed to establish session")
-		}
 	} else {
 		atomic.AddUint64(&tmux.sessionNoCompatibleTotal, 1)
 		tmux.logNoTransportError(routerInfo)
