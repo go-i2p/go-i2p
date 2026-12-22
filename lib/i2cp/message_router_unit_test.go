@@ -1,6 +1,8 @@
 package i2cp
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	common "github.com/go-i2p/common/data"
@@ -233,6 +235,52 @@ func TestRouteOutboundMessageZeroHopTunnelRejected(t *testing.T) {
 	// Verify status callback reported no tunnels
 	assert.Equal(t, uint8(MessageStatusNoTunnels), receivedStatus,
 		"status callback should report MessageStatusNoTunnels for zero-hop tunnel rejection")
+}
+
+// TestRouteOutboundMessageUnreachableFirstHop checks that a message goes out
+// through another tunnel when the first hop of the selected one is unreachable,
+// and that only an unreachable first hop costs a tunnel its place in the pool.
+func TestRouteOutboundMessageUnreachableFirstHop(t *testing.T) {
+	tests := []struct {
+		name        string
+		sendErr     error
+		wantSent    bool
+		wantTunnels int
+	}{
+		{"unreachable", fmt.Errorf("no session: %w", tunnel.ErrGatewayUnreachable), true, 1},
+		{"queue full", errors.New("send queue full"), false, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session, garlicMgr, capture, records, resolver := setupMessageRouterTest(t)
+
+			failed := false
+			send := func(peer common.Hash, msg i2np.Message) error {
+				if !failed {
+					failed = true
+					return tt.sendErr
+				}
+				return capture(peer, msg)
+			}
+			router := NewMessageRouter(garlicMgr, send)
+			destHash, destPubKey := createTestDestAndPubKey()
+			resolver.add(destHash, createTestHash(), 0x5EED1234)
+			router.SetLeaseResolver(resolver)
+
+			err := router.RouteOutboundMessage(RouteRequest{
+				Session: session, DestinationHash: destHash, DestinationPubKey: destPubKey,
+				Payload: []byte("test message payload"),
+			})
+			if tt.wantSent {
+				require.NoError(t, err)
+				assert.Len(t, *records, 1)
+			} else {
+				require.Error(t, err)
+				assert.Empty(t, *records)
+			}
+			assert.Len(t, session.OutboundPool().GetActiveTunnels(), tt.wantTunnels)
+		})
+	}
 }
 
 // TestValidateAndSelectTunnelZeroHopRejection tests the validateAndSelectTunnel

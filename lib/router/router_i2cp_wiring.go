@@ -184,7 +184,7 @@ func (r *Router) wireI2CPMessageRouter(server *i2cp.Server) {
 	transportSend := func(peerHash common.Hash, msg i2np.Message) error {
 		session, sErr := r.GetSessionByHash(peerHash)
 		if sErr != nil {
-			return oops.Wrapf(sErr, "no session for peer %x", peerHash[:8])
+			return oops.Errorf("no session for peer %x: %w: %w", peerHash[:8], tunnel.ErrGatewayUnreachable, sErr)
 		}
 		return session.QueueSendI2NP(msg)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -1116,11 +1117,35 @@ func (p *Publisher) sendDatabaseStoreToFloodfill(hash common.Hash, data []byte, 
 	}
 
 	// For non-RouterInfo entries keep tunnel-anonymous publication behavior.
-	selectedTunnel, gatewayHash, err := p.selectAndValidateTunnel()
-	if err != nil {
-		return 0, err
+	var unreachable error
+	for attempt := 1; ; attempt++ {
+		selectedTunnel, gatewayHash, err := p.selectAndValidateTunnel()
+		if err != nil {
+			if unreachable != nil {
+				return 0, unreachable
+			}
+			return 0, err
+		}
+		token, err := p.sendDatabaseStoreThroughTunnel(selectedTunnel, gatewayHash, hash, data, dataType, floodfill)
+		if !errors.Is(err, tunnel.ErrGatewayUnreachable) {
+			return token, err
+		}
+		// Nothing can be sent through this tunnel any more, so try another.
+		p.pool.RemoveTunnel(selectedTunnel.ID)
+		unreachable = err
+		if attempt == maxTunnelAttempts {
+			return 0, err
+		}
 	}
+}
 
+// maxTunnelAttempts is how many outbound tunnels are tried for one message when
+// their first hops cannot be reached.
+const maxTunnelAttempts = 3
+
+// sendDatabaseStoreThroughTunnel sends a DatabaseStore message for a floodfill
+// through the given outbound tunnel.
+func (p *Publisher) sendDatabaseStoreThroughTunnel(selectedTunnel *tunnel.TunnelState, gatewayHash, hash common.Hash, data []byte, dataType byte, floodfill router_info.RouterInfo) (uint32, error) {
 	ffHash, err := floodfill.IdentHash()
 	if err != nil {
 		return 0, oops.Errorf("failed to get floodfill hash: %w", err)
@@ -1668,7 +1693,7 @@ func (p *Publisher) sendMessageThroughGateway(gatewayHash common.Hash, msg i2np.
 	// Get gateway router's RouterInfo from NetDB
 	gatewayRouterInfo, err := p.getGatewayRouterInfo(gatewayHash)
 	if err != nil {
-		return oops.Errorf("failed to get gateway RouterInfo: %w", err)
+		return oops.Errorf("failed to get gateway RouterInfo: %w: %w", tunnel.ErrGatewayUnreachable, err)
 	}
 
 	// Get or create transport session to gateway router
@@ -1680,7 +1705,7 @@ func (p *Publisher) sendMessageThroughGateway(gatewayHash common.Hash, msg i2np.
 	}
 	session, err := transport.GetSession(*gatewayRouterInfo)
 	if err != nil {
-		return oops.Errorf("failed to get transport session to gateway: %w", err)
+		return oops.Errorf("failed to get transport session to gateway: %w: %w", tunnel.ErrGatewayUnreachable, err)
 	}
 	defer transport.ReleaseSession()
 
