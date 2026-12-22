@@ -320,6 +320,30 @@ func TestSetIdentityKeepsListenerLimits(t *testing.T) {
 // fixtures
 // ---------------------------------------------------------------------------
 
+// TestDialWithTimeout_SilentPeer checks that a peer that never answers holds a
+// dial no longer than the timeout.
+func TestDialWithTimeout_SilentPeer(t *testing.T) {
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer silent.Close()
+	tr, _ := newBoundSSU2TransportWith(t, func(*Config) {})
+	defer func() { _ = tr.Close() }()
+
+	cfg, err := tr.createBaseDialConfig()
+	require.NoError(t, err)
+	_, peerStatic := genKey(t)
+	cfg.WithRemoteRouterHash(genRouterHash(t))
+	cfg.WithRemoteStaticKey(peerStatic)
+	cfg.RemoteIntroKey = make([]byte, introKeySize)
+	cfg.WithHandshakeTimeout(100 * time.Millisecond)
+	cfg.WithDestroyTimeout(time.Second)
+
+	start := time.Now()
+	_, err = tr.dialWithTimeout(silent.LocalAddr().(*net.UDPAddr), cfg, 200*time.Millisecond)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 700*time.Millisecond)
+}
+
 // transportUDPAddr returns the transport's plain UDP "host:port". Addr() yields an
 // *ssu2noise.SSU2Addr whose String() embeds a router hash and connection ID, which
 // net.ResolveUDPAddr cannot parse.
