@@ -69,6 +69,9 @@ type SSU2Session struct {
 	// peerTestLimiter enforces a per-session cap on PeerTest (Bob-role) relays.
 	// Burst of 3 with a sustained rate of 1/s (I2P spec allows infrequent tests).
 	peerTestLimiter *rate.Limiter
+
+	// peerTerminated is set once the peer has ended the session.
+	peerTerminated atomic.Bool
 }
 
 // NewSSU2Session creates a new SSU2 session and starts background workers.
@@ -121,6 +124,9 @@ func (s *SSU2Session) wireDataHandlerCallbacks() {
 func (s *SSU2Session) buildMergedCallbacks(extra *BlockCallbackConfig) ssu2noise.DataHandlerCallbacks {
 	cbs := ssu2noise.DataHandlerCallbacks{
 		OnTermination: func(_ uint64, reason uint8, _ []byte) {
+			if s.peerTerminated.Swap(true) {
+				return
+			}
 			recordSSU2PeerTermination()
 			s.Logger().WithField("termination_reason", reason).Warn("SSU2 session terminated by peer")
 			s.Cancel()
@@ -261,12 +267,19 @@ func (s *SSU2Session) CloseWithReason(reason ssu2noise.TerminationReason) error 
 		s.pendingMsgs = make(map[uint64]*pendingI2NP)
 		s.packetToPending = make(map[uint32]uint64)
 		s.pendingMsgsMu.Unlock()
-		s.drainSendQueue()
 		s.connMu.Lock()
 		conn := s.conn
 		s.connMu.Unlock()
-		if conn != nil {
-			err = conn.CloseWithReason(reason, nil)
+		if s.peerTerminated.Load() {
+			// The peer is gone: there is nothing to flush and no reply to wait for.
+			if conn != nil {
+				err = conn.CloseImmediate()
+			}
+		} else {
+			s.drainSendQueue()
+			if conn != nil {
+				err = conn.CloseWithReason(reason, nil)
+			}
 		}
 		s.Cancel()
 		s.WaitGroup().Wait()
@@ -325,7 +338,14 @@ func (s *SSU2Session) drainSendQueue() {
 }
 
 func (s *SSU2Session) sendWorker() {
-	defer s.WaitGroup().Done()
+	defer func() {
+		s.WaitGroup().Done()
+		// Close now that the peer has. A closing peer answers whatever an open
+		// connection sends it with another Termination, which can loop.
+		if s.peerTerminated.Load() {
+			safeGo("SSU2Session.peerTerminated", func() { _ = s.Close() })
+		}
+	}()
 	ticker := time.NewTicker(retransmitTickInterval)
 	defer ticker.Stop()
 
