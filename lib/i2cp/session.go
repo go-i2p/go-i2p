@@ -18,6 +18,7 @@ import (
 	"github.com/go-i2p/common/key_certificate"
 	"github.com/go-i2p/common/lease"
 	"github.com/go-i2p/common/lease_set2"
+	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
@@ -253,6 +254,12 @@ type Session struct {
 
 	// Client-provided encryption keys from CreateLeaseSet2 (for decrypting inbound messages)
 	clientEncryptionKeys map[uint16][]byte // KeyType -> Private key data
+
+	// See WithGarlicDecryptor.
+	garlicMu     sync.RWMutex
+	garlic       *i2np.GarlicSessionManager
+	garlicKey    [32]byte
+	garlicClosed bool
 }
 
 // StorePrivateKeys stores client-provided encryption keys from CreateLeaseSet2.
@@ -1749,6 +1756,8 @@ func (s *Session) Stop() {
 
 		// Wait for maintenance goroutine to exit
 		s.maintWg.Wait()
+
+		s.closeGarlicDecryptor()
 
 		// Drain incoming message queue. Bound the drain by the channel
 		// capacity so a producer racing with Stop (which observed
