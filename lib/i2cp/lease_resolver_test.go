@@ -265,3 +265,69 @@ func TestLeaseTarget_IsZero(t *testing.T) {
 	assert.False(t, LeaseTarget{TunnelID: 7}.IsZero())
 	assert.False(t, LeaseTarget{GatewayHash: gateway}.IsZero())
 }
+
+// ── refreshing ──────────────────────────────────────────────────────────────
+
+// refreshingFetcher stands in for a NetDB that finds a newer LeaseSet2 on the
+// network.
+type refreshingFetcher struct {
+	stubLeaseSetFetcher
+	newer     []byte
+	refreshes chan common.Hash
+}
+
+func (f *refreshingFetcher) RefreshLeaseSet(hash common.Hash) bool {
+	f.ls2 = f.newer
+	f.refreshes <- hash
+	return true
+}
+
+func TestLeaseResolver_RefreshesExpiredLeases(t *testing.T) {
+	session, ls2Bytes := createTestSessionWithLeaseSet(t)
+	defer session.Stop()
+
+	var gateway common.Hash
+	copy(gateway[:], "refreshed-gateway-hash-32-bytes!")
+	now := time.Now()
+	fetcher := &refreshingFetcher{refreshes: make(chan common.Hash, 1)}
+	fetcher.ls2 = leaseSet2WithLeases(t, session, ls2Bytes, []lease.Lease2{mustLease2(t, gateway, 1, now.Add(-time.Second))})
+	fetcher.newer = leaseSet2WithLeases(t, session, ls2Bytes, []lease.Lease2{mustLease2(t, gateway, 2, now.Add(9*time.Minute))})
+
+	target, err := NewLeaseResolver(fetcher).ResolveLease(createTestHash())
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), target.TunnelID, "must use the LeaseSet found on the network")
+}
+
+func TestLeaseResolver_RefreshesLeaseSetInUse(t *testing.T) {
+	session, ls2Bytes := createTestSessionWithLeaseSet(t)
+	defer session.Stop()
+
+	var gateway common.Hash
+	copy(gateway[:], "refreshed-gateway-hash-32-bytes!")
+	now := time.Now()
+	fetcher := &refreshingFetcher{refreshes: make(chan common.Hash, 2)}
+	fetcher.newer = leaseSet2WithLeases(t, session, ls2Bytes, []lease.Lease2{mustLease2(t, gateway, 1, now.Add(9*time.Minute))})
+	fetcher.ls2 = fetcher.newer
+	r := NewLeaseResolver(fetcher)
+	r.now = func() time.Time { return now }
+
+	resolve := func() {
+		_, err := r.ResolveLease(createTestHash())
+		require.NoError(t, err)
+	}
+	resolve()
+	now = now.Add(leaseSetRefreshInterval - time.Second)
+	resolve()
+	assert.Never(t, func() bool { return len(fetcher.refreshes) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+
+	now = now.Add(time.Second)
+	resolve()
+	select {
+	case hash := <-fetcher.refreshes:
+		assert.Equal(t, createTestHash(), hash)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a LeaseSet in use must be looked up again")
+	}
+	resolve()
+	assert.Never(t, func() bool { return len(fetcher.refreshes) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+}
