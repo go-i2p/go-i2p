@@ -134,6 +134,9 @@ type Router struct {
 	// NetDB subsystems (explorer + publisher verification).
 	lookupClient *netdb.DatabaseLookupClient
 
+	// leaseSetResolver finds LeaseSets missing from the local NetDB.
+	leaseSetResolver *netdb.KademliaResolver
+
 	// searchReplyPrefetcher consumes DatabaseSearchReply suggestions and
 	// asynchronously resolves suggested peers into local RouterInfos.
 	searchReplyPrefetcher *netdb.SearchReplyPrefetcher

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 // dialRecorder records which peers are asked for a session and refuses them.
 type dialRecorder struct {
+	mu     sync.Mutex
 	dialed []common.Hash
 }
 
@@ -24,6 +26,8 @@ func (d *dialRecorder) GetSession(ri router_info.RouterInfo) (netdb.I2NPSender, 
 	if err != nil {
 		return nil, err
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.dialed = append(d.dialed, hash)
 	return nil, oops.Errorf("not connected")
 }
@@ -43,14 +47,14 @@ func TestLeaseSetLookupAsksFloodfillsThatStoreIt(t *testing.T) {
 	require.NoError(t, err)
 	peers := &dialRecorder{}
 	r := &Router{
-		netdb:        db,
-		keystore:     keystore,
-		lookupClient: netdb.NewDatabaseLookupClient(peers),
-		running:      true,
+		netdb:            db,
+		keystore:         keystore,
+		leaseSetResolver: netdb.NewKademliaResolverWithTransport(db, nil, netdb.NewDatabaseLookupClient(peers), common.Hash{}),
+		running:          true,
 	}
 
 	closest := func(key common.Hash) (hashes []common.Hash) {
-		floodfills, err := db.SelectFloodfillRouters(key, leaseSetNetworkLookupFloodfillCount)
+		floodfills, err := db.SelectFloodfillRouters(key, 8)
 		require.NoError(t, err)
 		for _, ri := range floodfills {
 			hash, err := ri.IdentHash()
@@ -66,5 +70,5 @@ func TestLeaseSetLookupAsksFloodfillsThatStoreIt(t *testing.T) {
 	}
 
 	assert.False(t, r.lookupLeaseSetFromNetwork(dest))
-	assert.Equal(t, closest(netdb.RoutingKey(dest, time.Now())), peers.dialed)
+	assert.ElementsMatch(t, closest(netdb.RoutingKey(dest, time.Now())), peers.dialed)
 }
