@@ -127,7 +127,6 @@ func DefaultServerConfig() *ServerConfig {
 // connectionState tracks per-connection rate limiting and authentication state
 type connectionState struct {
 	conn              net.Conn
-	lastMessageTime   time.Time
 	lastResetTime     time.Time // L-NEW-4: tracks when counters were last zeroed (wall-clock epoch)
 	messageCount      int
 	bytesRead         uint64
