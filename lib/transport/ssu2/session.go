@@ -876,8 +876,8 @@ func (s *SSU2Session) dispatchReceived(frame []byte) error {
 	// Pending-message retirement is handled only by explicit ACK processing in
 	// OnACK using packet-number correlation.
 
-	msg := i2np.NewBaseI2NPMessage(0)
-	if err := msg.UnmarshalShortI2NP(frame); err != nil {
+	msg, err := i2np.ParseInboundShortI2NP(frame)
+	if err != nil {
 		s.Logger().WithError(err).Debug("Failed to parse I2NP message")
 		return nil // non-fatal: skip malformed frame
 	}
