@@ -242,15 +242,18 @@ func TestCreateMessageHandler(t *testing.T) {
 	session, err := sessionManager.CreateSession(nil, i2cp.DefaultSessionConfig())
 	require.NoError(t, err)
 
-	// A missing decryptor should fail closed rather than queue raw bytes.
-	msgHandler := handler.createMessageHandler(session.ID(), nil)
+	msgHandler := handler.createMessageHandler(session.ID())
 	assert.NotNil(t, msgHandler)
 
-	// Test handler with message
-	testMsg := []byte("test message payload")
-	err = msgHandler(testMsg)
+	// Without a decryptor the handler must fail closed rather than queue raw bytes.
+	session.Stop()
+	garlic, err := i2np.WrapInGarlicMessage(make([]byte, 128))
+	require.NoError(t, err)
+	raw, err := garlic.MarshalBinary()
+	require.NoError(t, err)
+	err = msgHandler(raw)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "no garlic decryptor")
+	assert.Contains(t, err.Error(), "is stopped")
 
 	// The handler should return before queuing anything for the client.
 	assert.NotNil(t, session)
@@ -265,10 +268,7 @@ func TestCreateMessageHandlerRejectsNonGarlicPayload(t *testing.T) {
 	session, err := sessionManager.CreateSession(nil, i2cp.DefaultSessionConfig())
 	require.NoError(t, err)
 
-	decryptor, err := i2np.GenerateGarlicSessionManager()
-	require.NoError(t, err)
-
-	msgHandler := handler.createMessageHandler(session.ID(), decryptor)
+	msgHandler := handler.createMessageHandler(session.ID())
 	assert.NotNil(t, msgHandler)
 
 	err = msgHandler([]byte("plain payload"))
@@ -289,7 +289,7 @@ func TestCreateMessageHandlerInvalidSession(t *testing.T) {
 	handler := NewInboundMessageHandler(sessionManager)
 
 	// Create handler for non-existent session
-	msgHandler := handler.createMessageHandler(9999, nil)
+	msgHandler := handler.createMessageHandler(9999)
 
 	// Should error
 	err := msgHandler([]byte("test"))
@@ -335,11 +335,7 @@ func TestInboundGarlicDecryptedAndDelivered(t *testing.T) {
 	garlicBytes, err := garlicMsg.MarshalBinary()
 	require.NoError(t, err)
 
-	// Build the per-session decryptor and message handler the same way the
-	// production registration path (CreateEndpointForSession) does.
-	decryptor := handler.buildSessionGarlicDecryptor(session.ID())
-	require.NotNil(t, decryptor, "session with an ECIES key must yield a decryptor")
-	msgHandler := handler.createMessageHandler(session.ID(), decryptor)
+	msgHandler := handler.createMessageHandler(session.ID())
 
 	require.NoError(t, msgHandler(garlicBytes))
 
@@ -349,30 +345,6 @@ func TestInboundGarlicDecryptedAndDelivered(t *testing.T) {
 	require.NotNil(t, received)
 	assert.Equal(t, appPayload, received.Payload,
 		"client must receive the decrypted payload, not raw garlic ciphertext")
-}
-
-// TestBuildSessionGarlicDecryptor_UsesKeystoreFallback verifies that a session
-// created without client-provided keys still yields a decryptor, using the
-// freshly generated destination keystore's ECIES key.
-func TestBuildSessionGarlicDecryptor_UsesKeystoreFallback(t *testing.T) {
-	sessionManager := i2cp.NewSessionManager()
-	handler := NewInboundMessageHandler(sessionManager)
-
-	session, err := sessionManager.CreateSession(nil, i2cp.DefaultSessionConfig())
-	require.NoError(t, err)
-
-	// A session with a router-generated destination has a keystore ECIES key,
-	// so a decryptor can always be built.
-	dec := handler.buildSessionGarlicDecryptor(session.ID())
-	assert.NotNil(t, dec)
-}
-
-// TestBuildSessionGarlicDecryptor_UnknownSession verifies a missing session
-// yields a nil decryptor without panicking.
-func TestBuildSessionGarlicDecryptor_UnknownSession(t *testing.T) {
-	sessionManager := i2cp.NewSessionManager()
-	handler := NewInboundMessageHandler(sessionManager)
-	assert.Nil(t, handler.buildSessionGarlicDecryptor(4242))
 }
 
 // TestConcurrentTunnelRegistration tests concurrent tunnel operations
@@ -728,8 +700,8 @@ func TestHandleTunnelDataTransitFullIntegration(t *testing.T) {
 		inner[i] = byte(i % 256)
 	}
 
-	// Encrypt to create the full 1028-byte tunnel message
-	encryptedMsg, err := aesEncryptor.Encrypt(inner)
+	// Remove the hop's layer in advance, as the tunnel's creator does
+	encryptedMsg, err := aesEncryptor.Decrypt(inner)
 	require.NoError(t, err)
 	require.Equal(t, 1028, len(encryptedMsg), "encrypted message must be 1028 bytes")
 
@@ -749,6 +721,7 @@ func TestHandleTunnelDataTransitFullIntegration(t *testing.T) {
 		sessionIVKey,
 		nextHopHash,        // next hop ident
 		buildRecordNextHop, // THIS is what Process should return
+		0,
 	)
 	require.NoError(t, err)
 

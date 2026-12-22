@@ -81,7 +81,9 @@ type TransportSendFunc func(peerHash common.Hash, msg i2np.Message) error
 // - nonce: Optional nonce value (0 if not applicable)
 type MessageStatusCallback func(messageID uint32, statusCode uint8, messageSize, nonce uint32)
 
-// NewMessageRouter creates a new message router with the given garlic session manager.
+// NewMessageRouter creates a new message router. With a nil garlicMgr, each
+// message is encrypted with the sending session's own key. A shared manager would
+// show every destination the same key, linking the sessions to each other.
 // The transportSend callback will be used to send encrypted messages to the network.
 // Accepts any implementation of GarlicMessageEncryptor, including *i2np.GarlicSessionManager and test mocks.
 func NewMessageRouter(garlicMgr GarlicMessageEncryptor, transportSend TransportSendFunc) *MessageRouter {
@@ -260,10 +262,6 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 	destinationPubKey [32]byte,
 	payload []byte,
 ) (i2np.Message, error) {
-	if mr.garlicSessions == nil {
-		return nil, oops.Errorf("garlic session manager not initialized for session %d", session.ID())
-	}
-
 	log.WithFields(logger.Fields{
 		"at":          "i2cp.MessageRouter.buildEncryptedGarlicMessage",
 		"sessionID":   session.ID(),
@@ -343,11 +341,17 @@ func (mr *MessageRouter) encryptGarlicMessage(
 	destinationPubKey [32]byte,
 	clovePayloads [][]byte,
 ) ([]byte, error) {
-	encryptedGarlic, err := mr.garlicSessions.EncryptGarlicMessage(
-		destinationHash,
-		destinationPubKey,
-		clovePayloads,
-	)
+	var encryptedGarlic []byte
+	var err error
+	if mr.garlicSessions != nil {
+		encryptedGarlic, err = mr.garlicSessions.EncryptGarlicMessage(destinationHash, destinationPubKey, clovePayloads)
+	} else {
+		err = session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+			var err error
+			encryptedGarlic, err = g.EncryptToPeer(destinationHash, destinationPubKey, clovePayloads)
+			return err
+		})
+	}
 	if err != nil {
 		log.WithFields(logger.Fields{
 			"at":          "i2cp.MessageRouter.encryptGarlicMessage",

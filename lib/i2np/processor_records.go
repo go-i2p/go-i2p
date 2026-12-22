@@ -719,6 +719,7 @@ func (p *MessageProcessor) handleAcceptedBuildRecord(messageID, index int, recor
 		record.IVKey,
 		record.NextIdent,
 		record.NextTunnel,
+		record.Flag,
 	)
 	if err != nil {
 		log.WithError(err).WithFields(logger.Fields{
