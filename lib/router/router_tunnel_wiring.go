@@ -5,6 +5,7 @@ import (
 	"time"
 
 	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/go-i2p/lib/config"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/go-i2p/lib/util/logutil"
@@ -19,8 +20,8 @@ import (
 // initializeMessageRouter sets up message routing with NetDB integration
 func (r *Router) initializeMessageRouter() error {
 	messageConfig := i2np.I2NPMessageDispatcherConfig{
-		MaxRetries:     3,
-		DefaultTimeout: 30 * time.Second,
+		MaxRetries:     tunnelReplyMaxRetries,
+		DefaultTimeout: tunnelReplyDefaultTimeout,
 		EnableLogging:  true,
 	}
 	r.messageRouter = i2np.NewI2NPMessageDispatcher(messageConfig)
@@ -60,7 +61,18 @@ func (r *Router) wireDispatcherTunnelManager() {
 
 // wireParticipantManager initializes and wires the participant manager for transit tunnels.
 func (r *Router) wireParticipantManager() {
-	r.participantManager = tunnel.NewManager()
+	// Build the manager from the operator's tunnel config so the documented
+	// participation limits (tunnel.max_participating_tunnels,
+	// participating_limits_enabled, per_source_rate_limit_enabled,
+	// max_build_requests_per_minute, ...) actually reach the manager that
+	// enforces them. tunnel.NewManager() would use the hardcoded defaults and
+	// silently ignore every tunnel.* limit. Fall back to defaults only when the
+	// router has no tunnel config.
+	tunnelCfg := config.Defaults().Tunnel
+	if r.cfg != nil && r.cfg.Tunnel != nil {
+		tunnelCfg = *r.cfg.Tunnel
+	}
+	r.participantManager = tunnel.NewManagerWithConfig(tunnelCfg)
 	r.messageRouter.GetProcessor().SetParticipantManager(r.participantManager)
 	r.messageRouter.GetProcessor().SetBuildReplyForwarder(&transportBuildReplyForwarder{sessionProvider: r})
 	// Apply the no-transit policy: hidden mode or AcceptTunnels=false both
@@ -98,25 +110,40 @@ func (r *Router) wireTunnelDataHandler() {
 	}
 }
 
-// wireTunnelGatewayHandler wires a TunnelGateway handler that re-parses the
-// inner I2NP message from the gateway payload and dispatches it through the
-// message processor. This is needed so that STBM build replies (type 26)
-// wrapped inside a TunnelGateway (type 19) are properly processed.
+// wireTunnelGatewayHandler wires the handler for TunnelGateway (type 19)
+// messages sent directly to us for one of our own inbound tunnels.
 func (r *Router) wireTunnelGatewayHandler() {
+	var pool *tunnel.Pool
+	if r.tunnelManager != nil {
+		pool = r.tunnelManager.GetInboundPool()
+	}
+	processor := r.messageRouter.GetProcessor()
 	r.messageRouter.GetProcessor().SetTunnelGatewayHandler(&tunnelGatewayDispatcher{
-		processor: r.messageRouter.GetProcessor(),
+		inboundPool: pool,
+		localDeliver: func(_ tunnel.TunnelID, payload []byte) error {
+			inner := &i2np.BaseI2NPMessage{}
+			if err := inner.UnmarshalBinary(payload); err != nil {
+				if err2 := inner.UnmarshalShortI2NP(payload); err2 != nil {
+					return oops.Errorf("parse inner I2NP for inbound tunnel: %v", err2)
+				}
+			}
+			inner.SetReceivedViaTunnel(true)
+			return processor.ProcessMessage(inner)
+		},
 	})
-	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("TunnelGateway dispatcher wired into message processor")
+	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("TunnelGateway IBGW dispatcher wired into message processor")
 }
 
-// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler by parsing the
-// inner I2NP message from a TunnelGateway payload and re-dispatching it.
+// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler for our own
+// inbound tunnels. We are their endpoint, so payloads are delivered locally
+// instead of travelling through the hops back to us.
 type tunnelGatewayDispatcher struct {
-	processor *i2np.MessageProcessor
+	inboundPool *tunnel.Pool
+	// localDeliver processes a payload in our own router context.
+	localDeliver func(tunnelID tunnel.TunnelID, payload []byte) error
 }
 
-// HandleGateway parses and dispatches an inner I2NP message carried in a
-// TunnelGateway payload.
+// HandleGateway delivers a TunnelGateway payload for one of our inbound tunnels.
 func (d *tunnelGatewayDispatcher) HandleGateway(tunnelID tunnel.TunnelID, payload []byte) error {
 	// BUG-4 fix: use the short-format minimum (9 bytes) as the floor so that
 	// valid 9–15 byte short I2NP messages are not rejected before the fallback
@@ -124,28 +151,33 @@ func (d *tunnelGatewayDispatcher) HandleGateway(tunnelID tunnel.TunnelID, payloa
 	if len(payload) < i2np.ShortI2NPHeaderSize {
 		return oops.Errorf("TunnelGateway payload too short: %d bytes", len(payload))
 	}
-	inner := &i2np.BaseI2NPMessage{}
-	if err := inner.UnmarshalBinary(payload); err != nil {
-		// Fall back to short I2NP format (9-byte header) in case the payload
-		// uses NTCP2 short format.
-		inner2 := &i2np.BaseI2NPMessage{}
-		if err2 := inner2.UnmarshalShortI2NP(payload); err2 != nil {
-			return oops.Wrapf(err, "failed to parse inner I2NP message from TunnelGateway payload (standard: %v, short: %v)", err, err2)
-		}
-		inner = inner2
+
+	if d.inboundPool == nil {
+		return oops.Errorf("TunnelGateway: no inbound pool to resolve tunnel %d", tunnelID)
 	}
-	// The inner message was delivered down an inbound tunnel. Mark it so the
-	// DatabaseStore reply-token security rule applies (spec: reply fields are
-	// ignored for tunnel-delivered stores).
-	inner.SetReceivedViaTunnel(true)
-	i2np.RecordExploratoryReplyStage(i2np.ExploratoryReplyStageTunnelGatewayParsed)
+	state, ok := d.inboundPool.GetTunnel(tunnelID)
+	if !ok {
+		return oops.Errorf("TunnelGateway: inbound tunnel %d not found", tunnelID)
+	}
+	if state.GetState() != tunnel.TunnelReady {
+		return oops.Errorf("TunnelGateway: inbound tunnel %d is not ready", tunnelID)
+	}
+	return d.deliverLocal(tunnelID, payload)
+}
+
+// deliverLocal dispatches a payload to our own router context.
+func (d *tunnelGatewayDispatcher) deliverLocal(tunnelID tunnel.TunnelID, payload []byte) error {
+	if d.localDeliver == nil {
+		return oops.Errorf("TunnelGateway: inbound tunnel %d has no local delivery path", tunnelID)
+	}
+	if err := d.localDeliver(tunnelID, payload); err != nil {
+		return oops.Wrapf(err, "TunnelGateway: failed to deliver payload locally for tunnel %d", tunnelID)
+	}
 	log.WithFields(logger.Fields{
 		"outer_tunnel_id": tunnelID,
-		"inner_type":      inner.Type(),
-		"inner_msg_id":    inner.MessageID(),
 		"payload_size":    len(payload),
-	}).Debug("TunnelGateway: dispatching inner I2NP message")
-	return d.processor.ProcessMessage(inner)
+	}).Debug("TunnelGateway: delivered payload locally for inbound tunnel")
+	return nil
 }
 
 // wireBuildRecordIdentity wires router identity and crypto keys for build record decryption.
@@ -192,10 +224,10 @@ func (r *Router) configureRouterHashOnPools(inboundPool, outboundPool *tunnel.Po
 		return oops.Errorf("router hash is empty after computation")
 	}
 
-	// Log the hash being set (first 16 chars in hex for debugging)
+	// Log the hash being set (a hex prefix for debugging)
 	hashHex := routerHash.String()
-	if len(hashHex) > 16 {
-		hashHex = hashHex[:16]
+	if len(hashHex) > maxLoggedHashChars {
+		hashHex = hashHex[:maxLoggedHashChars]
 	}
 
 	if outboundPool != nil {
@@ -414,7 +446,7 @@ func (r *Router) checkInboundPoolReady(inboundPool *tunnel.Pool, inboundReady ch
 func (r *Router) handleInboundReadinessTimeout(inboundPool, outboundPool *tunnel.Pool, inboundReady chan struct{}) {
 	log.WithFields(logger.Fields{
 		"at":      "handleInboundReadinessTimeout",
-		"timeout": 2 * tunnel.BuildTimeout,
+		"timeout": replyTimeoutMultiplier * tunnel.BuildTimeout,
 	}).Warn("inbound pool readiness timeout; enforcing fallback before releasing outbound gate")
 
 	// Force outbound to 1-hop first
@@ -549,8 +581,18 @@ func (r *Router) launchOutboundFallbackCheck(pool *tunnel.Pool) {
 // initializeTunnelManager creates and configures the tunnel manager for building and maintaining tunnels.
 // The tunnel manager coordinates tunnel building, maintains tunnel pools, and handles tunnel lifecycle.
 func (r *Router) initializeTunnelManager() error {
+	// Build the manager from the operator's tunnel config so the documented
+	// pool knobs (tunnel.min_pool_size, max_pool_size, length, lifetime,
+	// build_retries, replace_before_expiration, maintenance_interval) actually
+	// reach the inbound/outbound pools. NewTunnelManager() would use the
+	// hardcoded DefaultPoolConfig() and silently ignore every one of them.
+	// Fall back to defaults only when the router has no tunnel config.
+	tunnelCfg := config.Defaults().Tunnel
+	if r.cfg != nil && r.cfg.Tunnel != nil {
+		tunnelCfg = *r.cfg.Tunnel
+	}
 	// Create tunnel manager with NetDB as peer selector
-	tm := i2np.NewTunnelManager(r.netdb)
+	tm := i2np.NewTunnelManagerWithConfig(r.netdb, tunnelCfg)
 
 	// Set router as session provider for sending tunnel build messages
 	tm.SetSessionProvider(r)
@@ -624,12 +666,22 @@ func (r *Router) initializeGarlicRouter() {
 		tunnelPool = r.tunnelManager.GetOutboundPool()
 	}
 
-	// Create garlic message router with router infrastructure
-	gr := NewGarlicMessageRouter(
+	// Create garlic message router with router infrastructure. The drain worker
+	// pool size and queue depth are fed from performance.worker_pool_size and
+	// performance.message_queue_size (C1: these knobs previously never reached
+	// behavior). Zero/unset selects the built-in defaults.
+	var workerPoolSize, queueBuffer int
+	if r.cfg != nil && r.cfg.Performance != nil {
+		workerPoolSize = r.cfg.Performance.WorkerPoolSize
+		queueBuffer = r.cfg.Performance.MessageQueueSize
+	}
+	gr := NewGarlicMessageRouterWithLimits(
 		garlicNetDB,         // NetDB for LeaseSet/RouterInfo lookups
 		r.transports.Load(), // Transport for sending to peer routers
 		tunnelPool,          // Tunnel pool for DESTINATION and TUNNEL delivery
 		routerHash,          // Our identity for reflexive routing
+		workerPoolSize,      // performance.worker_pool_size
+		queueBuffer,         // performance.message_queue_size
 	)
 
 	// Set bidirectional references for LOCAL delivery recursion
@@ -683,30 +735,51 @@ func (r *Router) wireGarlicSessionManager() {
 	if r.tunnelManager != nil {
 		r.tunnelManager.SetGarlicKeyRegistrar(garlicMgr)
 	}
+	// Give the inbound handler the same manager so it can decrypt TunnelData
+	// frames addressed to tunnelID 0 - the dialect peers use to answer an inbound
+	// short-tunnel build (garlic keyed by the one-time tag the tunnel manager
+	// registered). Without this, those frames hit the unregistered-tunnel error
+	// and every inbound build reply is dropped before decryption (L-01).
+	if r.inboundHandler != nil {
+		r.inboundHandler.SetRouterGarlicSessionManager(garlicMgr)
+	}
+	// Start the ratchet cleanup loop, bounded by the router's lifecycle context.
+	// It periodically evicts expired sessions AND one-time garlic reply keys
+	// whose build reply never arrived (GN-009); without it those keys grow
+	// unbounded at the inbound-build rate. The loop exits on r.ctx cancellation,
+	// so it adds no goroutine past Stop().
+	garlicMgr.StartCleanupLoop(r.ctx)
+
+	// Track it so Close() can release the ratchet NS-replay-cache goroutine it
+	// owns; otherwise one goroutine leaks per router lifecycle (I2P-A-1).
+	r.garlicSessionManagers = append(r.garlicSessionManagers, garlicMgr)
 	log.WithFields(logger.Fields{"at": "wireGarlicSessionManager"}).Debug("Garlic session manager wired into message processor")
 }
 
 // getOurRouterHash returns our router's identity hash.
+// The identity hash depends only on the identity keypair, so the keystore
+// caches it; this returns the cached value without reconstructing a RouterInfo.
 // Returns an error if the hash cannot be computed.
 func (r *Router) getOurRouterHash() (common.Hash, error) {
-	log.WithField("at", "getOurRouterHash").Debug("constructing RouterInfo to derive identity hash")
-	ri, err := r.keystore.ConstructRouterInfo(nil)
-	if err != nil {
-		return common.Hash{}, oops.Wrapf(err, "failed to construct RouterInfo")
-	}
-	log.WithField("at", "getOurRouterHash").Debug("RouterInfo constructed, computing IdentHash")
-
-	hash, err := ri.IdentHash()
-	if err != nil {
-		return common.Hash{}, oops.Wrapf(err, "failed to get IdentHash")
+	r.keystoreMux.RLock()
+	ks := r.keystore
+	r.keystoreMux.RUnlock()
+	if ks == nil {
+		return common.Hash{}, oops.Errorf("router keystore not available (router may be shutting down)")
 	}
 
-	// DIAGNOSTIC: Log the RouterInfo hash to compare with garlic session manager key
+	// The keystore caches the identity hash keyed by the identity fingerprint,
+	// so this is cheap on the periodic cadence and never builds a default-caps
+	// / netId-2 throwaway RouterInfo.
+	hash, err := ks.IdentHash()
+	if err != nil {
+		return common.Hash{}, oops.Wrapf(err, "failed to compute router identity hash")
+	}
+
 	log.WithFields(logger.Fields{
 		"at":               "getOurRouterHash",
-		"router_info_hash": hash.String()[:16],
-	}).Info("Router identity hash computed - peers will look us up with this hash")
+		"router_info_hash": logutil.HashPrefix(hash),
+	}).Debug("Router identity hash (cached) - peers will look us up with this hash")
 
-	log.WithField("at", "getOurRouterHash").Debug("identity hash computed successfully")
 	return hash, nil
 }

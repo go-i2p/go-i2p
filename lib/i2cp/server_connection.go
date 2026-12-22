@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -197,7 +198,7 @@ func (s *Server) shouldRejectConnection(conn net.Conn) bool {
 	// Reject if either active connections OR sessions exceed the limit.
 	// Use 2x MaxSessions as the connection limit to allow some headroom
 	// for connections that haven't created sessions yet.
-	maxConns := maxSessions * 2
+	maxConns := maxSessions * connectionLimitMultiplier
 	if int(connCount) >= maxConns {
 		log.WithFields(logger.Fields{
 			"at":           "i2cp.Server.shouldRejectConnection",
@@ -310,6 +311,18 @@ func (s *Server) recoverFromConnectionPanic(conn net.Conn) {
 			"localAddr":  conn.LocalAddr().String(),
 			"panic":      r,
 		}).Error("panic_in_connection_handler")
+	}
+}
+
+// recoverFromMonitoringPanic recovers from a panic in the per-session tunnel
+// monitoring goroutine so one bad session cannot crash the router process.
+func (s *Server) recoverFromMonitoringPanic(session *Session) {
+	if r := recover(); r != nil {
+		log.WithFields(logger.Fields{
+			"at":        "i2cp.Server.monitorTunnelsAndRequestLeaseSet",
+			"sessionID": session.ID(),
+			"panic":     r,
+		}).Error("panic_in_tunnel_monitoring_goroutine")
 	}
 }
 
@@ -444,9 +457,15 @@ func (s *Server) shouldStopConnectionLoop() bool {
 
 // processOneMessage handles a single message from the client connection.
 // Returns false if the connection should be closed, true to continue.
+//
+// An idle read timeout (errIdleTimeout) is not terminal: the caller re-arms
+// the deadline and continues reading rather than closing the connection.
 func (s *Server) processOneMessage(conn net.Conn, sessionPtr **Session) bool {
 	msg, err := s.readClientMessage(conn)
 	if err != nil {
+		if errors.Is(err, errIdleTimeout) {
+			return true // idle gap exceeded; re-arm and continue reading
+		}
 		return false
 	}
 
@@ -515,6 +534,19 @@ func (s *Server) processAndRespond(conn net.Conn, msg *Message, sessionPtr **Ses
 }
 
 // readClientMessage reads an I2CP message from the connection with rate limiting.
+//
+// Deadline discipline:
+//   - ServerConfig.ReadTimeout bounds the idle gap between messages (header
+//     wait). It is applied once per iteration, before the header read, and
+//     never races a concurrent writer because only the read goroutine owns
+//     the read side of the connection.
+//   - MessageReadTimeout bounds only the per-message byte read (payload), set
+//     by ReadMessage after the header is read and refreshed on each body read.
+//   - A timeout while waiting for a header is NOT an error: re-arm and
+//     continue, do not close the connection, do not log at warn level per
+//     occurrence. A timeout during body/flag/payload continuation IS fatal.
+//   - s.ctx cancels a blocked header read so shutdown does not wait out a
+//     deadline.
 func (s *Server) readClientMessage(conn net.Conn) (*Message, error) {
 	// Check connection-level rate limits before reading
 	if !s.checkConnectionRateLimit(conn) {
@@ -528,12 +560,9 @@ func (s *Server) readClientMessage(conn net.Conn) (*Message, error) {
 		return nil, oops.Errorf("connection rate limit exceeded")
 	}
 
-	// ReadMessage now handles deadlines internally:
-	// - Header read: no deadline (idle timeout controlled by ServerConfig.ReadTimeout via caller)
-	// - Payload read: bounded by MessageReadTimeout (30s) to prevent slow-send attacks
-	// The idle timeout between messages is handled by the connection-level deadline
-	// set by the accept loop or connection handler, not here.
-	// Apply idle timeout before reading so idle clients don't hang forever.
+	// Apply the configured idle timeout (ServerConfig.ReadTimeout) before the
+	// header read so idle clients don't hang forever. This is per-iteration:
+	// only the read goroutine sets it, so it never races a concurrent writer.
 	if s.config.ReadTimeout > 0 {
 		if err := conn.SetReadDeadline(time.Now().Add(s.config.ReadTimeout)); err != nil {
 			log.WithFields(logger.Fields{
@@ -543,10 +572,28 @@ func (s *Server) readClientMessage(conn net.Conn) (*Message, error) {
 		}
 	}
 
-	msg, err := ReadMessage(conn, MessageReadTimeout*time.Second)
+	// ReadMessage bounds only the per-message payload read via
+	// MessageReadTimeout; the idle gap is bounded by ReadTimeout above.
+	msg, err := ReadMessage(s.ctx, conn, MessageReadTimeout*time.Second)
 	if err != nil {
-		// i2psnark compatibility: Log connection state on read failures
 		state := s.getOrCreateConnectionState(conn)
+
+		// A timeout while waiting for a header is not an error: re-arm and
+		// continue. Distinguish via errors.Is/errIdleTimeout and
+		// net.Error.Timeout() — never string comparison.
+		if errors.Is(err, errIdleTimeout) || (err != nil && isTimeoutError(err)) {
+			log.WithFields(logger.Fields{
+				"at":           "i2cp.Server.readClientMessage",
+				"remoteAddr":   conn.RemoteAddr().String(),
+				"error":        err.Error(),
+				"messageCount": state.messageCount,
+				"bytesRead":    state.bytesRead,
+			}).Debug("idle_read_timeout_rearming")
+			return nil, errIdleTimeout
+		}
+
+		// A timeout during body/flag/payload continuation (slow-send) or any
+		// other read error is fatal: close the connection.
 		log.WithFields(logger.Fields{
 			"at":           "i2cp.Server.readClientMessage",
 			"remoteAddr":   conn.RemoteAddr().String(),
@@ -561,6 +608,22 @@ func (s *Server) readClientMessage(conn net.Conn) (*Message, error) {
 	s.updateConnectionState(conn, msg)
 
 	return msg, nil
+}
+
+// isTimeoutError reports whether err is a deadline-exceeded or I/O timeout
+// error, using errors.Is and net.Error.Timeout() — never string comparison.
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 // checkConnectionRateLimit enforces per-connection rate limits.
@@ -782,6 +845,11 @@ func (s *Server) handleNewSessionTracking(msg *Message, sessionPtr **Session, co
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			// I2P-E-1: this monitoring loop runs for up to 2 minutes on its own
+			// goroutine and touches session/tunnel state; a panic here would
+			// otherwise crash the whole router process. Recover and log, matching
+			// the seam on the sibling deliverMessagesToClient goroutine.
+			defer s.recoverFromMonitoringPanic(session)
 			s.monitorTunnelsAndRequestLeaseSet(session, conn)
 		}()
 	}
@@ -820,22 +888,31 @@ func (s *Server) sendResponse(conn net.Conn, response *Message, sessionPtr **Ses
 	return nil
 }
 
-// Minimum write deadline to prevent indefinite blocking while holding mutex
-// If WriteTimeout is 0 or too short, enforce this minimum to prevent DoS
-// where a stalled client blocks the delivery goroutine holding the write mutex
+// minimumWriteTimeout is the bounded write deadline used only when WriteTimeout
+// is unset (<= 0). It prevents a stalled client from blocking *indefinitely*
+// while holding the per-connection write mutex. Despite the name, it is NOT a
+// floor on a configured WriteTimeout: see applyWriteDeadline (GI-I2CP-008).
 const minimumWriteTimeout = 5 * time.Minute
 
-// applyWriteDeadline sets the connection write deadline if a timeout is configured.
-// Enforces a minimum write deadline even if WriteTimeout is 0 to prevent
-// a stalled client from indefinitely blocking while holding the per-connection write mutex.
+// applyWriteDeadline sets the connection write deadline.
+//
+// GI-I2CP-008: a configured WriteTimeout > 0 is honored as-is. The previous
+// behavior clamped every value below minimumWriteTimeout up to 5 minutes, which
+// silently ignored the operator's write_timeout knob (default 30s) and let a
+// stalled zero-window client hold the per-connection write mutex for 5 minutes.
+// Because acquireWriteMutex holds the server RLock across writeMu.Lock(), that
+// stall also held RLock for up to 5 minutes, widening GI-I2CP-003's convoy
+// window (Go's RWMutex queues new RLock() behind a pending Lock()).
+//
+// The bounded fallback (minimumWriteTimeout) still applies when WriteTimeout is
+// <= 0 (disabled/unset), preserving the M-9 DoS guard against indefinite
+// blocking while holding the write mutex.
 func (s *Server) applyWriteDeadline(conn net.Conn) {
 	timeout := s.config.WriteTimeout
 
-	// Enforce minimum write timeout to prevent indefinite blocking
-	// If WriteTimeout is 0 (disabled) or shorter than minimum, use minimum deadline.
-	// This prevents a stalled TCP client (zero window) from indefinitely blocking
-	// the delivery goroutine while holding the session write mutex.
-	if timeout <= 0 || timeout < minimumWriteTimeout {
+	// Only fall back to the bounded default when the knob is disabled/unset.
+	// A configured positive timeout is respected exactly as given.
+	if timeout <= 0 {
 		timeout = minimumWriteTimeout
 	}
 

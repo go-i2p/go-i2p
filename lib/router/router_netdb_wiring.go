@@ -107,6 +107,14 @@ func (r *Router) startExplorer() error {
 	}
 
 	cfg := netdb.DefaultExplorerConfig()
+	// Honor netdb.exploration_interval as the explorer's base cadence. With the
+	// adaptive strategy on (the default) it is the non-urgent reference the
+	// strategy brackets; with adaptive off it is the fixed period. Before this
+	// the explorer always used the built-in 5-minute default and the operator's
+	// setting was a dead knob.
+	if r.cfg != nil && r.cfg.NetDB != nil && r.cfg.NetDB.ExplorationInterval > 0 {
+		cfg.Interval = r.cfg.NetDB.ExplorationInterval
+	}
 
 	ourHash, err := r.getOurRouterHash()
 	if err == nil {
@@ -317,7 +325,19 @@ func (r *Router) launchPublisher(tunnelPool *tunnel.Pool) error {
 	}
 
 	publisherConfig := netdb.DefaultPublisherConfig()
+	// Honor router.info_refresh_interval: the publisher republishes our
+	// RouterInfo on this cadence. Before this, it always used the built-in
+	// 30-minute default and the operator's setting was a dead knob.
+	if r.cfg != nil && r.cfg.RouterInfoRefreshInterval > 0 {
+		publisherConfig.RouterInfoInterval = r.cfg.RouterInfoRefreshInterval
+	}
 	r.publisher = netdb.NewPublisher(dbAdapter, tunnelPool, transportAdapter, riProvider, publisherConfig)
+	// Publish our own RouterInfo to disk (base64) so local tooling — the
+	// monitoring dashboard, a topology collector — can derive our ident hash
+	// without reaching into the NetDB. Mirrors i2pd's router.info.
+	if r.cfg != nil && r.cfg.RouterInfoFile != "" {
+		r.publisher.SetRouterInfoFilePath(r.cfg.RouterInfoFile)
+	}
 	if r.lookupClient != nil {
 		r.publisher.SetLookupTransport(r.lookupClient)
 	}
@@ -458,10 +478,20 @@ func (r *Router) initializeNetDB() error {
 		return nil
 	}
 	log.WithFields(logger.Fields{"at": "initializeNetDB"}).Debug("Initializing network database")
-	r.netdb = netdb.NewStdNetDB(r.cfg.NetDB.Path)
+	// Pass the operator's expiration-check cadence at construction: the cleaner's
+	// ticker is created once when the cleaner starts (inside the constructor), so
+	// netdb.expiration_check_interval must be supplied here, not via a later
+	// setter. Zero falls back to the built-in interval.
+	r.netdb = netdb.NewStdNetDBWithExpirationCheck(r.cfg.NetDB.Path, r.cfg.NetDB.ExpirationCheckInterval)
 	r.netdb.SetMaxRouterInfos(r.cfg.NetDB.MaxRouterInfos)
 	r.netdb.SetStrictRouterInfoNetworkValidation(r.cfg.NetDB.StrictRouterInfoNetworkValidation)
+	r.netdb.SetNetID(r.cfg.NetDB.NetID)
 	r.netdb.SetRouterInfoAdmissionPressureThreshold(r.cfg.NetDB.RouterInfoAdmissionPressureThresholdPct)
+	// Honor netdb.lease_set_refresh_threshold: a cached LeaseSet within this much
+	// of expiring is proactively refreshed in the background. Before this the
+	// value was validated but never reached behavior (C1 dead knob). Zero
+	// disables refresh-ahead.
+	r.netdb.SetLeaseSetRefreshThreshold(r.cfg.NetDB.LeaseSetRefreshThreshold)
 	log.WithField("netdb_path", r.cfg.NetDB.Path).Debug("Created StdNetDB")
 	return nil
 }

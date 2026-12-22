@@ -2,7 +2,6 @@ package embedded
 
 import (
 	"context"
-	"time"
 
 	"github.com/go-i2p/go-i2p/lib/router"
 	"github.com/go-i2p/logger"
@@ -19,7 +18,7 @@ func (e *StandardEmbeddedRouter) HardStop() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hardStopTimeout)
 	defer cancel()
 
 	if err := router.StopWithContext(ctx); err != nil {
@@ -78,11 +77,9 @@ func (e *StandardEmbeddedRouter) prepareHardStop() router.Lifecycle {
 
 	// H7 FIX: Signal Wait() callers that the router is stopping.
 	// Use sync.Once to prevent panic if Stop() and HardStop() race.
-	e.doneOnce.Do(func() {
-		if doneCh != nil {
-			close(doneCh)
-		}
-	})
+	if doneCh != nil {
+		doneCh.close()
+	}
 
 	return r
 }

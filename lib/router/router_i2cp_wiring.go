@@ -143,6 +143,15 @@ func (r *Router) configureI2CPHostnameResolver(server *i2cp.Server) {
 		return
 	}
 
+	// Wire the NetDB into the resolver so .b32.i2p lookups actually attempt a
+	// LeaseSet lookup. Without this the resolver has no NetDB, Resolve returns
+	// isHash=true, and every b32 NAMING LOOKUP answers KEY_NOT_FOUND in
+	// microseconds with no netDb lookup attempted -- the smaller issue reported
+	// alongside #55.
+	if r.netdb != nil {
+		hostResolver.SetNetDB(r.netdb)
+	}
+
 	server.SetHostnameResolver(hostResolver)
 	log.WithFields(logger.Fields{"at": "configureI2CPServerInfrastructure"}).Debug("I2CP server: hostname resolver configured")
 }
@@ -158,16 +167,6 @@ func (r *Router) configureI2CPDestinationResolver(server *i2cp.Server) {
 // The MessageRouter handles outbound message encryption via garlic sessions and
 // sends encrypted messages through the transport layer to tunnel gateways.
 func (r *Router) wireI2CPMessageRouter(server *i2cp.Server) {
-	privKeyBytes := r.keystore.GetEncryptionPrivateKey().Bytes()
-	var privKey [32]byte
-	copy(privKey[:], privKeyBytes)
-
-	garlicMgr, err := i2np.NewGarlicSessionManager(privKey)
-	if err != nil {
-		log.WithError(err).Error("I2CP server: failed to create garlic session manager — outbound routing disabled")
-		return
-	}
-
 	transportSend := func(peerHash common.Hash, msg i2np.Message) error {
 		session, sErr := r.GetSessionByHash(peerHash)
 		if sErr != nil {
@@ -176,7 +175,19 @@ func (r *Router) wireI2CPMessageRouter(server *i2cp.Server) {
 		return session.QueueSendI2NP(msg)
 	}
 
-	msgRouter := i2cp.NewMessageRouter(garlicMgr, transportSend)
+	msgRouter := i2cp.NewMessageRouter(nil, transportSend)
+
+	// Outbound messages are encapsulated as tunnel traffic, which requires
+	// addressing them to the destination's inbound tunnel. The lease resolver
+	// reads that from NetDB; without it the router fails closed and sends
+	// nothing, so wire it whenever NetDB is available.
+	if r.netdb != nil {
+		msgRouter.SetLeaseResolver(i2cp.NewLeaseResolver(r.netdb))
+	} else {
+		log.WithField("at", "wireI2CPMessageRouter").
+			Warn("I2CP server: no NetDB, outbound message routing will fail closed")
+	}
+
 	server.SetMessageRouter(msgRouter)
 	log.WithFields(logger.Fields{"at": "wireI2CPMessageRouter"}).Debug("I2CP server: message router configured for outbound routing")
 }

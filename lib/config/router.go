@@ -61,6 +61,24 @@ type RouterConfig struct {
 	BaseDir string
 	// the path to the working config directory where files are changed
 	WorkingDir string
+	// MaxConcurrentSessions is the maximum number of active transport sessions.
+	// Contributes to the session-limit floor that derives the advertised
+	// bandwidth tier (alongside MaxConnections). Default: 200.
+	MaxConcurrentSessions int
+	// RouterInfoRefreshInterval is how often the router re-publishes its own
+	// RouterInfo to the network. Drives the publisher's RouterInfo cadence.
+	// Default: 30 minutes.
+	RouterInfoRefreshInterval time.Duration
+	// RouterInfoFile is the path where the router writes its own RouterInfo
+	// (base64) so external tooling can derive the router's ident hash. Written
+	// on every RouterInfo publish. Empty disables the file.
+	// Default: <working_dir>/router.info
+	RouterInfoFile string
+	// MessageExpirationTime is how long a freshly created outbound I2NP message
+	// stays deliverable (router.message_expiration_time). It sets the TTL stamped
+	// on new messages at creation. Zero falls back to the built-in default.
+	// Default: 60s.
+	MessageExpirationTime time.Duration
 	// netdb configuration
 	NetDB *NetDBConfig
 	// configuration for bootstrapping into the network
@@ -91,6 +109,20 @@ type RouterConfig struct {
 	// AcceptTunnels controls whether the router participates in transit tunnels.
 	// Default: true.
 	AcceptTunnels bool
+	// Testnet enables testnet-mode operation: the router expresses no bootstrap
+	// peer floor. When true:
+	//   - startup does not wait for (or retry) an initial reseed to reach a
+	//     minimum RouterInfo count; I2PControl and I2CP start immediately,
+	//   - the NetDB watchdog never triggers an emergency reseed, so peers are
+	//     discovered in-network instead of from the public reseed servers.
+	// A small test network cannot supply production-scale peer counts, and
+	// pulling RouterInfos from the public network into a testnet is wrong, so
+	// the floor that protects production bootstrapping must not apply here.
+	// Testnet mode does not change the netId this router advertises or accepts:
+	// the test network must still use RouterInfos carrying the production netId
+	// (see netdb.expectedNetID).
+	// Default: false.
+	Testnet bool
 	// Hidden enables hidden-mode operation per Java I2P semantics. When true:
 	//   - the published RouterInfo caps include "H" and "U" (no "R"),
 	//   - no transport addresses with host/port are published,
@@ -114,6 +146,31 @@ type RouterConfig struct {
 	// implies this behavior.
 	// Default: false.
 	AlwaysOneHopOutbound bool
+	// UpnpEnabled controls whether the router attempts UPnP/NAT-PMP port
+	// mapping on its public transport bind. When true (the default) the SSU2
+	// transport asks the gateway to open a port; set false to keep a public
+	// bind from requesting a port mapping, for explicit firewall control or a
+	// stronger anonymity posture. This is the knob i2pcontrol reports as
+	// i2p.router.net.upnp.
+	// Default: true.
+	UpnpEnabled bool
+	// ExternalAddress is the host[:port] this router advertises in its
+	// RouterInfo transport addresses, overriding auto-detection. Set it when
+	// the router sits behind a NAT/firewall with no UPnP/NAT-PMP and no
+	// publicly-routable interface, but the operator has port-forwarded the
+	// transport ports and knows the reachable public address (e.g. a Docker
+	// container with a published port on a public host). When set, NTCP2 and
+	// SSU2 publish host=/port= for this address instead of a caps-only
+	// address, so peers can dial back in. The port component is optional: if
+	// omitted, each transport advertises its own bound port with the
+	// overridden host. Leave empty (the default) to auto-detect.
+	//
+	// This is the operator override i2pd/Java expose as manual host=; without
+	// it a router with no gateway and no public interface can never advertise
+	// an inbound address. Hidden mode still wins: when Hidden is true no
+	// transport addresses are published at all, override included.
+	// Default: "" (auto-detect).
+	ExternalAddress string
 	// Tunnel configuration for tunnel pool management and building.
 	Tunnel *TunnelDefaults
 	// Transport configuration for NTCP2/SSU2 transports.
@@ -132,17 +189,23 @@ func defaultConfig() string {
 	return filepath.Join(BuildI2PDirPath(), "config")
 }
 
+// defaultRouterInfoFilePath is the default location of the router's own
+// RouterInfo file, alongside the other runtime files in the working directory.
+func defaultRouterInfoFilePath() string {
+	return filepath.Join(defaultConfig(), "router.info")
+}
+
 // DefaultI2CPConfig provides default I2CP server configuration
 var DefaultI2CPConfig = I2CPConfig{
 	Enabled:                    true,
 	Address:                    fmt.Sprintf("localhost:%d", DefaultI2CPPort),
 	Network:                    "tcp",
-	MaxSessions:                100,
+	MaxSessions:                DefaultI2CPMaxSessions,
 	AllowInsecureCleartextAuth: false,
-	MessageQueueSize:           64,
-	SessionTimeout:             30 * time.Minute,
-	ReadTimeout:                60 * time.Second,
-	WriteTimeout:               30 * time.Second,
+	MessageQueueSize:           DefaultI2CPMessageQueueSize,
+	SessionTimeout:             DefaultSessionTimeout,
+	ReadTimeout:                DefaultI2CPReadTimeout,
+	WriteTimeout:               DefaultI2CPWriteTimeout,
 }
 
 // DefaultTransportConfig provides default transport layer configuration
@@ -150,20 +213,24 @@ var DefaultTransportConfig = buildTransportDefaults()
 
 // defaults for router
 var defaultRouterConfig = &RouterConfig{
-	NetDB:          &DefaultNetDBConfig,
-	Bootstrap:      &DefaultBootstrapConfig,
-	I2CP:           &DefaultI2CPConfig,
-	I2PControl:     defaultI2PControlConfigPtr(),
-	BaseDir:        defaultBase(),
-	WorkingDir:     defaultConfig(),
-	MaxBandwidth:   1024 * 1024, // 1 MB/s
-	BandwidthTier:  "",
-	MaxConnections: 200,
-	AcceptTunnels:  true,
-	Tunnel:         defaultTunnelConfigPtr(),
-	Transport:      defaultTransportConfigPtr(),
-	Performance:    defaultPerformanceConfigPtr(),
-	Congestion:     defaultCongestionConfigPtr(),
+	NetDB:                     &DefaultNetDBConfig,
+	Bootstrap:                 &DefaultBootstrapConfig,
+	I2CP:                      &DefaultI2CPConfig,
+	I2PControl:                defaultI2PControlConfigPtr(),
+	BaseDir:                   defaultBase(),
+	WorkingDir:                defaultConfig(),
+	RouterInfoFile:            defaultRouterInfoFilePath(),
+	RouterInfoRefreshInterval: DefaultRouterInfoRefreshInterval,
+	MaxConcurrentSessions:     DefaultMaxConcurrentSessions,
+	MaxBandwidth:              DefaultMaxBandwidthBytesPerSec, // 1 MB/s
+	BandwidthTier:             "",
+	MaxConnections:            DefaultRouterMaxConnections,
+	AcceptTunnels:             true,
+	UpnpEnabled:               true,
+	Tunnel:                    defaultTunnelConfigPtr(),
+	Transport:                 defaultTransportConfigPtr(),
+	Performance:               defaultPerformanceConfigPtr(),
+	Congestion:                defaultCongestionConfigPtr(),
 }
 
 func defaultI2PControlConfigPtr() *I2PControlConfig {
@@ -234,18 +301,25 @@ func copyBaseFields(src *RouterConfig) *RouterConfig {
 	}
 
 	return &RouterConfig{
-		BaseDir:              src.BaseDir,
-		WorkingDir:           src.WorkingDir,
-		MaxBandwidth:         src.MaxBandwidth,
-		MaxBandwidthIn:       src.MaxBandwidthIn,
-		MaxBandwidthOut:      src.MaxBandwidthOut,
-		BandwidthTier:        src.BandwidthTier,
-		SharePercentage:      src.SharePercentage,
-		MaxConnections:       src.MaxConnections,
-		AcceptTunnels:        src.AcceptTunnels,
-		Hidden:               src.Hidden,
-		AlwaysZeroHopInbound: src.AlwaysZeroHopInbound,
-		AlwaysOneHopOutbound: src.AlwaysOneHopOutbound,
+		BaseDir:                   src.BaseDir,
+		WorkingDir:                src.WorkingDir,
+		RouterInfoFile:            src.RouterInfoFile,
+		RouterInfoRefreshInterval: src.RouterInfoRefreshInterval,
+		MessageExpirationTime:     src.MessageExpirationTime,
+		MaxConcurrentSessions:     src.MaxConcurrentSessions,
+		MaxBandwidth:              src.MaxBandwidth,
+		MaxBandwidthIn:            src.MaxBandwidthIn,
+		MaxBandwidthOut:           src.MaxBandwidthOut,
+		BandwidthTier:             src.BandwidthTier,
+		SharePercentage:           src.SharePercentage,
+		MaxConnections:            src.MaxConnections,
+		AcceptTunnels:             src.AcceptTunnels,
+		Testnet:                   src.Testnet,
+		Hidden:                    src.Hidden,
+		AlwaysZeroHopInbound:      src.AlwaysZeroHopInbound,
+		AlwaysOneHopOutbound:      src.AlwaysOneHopOutbound,
+		UpnpEnabled:               src.UpnpEnabled,
+		ExternalAddress:           src.ExternalAddress,
 	}
 }
 

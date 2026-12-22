@@ -22,6 +22,44 @@ Main components:
     - MessageRouter: Routes messages through tunnel system
     - Publisher: Publishes LeaseSets to NetDB
 
+# Read timeouts
+
+Two independent timeouts govern reading from an I2CP connection, and they bound
+different things. Conflating them caused issue #54, where an idle client was
+disconnected exactly 30 s after the GetDate/SetDate exchange.
+
+MessageReadTimeout (30 s) bounds only the bytes of a single message, and only
+once that message's header has been read. It exists to stop slow-send attacks: a
+peer that declares a large payload and then drip-feeds it. It is refreshed on
+each body read, so a stalled transfer mid-message is still cut off. It is a
+local default, not a value stated by the I2CP spec -- the spec fixes the header
+framing (length(4) + type(1)) but prescribes no read deadline. The 65535-byte
+payload cap beside it is likewise an i2pd interop limit, not a spec value.
+
+ServerConfig.ReadTimeout bounds the idle gap between messages, i.e. the wait for
+the next header. I2CP clients are expected to hold a long-lived connection and
+may be idle on it for a long time -- an application commonly connects at startup
+and creates its first session much later, which is the ordinary SAM-bridge
+topology. So the default is 0, meaning no idle timeout is enforced and an idle
+client is never disconnected for inactivity.
+
+To enable idle enforcement, set ServerConfig.ReadTimeout to a value a legitimate
+client cannot reach while idle between messages -- 5 minutes is a reasonable
+choice. Do not set it low: the previous 60 s default killed normal long-lived
+client connections.
+
+A timeout while waiting for a header is not an error: the connection stays open,
+the deadline is re-armed, and nothing is logged at warn level per occurrence. A
+timeout during body/flag/payload continuation is fatal, so malformed or
+truncated input never becomes survivable. Both cases are distinguished with
+errors.Is(err, os.ErrDeadlineExceeded) and net.Error.Timeout(), never by
+comparing error strings.
+
+Only the read goroutine sets read deadlines, once per iteration, so
+SetReadDeadline never races a concurrent writer on the same connection. The read
+path also takes a context.Context, so shutdown cancels a blocked header read
+instead of waiting out a deadline.
+
 # Known Limitations
 
 Message Reliability: The i2cp.messageReliability option is parsed and stored but
@@ -182,9 +220,18 @@ const (
 	// Payloads exceeding this threshold trigger warning logs.
 	DefaultPayloadSize = 8192 // 8 KB
 
-	// MessageReadTimeout is the maximum time allowed to read a complete message.
-	// This prevents slow-send attacks where attackers claim large payloads
-	// but drip-feed data slowly to exhaust connection resources.
+	// MessageReadTimeout is the maximum time allowed to read the bytes of a
+	// single I2CP message once its header has been read. This prevents
+	// slow-send attacks where attackers claim large payloads but drip-feed
+	// data slowly to exhaust connection resources.
+	//
+	// This is a local default, not a spec-mandated value: the I2CP spec fixes
+	// the header framing (length(4) + type(1)) but prescribes no read
+	// deadline. See the "Read timeouts" section of this package's
+	// documentation.
+	//
+	// This bounds only the per-message byte read, not the idle gap between
+	// messages. The idle gap is bounded separately by ServerConfig.ReadTimeout.
 	MessageReadTimeout = 30 // seconds
 )
 ```
@@ -510,9 +557,9 @@ at the connection/session layer.
 #### func  ReadMessage
 
 ```go
-func ReadMessage(r io.Reader, payloadReadTimeout time.Duration) (*Message, error)
+func ReadMessage(ctx context.Context, r io.Reader, payloadReadTimeout time.Duration) (*Message, error)
 ```
-ReadMessage reads a complete I2CP message from a reader. The read deadline is applied only to the payload read, not the header read, to avoid treating idle time between messages as a timeout. The idle timeout (time between messages) is controlled by the caller via ServerConfig.ReadTimeout, while MessageReadTimeout bounds the payload read.
+ReadMessage reads a complete I2CP message from a reader. The header read is not deadline-bounded by MessageReadTimeout: the idle gap between messages is controlled by ServerConfig.ReadTimeout. Once the header is read, MessageReadTimeout bounds the per-message payload read and is refreshed on each body read so a drip-feeding client is still cut off. A timeout while waiting for a header is not an error — the caller re-arms and continues. ctx cancels a blocked header read so shutdown does not wait out a deadline.
 
 #### func (*Message) MarshalBinary
 
@@ -1021,8 +1068,19 @@ type ServerConfig struct {
 	// Maximum number of concurrent sessions
 	MaxSessions int
 
-	// ReadTimeout is the maximum duration for reading requests from clients
-	// Zero means no timeout. Default: 60 seconds
+	// ReadTimeout is the maximum duration for reading requests from clients.
+	// It bounds the idle gap between messages (the header wait), not the
+	// bytes of a single message. The per-message byte read is bounded
+	// separately by MessageReadTimeout (30s) to prevent slow-send attacks.
+	//
+	// Zero means no idle timeout is enforced (idle clients are never
+	// disconnected for inactivity). Default: 0 (disabled).
+	//
+	// To enable idle enforcement, set a value large enough that a legitimate
+	// client cannot trigger it while idle between messages — for example
+	// 5 minutes. A value as low as the previous 60-second default would kill
+	// normal long-lived I2CP client connections that sit idle after the
+	// GetDate/SetDate exchange.
 	ReadTimeout time.Duration
 
 	// WriteTimeout is the maximum duration for writing responses to clients

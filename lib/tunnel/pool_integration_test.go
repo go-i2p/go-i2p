@@ -135,7 +135,7 @@ func TestPoolMaintenanceRequiresBuilder(t *testing.T) {
 	assert.Contains(t, err.Error(), "tunnel builder not set")
 }
 
-func TestSelectTunnelRoundRobin(t *testing.T) {
+func TestSelectTunnelRandom(t *testing.T) {
 	selector := &MockPeerSelector{}
 	pool := NewTunnelPool(selector)
 	defer pool.Stop()
@@ -161,23 +161,43 @@ func TestSelectTunnelRoundRobin(t *testing.T) {
 	pool.AddTunnel(tunnel2)
 	pool.AddTunnel(tunnel3)
 
-	// Select enough times to verify fair distribution
-	// With round-robin, each tunnel should get equal selections
+	// Selection must be random (CSPRNG), not deterministic round-robin: a
+	// predictable cycle lets a gateway correlate consecutive messages.
+	// Over many draws every tunnel should be selected, the distribution should
+	// be roughly uniform, and the sequence should not be a strict rotation.
+	const numSelections = 3000
 	counts := make(map[TunnelID]int)
-	numSelections := 30 // 10 per tunnel
+	seq := make([]TunnelID, 0, numSelections)
 	for i := 0; i < numSelections; i++ {
 		tunnel := pool.SelectTunnel()
 		require.NotNil(t, tunnel)
 		counts[tunnel.ID]++
+		seq = append(seq, tunnel.ID)
 	}
 
-	// Verify all tunnels were selected
+	// All tunnels were selected at least once.
 	assert.Equal(t, 3, len(counts), "All 3 tunnels should be selected")
 
-	// Each tunnel should be selected exactly 10 times (30 / 3)
+	// Roughly uniform: each tunnel should land within a wide band of the
+	// expected one-third share. This is loose enough to never flake while still
+	// catching a degenerate selection that ignores some tunnels.
+	expected := numSelections / 3
 	for id, count := range counts {
-		assert.Equal(t, 10, count, "Tunnel %d should be selected exactly 10 times", id)
+		assert.Greater(t, count, expected/2, "Tunnel %d selected far too rarely", id)
+		assert.Less(t, count, expected*2, "Tunnel %d selected far too often", id)
 	}
+
+	// The sequence must not be a strict round-robin cycle (e.g. 1,2,3,1,2,3...).
+	// A perfect cycle would have zero adjacent repeats; random selection over
+	// 3000 draws makes a repeat overwhelmingly likely.
+	strictCycle := true
+	for i := 1; i < len(seq); i++ {
+		if seq[i] == seq[i-1] {
+			strictCycle = false
+			break
+		}
+	}
+	assert.False(t, strictCycle, "selection must not be a deterministic round-robin cycle")
 }
 
 func TestSelectTunnelNoActive(t *testing.T) {
@@ -660,4 +680,54 @@ func TestMaintenanceLoop(t *testing.T) {
 
 	// Should have built replacement
 	assert.Greater(t, builder.GetBuildCount(), initialBuildCount)
+}
+
+// TestPoolReachesActiveTunnelWithinDeadline is the F-04 regression guard: it
+// asserts the pool invariant that, given healthy peers and a builder whose
+// builds complete, the pool reaches at least one active (TunnelReady) tunnel
+// within a bounded time. In the field failure the pool held tunnels
+// (pool_size=3) but none ever reached TunnelReady (0 active), so every send
+// logged "no active tunnels available" and every build eventually timed out.
+// This test pins the healthy-path contract that the metric test the F-04
+// remediation asked for: N working build attempts must yield >=1 active tunnel
+// within T.
+func TestPoolReachesActiveTunnelWithinDeadline(t *testing.T) {
+	selector := &MockPeerSelector{}
+	config := PoolConfig{
+		MinTunnels:        4,
+		MaxTunnels:        8,
+		TunnelLifetime:    11 * time.Minute,
+		RebuildThreshold:  1 * time.Minute,
+		BuildRetryDelay:   10 * time.Millisecond,
+		MaxBuildRetries:   3,
+		HopCount:          3,
+		MaintenanceInterval: 50 * time.Millisecond,
+		IsInbound:         false,
+	}
+	pool := NewTunnelPoolWithConfig(selector, config)
+	defer pool.Stop()
+
+	// Builder that registers each completed build into the pool as TunnelReady,
+	// modelling a healthy reply path (the opposite of the F-04 stuck-in-Building
+	// state).
+	builder := &MockTunnelBuilder{callbackPool: pool}
+	pool.SetTunnelBuilder(builder)
+
+	// Drive one maintenance pass, which should launch async builds to reach the
+	// minimum, then poll for the invariant within a deadline.
+	pool.RunMaintenanceNow()
+
+	const deadline = 2 * time.Second
+	timeout := time.After(deadline)
+	for {
+		if len(pool.GetActiveTunnels()) >= 1 {
+			return // invariant satisfied within T
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("pool never reached an active tunnel within %s: pool_size=%d active=%d build_count=%d",
+				deadline, pool.getTunnelCount(), len(pool.GetActiveTunnels()), builder.GetBuildCount())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }

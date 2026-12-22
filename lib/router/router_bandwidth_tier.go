@@ -43,28 +43,25 @@ func resolveRouterBandwidthTier(cfg *config.RouterConfig) string {
 }
 
 func deriveTierFromBandwidth(maxBandwidthBytesPerSec uint64) string {
-	const (
-		kb = uint64(1024)
-	)
-
 	// Unlimited bandwidth is handled as high-capacity and then refined by
 	// session-limit promotion logic.
 	if maxBandwidthBytesPerSec == 0 {
-		return "O"
+		return defaultUnlimitedTier
 	}
 
+	kbps := maxBandwidthBytesPerSec / config.BytesPerKiB
 	switch {
-	case maxBandwidthBytesPerSec < 12*kb:
+	case kbps < tierRateLMinKBps:
 		return "K"
-	case maxBandwidthBytesPerSec < 48*kb:
+	case kbps < tierRateMMinKBps:
 		return "L"
-	case maxBandwidthBytesPerSec < 64*kb:
+	case kbps < tierRateNMinKBps:
 		return "M"
-	case maxBandwidthBytesPerSec < 128*kb:
+	case kbps < tierRateOMinKBps:
 		return "N"
-	case maxBandwidthBytesPerSec < 256*kb:
+	case kbps < tierRatePMinKBps:
 		return "O"
-	case maxBandwidthBytesPerSec < 2048*kb:
+	case kbps < tierRateXMinKBps:
 		return "P"
 	default:
 		return "X"
@@ -87,6 +84,11 @@ func effectiveSessionLimit(cfg *config.RouterConfig) int {
 	}
 
 	consider(cfg.MaxConnections)
+	// router.max_concurrent_sessions is the active-transport-session ceiling; it
+	// participates in the same session-limit floor as max_connections so the
+	// advertised bandwidth tier reflects the tighter of the two. Before this it
+	// was validated but never read, so the knob was dead.
+	consider(cfg.MaxConcurrentSessions)
 	if cfg.Transport != nil {
 		consider(cfg.Transport.NTCP2MaxConnections)
 	}
@@ -101,11 +103,11 @@ func promoteTierBySessionLimit(base string, limit int) string {
 
 	target := ""
 	switch {
-	case limit >= 4096:
+	case limit >= sessionLimitXThreshold:
 		target = "X"
-	case limit >= 1024:
+	case limit >= sessionLimitPThreshold:
 		target = "P"
-	case limit >= 512:
+	case limit >= sessionLimitOThreshold:
 		target = "O"
 	}
 

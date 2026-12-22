@@ -136,6 +136,13 @@ type KademliaResolver struct {
 	// lookups) instead of treating the request as a direct RouterInfo lookup.
 	// Guarded by mu like transport/ourHash.
 	exploration bool
+	// baseCtx is the parent context every Lookup derives its timeout context
+	// from. It defaults to context.Background() so a standalone resolver is
+	// unaffected, but an owner (e.g. the Explorer) can install its own lifecycle
+	// context via SetContext so shutdown cancels in-flight lookups instead of
+	// letting them linger until their own per-lookup timeout expires. Guarded by
+	// mu like the other post-construction fields.
+	baseCtx context.Context
 }
 
 // peerDistance represents a peer with its calculated XOR distance
@@ -154,8 +161,10 @@ func (kr *KademliaResolver) Lookup(h common.Hash, timeout time.Duration) (*route
 		"timeout": timeout,
 	}).Debug("starting Kademlia lookup")
 
-	// Create a context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// Create a context with timeout, parented on the resolver's base context so
+	// an owner that installs a lifecycle context via SetContext can cancel an
+	// in-flight lookup on shutdown instead of waiting for its own timeout.
+	ctx, cancel := context.WithTimeout(kr.lookupContext(), timeout)
 	defer cancel()
 
 	// Try local lookup first
@@ -200,9 +209,14 @@ func (kr *KademliaResolver) attemptLocalLookup(h common.Hash) *router_info.Route
 
 // receiveRouterInfo fetches a RouterInfo from the network database channel.
 // Returns the RouterInfo and true on success, or a zero-value and false if
-// the channel closed without delivering a result.
+// the channel is nil (entry absent) or closed without delivering a result.
 func (kr *KademliaResolver) receiveRouterInfo(h common.Hash) (router_info.RouterInfo, bool) {
 	riChan := kr.NetworkDatabase.GetRouterInfo(h)
+	if riChan == nil {
+		// Definitive not-found: the entry is absent from the local database.
+		// A nil channel must not be received on (it would block forever).
+		return router_info.RouterInfo{}, false
+	}
 	ri, ok := <-riChan
 	if !ok {
 		log.WithFields(logger.Fields{
@@ -301,7 +315,7 @@ func (kr *KademliaResolver) performRemoteLookup(ctx context.Context, h common.Ha
 		"timeout":  timeout,
 		"max_hops": MaxIterativeLookupHops,
 	}).Debug("Starting iterative Kademlia lookup")
-	go func() {
+	safeGo("performRemoteLookup", func() {
 		ri, err := kr.iterativeLookup(ctx, h)
 		if ri != nil {
 			resultChan <- ri
@@ -310,7 +324,7 @@ func (kr *KademliaResolver) performRemoteLookup(ctx context.Context, h common.Ha
 		} else {
 			errChan <- oops.Errorf("router info not found in kademlia lookup")
 		}
-	}()
+	})
 }
 
 // iterativeQueryResult holds the result from querying a single peer.
@@ -474,12 +488,12 @@ func (kr *KademliaResolver) queryBatchParallel(ctx context.Context, peers []comm
 
 	for _, peer := range peers {
 		wg.Add(1)
-		go func(p common.Hash) {
+		safeGo("queryBatchParallel", func() {
 			defer wg.Done()
 			queryCtx, cancel := withClampedTimeout(ctx, perPeerQueryTimeout)
 			defer cancel()
 
-			ri, err := kr.queryPeer(queryCtx, p, target, resolveSuggestedPeers, exploration)
+			ri, err := kr.queryPeer(queryCtx, peer, target, resolveSuggestedPeers, exploration)
 			result := iterativeQueryResult{ri: ri, err: err}
 
 			// Extract suggestions from SearchReplyError
@@ -488,13 +502,13 @@ func (kr *KademliaResolver) queryBatchParallel(ctx context.Context, peers []comm
 				result.suggestions = searchReplyErr.Suggestions
 				log.WithFields(logger.Fields{
 					"at":          "queryBatchParallel",
-					"peer":        logutil.HashPrefixPlain(p),
+					"peer":        logutil.HashPrefixPlain(peer),
 					"suggestions": len(searchReplyErr.Suggestions),
 				}).Debug("Peer returned suggestions for iterative follow-up")
 			}
 
 			resultsCh <- result
-		}(peer)
+		})
 	}
 
 	wg.Wait()
@@ -826,7 +840,7 @@ func (kr *KademliaResolver) queryPeer(ctx context.Context, peer, target common.H
 		// For exploratory lookups, include known peers in the exclude-set so
 		// floodfills bias toward returning previously-unknown routers.
 		// This reduces re-suggestion of already-known peers and improves growth.
-		excludedPeers = kr.getKnownPeersSample(100)
+		excludedPeers = kr.getKnownPeersSample(explorationExcludedPeerSampleSize)
 	}
 
 	// Attempt to use tunnel-reply for firewalled routers to enable them to receive
@@ -873,7 +887,7 @@ func (kr *KademliaResolver) resolvePeerRouterInfo(ctx context.Context, peerHash 
 		return peerRI, nil
 	}
 	if !allowNetworkResolution {
-		return nil, oops.Errorf("peer %x not found in local database", peerHash[:8])
+		return nil, oops.Errorf("peer %x not found in local database", peerHash[:hashLogPrefixBytes])
 	}
 
 	resolveCtx, cancel := withClampedTimeout(ctx, peerResolutionTimeout)
@@ -885,7 +899,7 @@ func (kr *KademliaResolver) resolvePeerRouterInfo(ctx context.Context, peerHash 
 	// the resolved peer directly rather than delegating all growth to the prefetcher.
 	peerRI, err := kr.iterativeLookupWithOptions(resolveCtx, peerHash, false, false)
 	if err != nil {
-		return nil, oops.Errorf("peer %x not found in local database and resolution failed: %w", peerHash[:8], err)
+		return nil, oops.Errorf("peer %x not found in local database and resolution failed: %w", peerHash[:hashLogPrefixBytes], err)
 	}
 	return peerRI, nil
 }
@@ -945,8 +959,16 @@ func (kr *KademliaResolver) processLookupResponse(data []byte, msgType int, targ
 }
 
 // processDatabaseStoreResponse extracts a RouterInfo from a DatabaseStore message.
+//
+// A peer may answer a DatabaseLookup with a RouterInfo whose key is NOT the
+// requested target — a "foreign" record it happens to hold (this is common when
+// a peer answers opportunistically). Such a record is still a valid RouterInfo
+// worth keeping, so we store it unconditionally to grow the NetDB, but we must
+// not mistake it for the target: when the key does not match we return a nil
+// RouterInfo (and no error) so the iterative lookup keeps walking toward the
+// real target instead of terminating on the wrong record (I2P-D-2).
 func (kr *KademliaResolver) processDatabaseStoreResponse(data []byte, targetHash common.Hash) (*router_info.RouterInfo, error) {
-	dbStore, err := parseDatabaseStore(data, targetHash)
+	dbStore, err := parseDatabaseStore(data)
 	if err != nil {
 		return nil, err
 	}
@@ -961,7 +983,18 @@ func (kr *KademliaResolver) processDatabaseStoreResponse(data []byte, targetHash
 		return nil, oops.Errorf("failed to parse RouterInfo: %w", err)
 	}
 
+	// Store the record regardless of whether it is the target: a foreign RI is
+	// still useful for NetDB growth and DHT replication.
 	kr.NetworkDatabase.StoreRouterInfo(ri)
+
+	if dbStore.Key != targetHash {
+		log.WithFields(logger.Fields{
+			"at":       "processDatabaseStoreResponse",
+			"expected": logutil.HashPrefixPlain(targetHash),
+			"got":      logutil.HashPrefix(dbStore.Key),
+		}).Debug("DatabaseStore key mismatch; stored foreign RouterInfo, not treating as target")
+		return nil, nil
+	}
 
 	log.WithFields(logger.Fields{
 		"at":     "processDatabaseStoreResponse",
@@ -971,21 +1004,14 @@ func (kr *KademliaResolver) processDatabaseStoreResponse(data []byte, targetHash
 	return &ri, nil
 }
 
-// parseDatabaseStore unmarshals and validates a DatabaseStore message against
-// the expected target hash and ensures it contains a RouterInfo.
-func parseDatabaseStore(data []byte, targetHash common.Hash) (*i2np.DatabaseStore, error) {
+// parseDatabaseStore unmarshals a DatabaseStore message and ensures it contains
+// a RouterInfo. It does NOT compare the record key against the lookup target:
+// that decision belongs to the caller, which stores foreign records but only
+// returns a matching record as the resolved target (I2P-D-2).
+func parseDatabaseStore(data []byte) (*i2np.DatabaseStore, error) {
 	var dbStore i2np.DatabaseStore
 	if err := dbStore.UnmarshalBinary(data); err != nil {
 		return nil, oops.Errorf("failed to parse DatabaseStore: %w", err)
-	}
-
-	if dbStore.Key != targetHash {
-		log.WithFields(logger.Fields{
-			"at":       "processDatabaseStoreResponse",
-			"expected": logutil.HashPrefixPlain(targetHash),
-			"got":      logutil.HashPrefix(dbStore.Key),
-		}).Warn("DatabaseStore key mismatch")
-		return nil, oops.Errorf("key mismatch in response")
 	}
 
 	if !dbStore.IsRouterInfo() {
@@ -999,16 +1025,16 @@ func parseDatabaseStore(data []byte, targetHash common.Hash) (*i2np.DatabaseStor
 // RouterInfo from a DatabaseStore payload. The payload format is a 2-byte
 // big-endian compressed length followed by the compressed data.
 func decompressRouterInfoPayload(storeData []byte) ([]byte, error) {
-	if len(storeData) < 2 {
+	if len(storeData) < databaseStoreLengthFieldSize {
 		return nil, oops.Errorf("RouterInfo data too short")
 	}
 
-	compressedLen := int(binary.BigEndian.Uint16(storeData[:2]))
-	if len(storeData) < 2+compressedLen {
-		return nil, oops.Errorf("RouterInfo data truncated: need %d bytes, have %d", 2+compressedLen, len(storeData))
+	compressedLen := int(binary.BigEndian.Uint16(storeData[:databaseStoreLengthFieldSize]))
+	if len(storeData) < databaseStoreLengthFieldSize+compressedLen {
+		return nil, oops.Errorf("RouterInfo data truncated: need %d bytes, have %d", databaseStoreLengthFieldSize+compressedLen, len(storeData))
 	}
 
-	compressedData := storeData[2 : 2+compressedLen]
+	compressedData := storeData[databaseStoreLengthFieldSize : databaseStoreLengthFieldSize+compressedLen]
 
 	decompressed, err := gzipDecompress(compressedData)
 	if err != nil {

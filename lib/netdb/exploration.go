@@ -99,13 +99,13 @@ type ExplorerConfig struct {
 // See also [ExplorerConfig], [NewExplorer].
 func DefaultExplorerConfig() ExplorerConfig {
 	return ExplorerConfig{
-		Interval:            5 * time.Minute,
-		MinInterval:         1 * time.Minute,
-		MaxInterval:         15 * time.Minute,
-		Concurrency:         3,
-		LookupTimeout:       30 * time.Second,
+		Interval:            defaultExplorerInterval,
+		MinInterval:         defaultExplorerMinInterval,
+		MaxInterval:         defaultExplorerMaxInterval,
+		Concurrency:         defaultExplorerConcurrency,
+		LookupTimeout:       defaultLookupTimeout,
 		UseAdaptive:         true,
-		StatsUpdateInterval: 1 * time.Minute,
+		StatsUpdateInterval: defaultStatsUpdateInterval,
 	}
 }
 
@@ -154,12 +154,12 @@ func (e *Explorer) Start() error {
 	}).Info("Starting database exploration")
 
 	e.wg.Add(1)
-	go e.explorationLoop()
+	safeGo("Explorer.explorationLoop", e.explorationLoop)
 
 	// Start stats update loop if using adaptive strategy
 	if e.strategy != nil {
 		e.wg.Add(1)
-		go e.statsUpdateLoop()
+		safeGo("Explorer.statsUpdateLoop", e.statsUpdateLoop)
 	}
 
 	return nil
@@ -245,10 +245,22 @@ func (e *Explorer) runExplorationTicker(ticker *time.Ticker, interval *time.Dura
 		case <-e.ctx.Done():
 			return
 		case <-ticker.C:
-			e.performExplorationRound()
+			e.performExplorationRoundSafe()
 			e.adjustIntervalIfNeeded(ticker, interval)
 		}
 	}
+}
+
+// performExplorationRoundSafe runs one exploration round with panic recovery so
+// a panic in a round cannot permanently stop the exploration loop.
+func (e *Explorer) performExplorationRoundSafe() {
+	defer func() {
+		if r := recover(); r != nil {
+			logAt("Explorer.explorationLoop").WithField("panic", r).
+				Error("recovered from panic in exploration round; continuing loop")
+		}
+	}()
+	e.performExplorationRound()
 }
 
 // adjustIntervalIfNeeded recalculates and updates the exploration interval when using adaptive strategy
@@ -306,6 +318,13 @@ func (e *Explorer) performExplorationRound() {
 		go func(index int, hash common.Hash) {
 			defer wg.Done()
 			defer func() { <-sem }() // release
+			defer func() {
+				if r := recover(); r != nil {
+					logAt("Explorer.exploreRound").WithField("index", index).
+						WithField("panic", r).
+						Error("recovered from panic in exploratory lookup goroutine")
+				}
+			}()
 
 			if err := e.performExploratoryLookup(index, hash); err != nil {
 				log.WithError(err).WithField("index", index).Debug("Exploratory lookup failed")
@@ -337,6 +356,12 @@ func (e *Explorer) performExploratoryLookup(index int, lookupHash common.Hash) e
 		// exploration lookup type, prompting floodfills to return routers we don't
 		// yet know about rather than treating the random hash as a direct RI lookup.
 		resolver.SetExploration(true)
+		// Parent the resolver's lookups on the explorer's lifecycle context so
+		// Stop() cancels in-flight lookups instead of leaving them running until
+		// their own per-lookup timeout expires. Without this, a lookup spawned
+		// just before shutdown keeps its fire-and-forget query goroutines alive
+		// past Explorer.Stop(), which only waits on its own WaitGroup.
+		resolver.SetContext(e.ctx)
 		e.cachedResolver = resolver
 	}
 	e.fieldMu.Unlock()

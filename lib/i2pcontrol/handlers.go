@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/i2pcontrol/netstatus"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 	"github.com/spf13/viper"
@@ -278,42 +279,11 @@ func (h *RouterInfoHandler) Handle(ctx context.Context, params json.RawMessage) 
 }
 
 // networkStatusString maps an I2PControl numeric status code to the human-readable
-// status name used in the i2p.router.status RouterInfo field.
+// status name used in the i2p.router.status RouterInfo field. The codes and their
+// names are owned by lib/i2pcontrol/netstatus, so this is a thin delegation
+// rather than a second mapping to keep in step.
 func networkStatusString(code int) string {
-	switch code {
-	case 0:
-		return "OK"
-	case 1:
-		return "TESTING"
-	case 2:
-		return "FIREWALLED"
-	case 3:
-		return "HIDDEN"
-	case 4:
-		return "WARN_FIREWALLED_AND_FAST"
-	case 5:
-		return "WARN_FIREWALLED_AND_FLOODFILL"
-	case 6:
-		return "WARN_FIREWALLED_WITH_INBOUND_TCP"
-	case 7:
-		return "WARN_FIREWALLED_WITH_UDP_DISABLED"
-	case 8:
-		return "ERROR_I2CP"
-	case 9:
-		return "ERROR_CLOCK_SKEW"
-	case 10:
-		return "ERROR_PRIVATE_TCP_ADDRESS"
-	case 11:
-		return "ERROR_SYMMETRIC_NAT"
-	case 12:
-		return "ERROR_UDP_PORT_IN_USE"
-	case 13:
-		return "ERROR_NO_ACTIVE_PEERS_CHECK_CONNECTION_AND_FIREWALL"
-	case 14:
-		return "ERROR_UDP_DISABLED_AND_TCP_UNSET"
-	default:
-		return "UNKNOWN"
-	}
+	return netstatus.Name(code)
 }
 
 // RouterManagerHandler implements the RouterManager RPC method.
@@ -346,7 +316,19 @@ type RouterManagerHandler struct {
 	// ctx is the server context used to signal cancellation to handler goroutines.
 	ctx context.Context
 	// wg tracks handler goroutines so the server can wait for them on shutdown.
+	//
+	// Router-stop goroutines must NEVER be registered on this WaitGroup: they
+	// call RouterControl.Stop(), which re-enters Server.Stop() through the
+	// router's subsystem teardown. A goroutine counted by s.wg waiting for
+	// s.wg.Wait() is a self-join deadlock, and Server.Stop()'s sync.Once then
+	// strands every later Stop() call. Those goroutines are tracked by
+	// routerStopWg instead, which the server deliberately does not join.
 	wg *sync.WaitGroup
+	// routerStopWg tracks the goroutines that drive RouterControl.Stop().
+	// It exists so the handler can observe its own in-flight stop operations
+	// (tests, and idempotency accounting) without participating in the
+	// server's shutdown barrier.
+	routerStopWg sync.WaitGroup
 
 	reseedMu        sync.Mutex
 	reseedRunning   bool
@@ -440,9 +422,13 @@ func (h *RouterManagerHandler) handleStopOperation(req, result map[string]interf
 		return
 	}
 
-	h.wg.Add(1)
-	go func() {
-		defer h.wg.Done()
+	// Tracked on routerStopWg, NOT on h.wg: RouterControl.Stop() shuts the
+	// I2PControl server down as part of the router's subsystem teardown, and
+	// Server.Stop() waits for everything registered on the server WaitGroup.
+	// Registering here would make this goroutine wait for itself.
+	h.routerStopWg.Add(1)
+	safeGo(opKey, func() {
+		defer h.routerStopWg.Done()
 		select {
 		case <-h.ctx.Done():
 			log.WithFields(logger.Fields{"at": opKey}).Infof("%s cancelled before execution", opKey)
@@ -452,7 +438,7 @@ func (h *RouterManagerHandler) handleStopOperation(req, result map[string]interf
 		log.WithFields(logger.Fields{"at": opKey}).Info(startMsg)
 		h.RouterControl.Stop()
 		log.WithFields(logger.Fields{"at": opKey}).Info(completeMsg)
-	}()
+	})
 	result[opKey] = nil
 }
 
@@ -544,6 +530,16 @@ func (h *RouterManagerHandler) executeReseedAsync() {
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
+		// A panic in the reseed must still clear reseedRunning, or the handler
+		// would report a reseed as perpetually in flight. Recover, record the
+		// failure, and let the goroutine end.
+		defer func() {
+			if r := recover(); r != nil {
+				log.WithFields(logger.Fields{"at": "handleReseed"}).WithField("panic", r).
+					Error("recovered from panic in I2PControl reseed goroutine")
+				h.finishReseed("failed", fmt.Errorf("panic during reseed: %v", r))
+			}
+		}()
 
 		reseedCtx, cancel := context.WithTimeout(h.ctx, 2*time.Minute)
 		defer cancel()
@@ -612,11 +608,20 @@ func (h *RouterManagerHandler) handleGracefulStop(req, result map[string]interfa
 		return
 	}
 
-	h.wg.Add(1)
-	go func() {
-		defer h.wg.Done()
-		h.executeGracefulStop(operation)
-	}()
+	// Read the drain delay here, on the request goroutine, rather than inside
+	// the dispatch goroutine below. The goroutine outlives Server.Stop() by
+	// design (it must not be joined or we re-create the I2P-003 self-join), so
+	// any global-config read it performed could race a concurrent settings
+	// write long after this request finished.
+	delay := h.drainDelay(operation)
+
+	// Same self-join hazard as handleStopOperation: executeGracefulStop calls
+	// RouterControl.Stop(), so it must not be counted on the server WaitGroup.
+	h.routerStopWg.Add(1)
+	safeGo("handleGracefulStop", func() {
+		defer h.routerStopWg.Done()
+		h.executeGracefulStop(operation, delay)
+	})
 	result[operation] = nil
 }
 
@@ -633,16 +638,16 @@ func (h *RouterManagerHandler) validateRouterControl(result map[string]interface
 
 // executeGracefulStop performs the actual graceful stop sequence:
 // 1. Check for context cancellation
-// 2. Wait for configured drain delay (if any)
+// 2. Wait for the drain delay captured at dispatch time (if > 0)
 // 3. Call RouterControl.Stop()
-func (h *RouterManagerHandler) executeGracefulStop(operation string) {
+func (h *RouterManagerHandler) executeGracefulStop(operation string, delay time.Duration) {
 	if h.contextCancelled(operation, "before execution") {
 		return
 	}
 
 	log.WithFields(logger.Fields{"at": fmt.Sprintf("handle%s", operation)}).Info(fmt.Sprintf("%s requested via I2PControl", operation))
 
-	if !h.waitForDrainDelay(operation) {
+	if !h.waitForDrainDelay(operation, delay) {
 		return
 	}
 
@@ -661,10 +666,23 @@ func (h *RouterManagerHandler) contextCancelled(operation, stage string) bool {
 	}
 }
 
-// waitForDrainDelay waits for the configured graceful stop delay (if > 0).
-// Returns true if delay completed normally, false if context was cancelled.
-func (h *RouterManagerHandler) waitForDrainDelay(operation string) bool {
+// drainDelay reads the configured graceful stop delay. Call it from the request
+// goroutine, not from the dispatched stop goroutine: viper's global instance is
+// not safe for concurrent read/write and the stop goroutine intentionally
+// outlives Server.Stop().
+func (h *RouterManagerHandler) drainDelay(operation string) time.Duration {
 	delay := viper.GetDuration("i2pcontrol.graceful_stop_delay")
+	if delay < 0 {
+		log.WithFields(logger.Fields{"at": fmt.Sprintf("handle%s", operation), "delay": delay}).
+			Warn("negative graceful stop delay configured, ignoring")
+		return 0
+	}
+	return delay
+}
+
+// waitForDrainDelay waits for the graceful stop delay captured at dispatch time.
+// Returns true if delay completed normally, false if context was cancelled.
+func (h *RouterManagerHandler) waitForDrainDelay(operation string, delay time.Duration) bool {
 	if delay <= 0 {
 		return true
 	}
@@ -1032,8 +1050,8 @@ func validateHostname(host string) error {
 	if host == "" {
 		return nil
 	}
-	if len(host) > 253 {
-		return oops.Errorf("hostname exceeds 253 bytes")
+	if len(host) > maxHostnameLength {
+		return oops.Errorf("hostname exceeds %d bytes", maxHostnameLength)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return nil

@@ -19,6 +19,7 @@ import (
 	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/go-i2p/lib/bootstrap"
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/netdb/reseed"
 	"github.com/go-i2p/go-i2p/lib/util/logutil"
 )
@@ -55,6 +56,23 @@ type StdNetDB struct {
 	connectedPeerProvider func() map[common.Hash]struct{}
 	connectedPeerMu       sync.RWMutex
 
+	// connectingPeerProvider, when set, returns the set of peer hashes whose
+	// outbound transport dial is currently in flight. Selection uses it as the
+	// second gateway tier, after established sessions and before
+	// dial-on-demand. Guarded by connectedPeerMu (same lock as the connected
+	// provider; both are read together during selection). May be nil, in which
+	// case the tier is empty and selection degrades to two tiers.
+	connectingPeerProvider func() map[common.Hash]struct{}
+
+	// ourHashProvider, when set, returns this router's own identity hash. Hop
+	// selection uses it to compute a per-pool Kademlia XOR-distance ordering
+	// key (I2P-017): candidates closer to us in the keyspace get a modestly
+	// higher weight in the exponential draw. Guarded by connectedPeerMu (read
+	// during the same selection pass as the other providers). May be nil, in
+	// which case the distance term is skipped and weighting falls back to the
+	// reliability score alone — the behaviour before this existed.
+	ourHashProvider func() (common.Hash, bool)
+
 	// leaseSetNetworkLookup, when set, performs an on-demand network
 	// DatabaseLookup for a LeaseSet that is not present in the local cache or
 	// on disk (e.g. an outbound .b32.i2p lookup for a destination we have
@@ -70,6 +88,24 @@ type StdNetDB struct {
 	// call per peer hash to prevent thundering-herd re-fetches.
 	// Uses time-bucketed structure for O(1) cleanup without iteration.
 	riRefreshCooldown *timeBucketedCooldown
+
+	// expirationCheckInterval is how often StartExpirationCleaner sweeps for
+	// expired LeaseSets. Set via SetExpirationCheckInterval; zero means
+	// leaseSetCleanupInterval.
+	expirationCheckInterval time.Duration
+
+	// leaseSetRefreshThreshold is the remaining lease lifetime at which a cached
+	// LeaseSet is proactively refreshed (netdb.lease_set_refresh_threshold). When
+	// a cache hit has less than this much lifetime left, getLeaseSetFromCache
+	// serves the entry but schedules a background network refresh so the entry is
+	// renewed before it expires. Zero disables refresh-ahead (serve until hard
+	// expiry). Set via SetLeaseSetRefreshThreshold.
+	leaseSetRefreshThreshold time.Duration
+
+	// leaseSetRefreshAt records the last time a background refresh was scheduled
+	// per LeaseSet hash, to avoid a refresh storm when a soon-to-expire LeaseSet
+	// is looked up repeatedly.
+	leaseSetRefreshAt sync.Map
 
 	// Cleanup goroutine management
 	ctx       context.Context
@@ -98,6 +134,16 @@ type StdNetDB struct {
 // NewStdNetDB creates and returns a new StdNetDB rooted at the given directory path,
 // initializing in-memory caches and starting the background expiration cleaner.
 func NewStdNetDB(db string) *StdNetDB {
+	return NewStdNetDBWithExpirationCheck(db, 0)
+}
+
+// NewStdNetDBWithExpirationCheck is NewStdNetDB with an operator-configured
+// expiration-check cadence. expirationCheckInterval sets how often the
+// background cleaner sweeps for expired LeaseSets (netdb.expiration_check_interval);
+// zero selects the built-in leaseSetCleanupInterval. The interval must be set
+// before the cleaner starts, which is why it is a constructor parameter rather
+// than a setter: the cleaner's ticker is created once at startup.
+func NewStdNetDBWithExpirationCheck(db string, expirationCheckInterval time.Duration) *StdNetDB {
 	log.WithFields(logger.Fields{
 		"at":      "(StdNetDB) NewStdNetDB",
 		"reason":  "initializing network database",
@@ -132,6 +178,7 @@ func NewStdNetDB(db string) *StdNetDB {
 		strictRouterInfoNetworkValidation: config.DefaultNetDBConfig.StrictRouterInfoNetworkValidation,
 		routerInfoExpectedNetID:           expectedNetID,
 		pendingRouterInfoPersists:         make(map[common.Hash]routerInfoPersistRetryState),
+		expirationCheckInterval:           expirationCheckInterval,
 	}
 	ndb.riCache.setAdmissionPressureThreshold(config.DefaultNetDBConfig.RouterInfoAdmissionPressureThresholdPct)
 
@@ -156,6 +203,47 @@ func (db *StdNetDB) SetConnectedPeerProvider(provider func() map[common.Hash]str
 	db.connectedPeerMu.Unlock()
 }
 
+// SetConnectingPeerProvider installs a callback that returns the set of peer
+// hashes whose transport dial is currently in flight. Selection uses this as
+// the second tier, after established sessions and before dial-on-demand: a
+// peer another goroutine is already dialing is a better gateway than one we
+// would have to dial from scratch, and re-picking it avoids a competing dial
+// that usually fails (issue #55 requirement 1). Passing nil leaves the tier
+// empty, which is the behaviour before this existed. Thread-safe.
+func (db *StdNetDB) SetConnectingPeerProvider(provider func() map[common.Hash]struct{}) {
+	db.connectedPeerMu.Lock()
+	db.connectingPeerProvider = provider
+	db.connectedPeerMu.Unlock()
+}
+
+// SetOurHashProvider installs a callback returning this router's identity hash.
+// When set, hop selection weights each pool's candidates by their Kademlia
+// XOR-distance from us (I2P-017), so closer peers are modestly favored while
+// far peers remain eligible. Passing nil disables the distance term and
+// reverts to reliability-score-only weighting. Thread-safe.
+func (db *StdNetDB) SetOurHashProvider(provider func() (common.Hash, bool)) {
+	db.connectedPeerMu.Lock()
+	db.ourHashProvider = provider
+	db.connectedPeerMu.Unlock()
+}
+
+// ourHash returns this router's identity hash and true when an our-hash
+// provider is wired and yields a usable (non-zero) hash. It returns the zero
+// hash and false otherwise, which callers treat as "no distance term".
+func (db *StdNetDB) ourHash() (common.Hash, bool) {
+	db.connectedPeerMu.RLock()
+	provider := db.ourHashProvider
+	db.connectedPeerMu.RUnlock()
+	if provider == nil {
+		return common.Hash{}, false
+	}
+	h, ok := provider()
+	if !ok || h == (common.Hash{}) {
+		return common.Hash{}, false
+	}
+	return h, true
+}
+
 // HasConnectedPeerProvider reports whether a connected-peer provider is wired.
 //
 // Tunnel-build convergence depends on this being installed during router
@@ -170,12 +258,34 @@ func (db *StdNetDB) HasConnectedPeerProvider() bool {
 	return db.connectedPeerProvider != nil
 }
 
+// HasConnectingPeerProvider reports whether the in-flight-dial provider is
+// wired. Like the connected provider it is nil-tolerant, so a missing wiring
+// step degrades silently; this accessor lets startup assert the second
+// reachability tier actually exists.
+func (db *StdNetDB) HasConnectingPeerProvider() bool {
+	db.connectedPeerMu.RLock()
+	defer db.connectedPeerMu.RUnlock()
+	return db.connectingPeerProvider != nil
+}
+
 // connectedPeers returns the current set of peer hashes with an established
 // transport session, or nil if no provider is configured. The returned map
 // must be treated as read-only by callers.
 func (db *StdNetDB) connectedPeers() map[common.Hash]struct{} {
 	db.connectedPeerMu.RLock()
 	provider := db.connectedPeerProvider
+	db.connectedPeerMu.RUnlock()
+	if provider == nil {
+		return nil
+	}
+	return provider()
+}
+
+// connectingPeers returns the current set of peer hashes with an in-flight
+// transport dial, or nil if no provider is configured.
+func (db *StdNetDB) connectingPeers() map[common.Hash]struct{} {
+	db.connectedPeerMu.RLock()
+	provider := db.connectingPeerProvider
 	db.connectedPeerMu.RUnlock()
 	if provider == nil {
 		return nil
@@ -193,6 +303,58 @@ func (db *StdNetDB) SetLeaseSetNetworkLookup(lookup func(hash common.Hash) bool)
 	db.leaseSetLookupMu.Lock()
 	db.leaseSetNetworkLookup = lookup
 	db.leaseSetLookupMu.Unlock()
+}
+
+// SetLeaseSetRefreshThreshold sets the remaining-lease lifetime at which a
+// cached LeaseSet is proactively refreshed (netdb.lease_set_refresh_threshold).
+// A non-positive value disables refresh-ahead, so a cached LeaseSet is served
+// until it hard-expires. Before this the operator's value was validated but
+// never reached behavior (C1 dead knob).
+func (db *StdNetDB) SetLeaseSetRefreshThreshold(threshold time.Duration) {
+	db.leaseSetRefreshThreshold = threshold
+}
+
+// GetLeaseSetRefreshThreshold returns the configured refresh-ahead threshold.
+// Primarily for testing and observability.
+func (db *StdNetDB) GetLeaseSetRefreshThreshold() time.Duration {
+	return db.leaseSetRefreshThreshold
+}
+
+// maybeScheduleLeaseSetRefresh schedules a background network refresh for a
+// cached LeaseSet whose remaining lifetime has fallen below the configured
+// threshold. It is best-effort and rate-limited: at most one refresh per hash
+// per threshold window, and only when a network lookup callback is installed.
+// The freshly-served (still-valid) entry is returned to the caller immediately;
+// the refresh only renews the cache for subsequent lookups.
+func (db *StdNetDB) maybeScheduleLeaseSetRefresh(hash common.Hash, expiry time.Time) {
+	threshold := db.leaseSetRefreshThreshold
+	if threshold <= 0 {
+		return
+	}
+	now := time.Now()
+	if expiry.After(now.Add(threshold)) {
+		return // more than "threshold" of lifetime left; no refresh needed
+	}
+	// Rate-limit: skip if a refresh was scheduled for this hash within the last
+	// threshold window.
+	if prev, ok := db.leaseSetRefreshAt.Load(hash); ok {
+		if prevTime, ok := prev.(time.Time); ok && now.Sub(prevTime) < threshold {
+			return
+		}
+	}
+	db.leaseSetRefreshAt.Store(hash, now)
+
+	db.leaseSetLookupMu.RLock()
+	lookup := db.leaseSetNetworkLookup
+	db.leaseSetLookupMu.RUnlock()
+	if lookup == nil {
+		return
+	}
+	go func() {
+		if lookup(hash) {
+			log.WithField("hash", logutil.HashPrefixPlain(hash)).Debug("LeaseSet refresh-ahead succeeded")
+		}
+	}()
 }
 
 // tryNetworkLeaseSetLookup invokes the configured network LeaseSet lookup for
@@ -214,6 +376,18 @@ func (db *StdNetDB) tryNetworkLeaseSetLookup(hash common.Hash) bool {
 // inbound RouterInfos.
 func (db *StdNetDB) SetStrictRouterInfoNetworkValidation(strict bool) {
 	db.strictRouterInfoNetworkValidation = strict
+}
+
+// SetNetID sets the expected I2P network identifier. RouterInfos advertising a
+// different netId are rejected during ingestion (when strict validation is on).
+// The default is the production network ("2"); set another value (e.g. "3") to
+// operate on an isolated testnet. Keep this in sync with the netId advertised on
+// the local RouterInfo. An empty value is ignored and leaves the current netId.
+func (db *StdNetDB) SetNetID(netID string) {
+	if netID == "" {
+		return
+	}
+	db.routerInfoExpectedNetID = netID
 }
 
 // SetRouterInfoAdmissionPressureThreshold updates the cache pressure
@@ -261,8 +435,19 @@ func (db *StdNetDB) TestInsertRouterInfo(hash common.Hash, entry Entry) {
 	db.riCache.put(hash, entry)
 }
 
-// GetRouterInfo returns a channel that yields the RouterInfo for the given hash,
-// checking the in-memory cache first and falling back to disk.
+// GetRouterInfo returns a channel that yields the RouterInfo for the given
+// hash, checking the in-memory cache first and falling back to disk.
+//
+// Contract (definitive result, never ambiguous):
+//   - Present: returns a non-nil channel that delivers the RouterInfo.
+//   - Absent (or withheld, e.g. during a refresh cooldown): returns a nil
+//     channel. Callers MUST nil-check before receiving — receiving on a nil
+//     channel blocks forever.
+//
+// It never returns a non-nil channel that closes empty: that ambiguous form
+// previously let callers mistake a missing entry for a lookup that started but
+// never delivered, producing per-packet "failed to receive RouterInfo" errors
+// in transit forwarding.
 func (db *StdNetDB) GetRouterInfo(hash common.Hash) (chnl chan router_info.RouterInfo) {
 	log.WithFields(logger.Fields{
 		"at":     "(StdNetDB) GetRouterInfo",
@@ -289,9 +474,14 @@ func (db *StdNetDB) GetRouterInfo(hash common.Hash) (chnl chan router_info.Route
 			"reason": "refresh cooldown active",
 			"hash":   logutil.HashPrefix(hash),
 		}).Debug("routerInfo lookup suppressed while refresh cooldown is active")
-		chnl = make(chan router_info.RouterInfo)
-		close(chnl)
-		return chnl
+		// Definitive not-found: return a nil channel rather than a non-nil
+		// channel that closes empty. A refresh was recently requested for this
+		// peer (its cached RouterInfo was evicted as stale), so we deliberately
+		// withhold the possibly-stale on-disk copy until the cooldown lapses.
+		// Returning nil lets callers distinguish "absent / withheld" from
+		// "present" unambiguously (issue: per-packet "failed to receive
+		// RouterInfo" spam from an ambiguous empty close).
+		return nil
 	}
 
 	// Load from file
@@ -312,12 +502,13 @@ func (db *StdNetDB) GetRouterInfo(hash common.Hash) (chnl chan router_info.Route
 		} else {
 			logEntry.Error("failed to load RouterInfo from file")
 		}
-		// Return a closed empty channel instead of nil so that callers
-		// doing <-chnl receive the zero value immediately rather than
-		// blocking forever on a nil channel.
-		chnl = make(chan router_info.RouterInfo)
-		close(chnl)
-		return chnl
+		// Definitive not-found: return a nil channel. Callers must treat a nil
+		// channel as "no RouterInfo available" (the contract documented on
+		// GetRouterInfo). Returning nil rather than a non-nil channel that
+		// closes empty keeps the absent-vs-present distinction unambiguous, so
+		// callers never mistake a missing entry for a lookup that started but
+		// never delivered (issue: per-packet "failed to receive RouterInfo").
+		return nil
 	}
 
 	chnl = make(chan router_info.RouterInfo, 1)
@@ -328,8 +519,9 @@ func (db *StdNetDB) GetRouterInfo(hash common.Hash) (chnl chan router_info.Route
 			"reason": "parse failed",
 			"hash":   logutil.HashPrefix(hash),
 		}).Error("failed to parse RouterInfo")
-		close(chnl)
-		return chnl
+		// A present-but-unparseable entry is treated as not-found: return nil
+		// so the contract stays "value or nil", never an ambiguous empty close.
+		return nil
 	}
 
 	chnl <- ri
@@ -565,7 +757,7 @@ func (db *StdNetDB) SaveEntry(e *Entry) (err error) {
 	}
 	log.WithField("hash", h).Debug("Saving NetDB entry")
 	// if err == nil {
-	f, err = os.OpenFile(db.SkiplistFile(h), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err = os.OpenFile(db.SkiplistFile(h), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, netDBFileMode)
 	if err == nil {
 		defer func() {
 			if cerr := f.Close(); cerr != nil && err == nil {
@@ -652,7 +844,7 @@ func (db *StdNetDB) saveAllLeaseSets() []error {
 // saveLeaseSetEntry persists a single LeaseSet entry to the filesystem.
 func (db *StdNetDB) saveLeaseSetEntry(hash common.Hash, entry Entry) (err error) {
 	fpath := db.SkiplistFileForLeaseSet(hash)
-	f, ferr := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, ferr := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, netDBFileMode)
 	if ferr != nil {
 		log.WithError(ferr).WithField("hash", hash).Error("Failed to open file for saving LeaseSet entry")
 		return ferr
@@ -771,6 +963,16 @@ func (db *StdNetDB) validateSingleRouterInfo(ri router_info.RouterInfo, now time
 	if err := db.validatePublishedTimestamp(ri, hash, now); err != nil {
 		return verifiedRouterEntry{}, false
 	}
+	// Reseed and local-netDb imports bypass the DatabaseStore ingestion path,
+	// so enforce the netId match here too: a shared netDb directory can carry
+	// RouterInfos from a foreign network (i2pd deletes them on import).
+	if err := db.verifyRouterInfoNetworkID(ri); err != nil {
+		log.WithFields(logger.Fields{
+			"hash":  hash,
+			"error": err.Error(),
+		}).Warn("Rejecting RouterInfo from reseed: foreign network")
+		return verifiedRouterEntry{}, false
+	}
 	return verifiedRouterEntry{hash: hash, ri: ri}, true
 }
 
@@ -784,7 +986,7 @@ func (db *StdNetDB) validatePublishedTimestamp(ri router_info.RouterInfo, hash c
 	}
 
 	// Check upper bound (future): published <= now + 1hour (existing check)
-	if published.Time().After(now.Add(1 * time.Hour)) {
+	if published.Time().After(now.Add(routerInfoFuturePublishTolerance)) {
 		log.WithFields(logger.Fields{
 			"hash":      hash,
 			"published": published.Time(),
@@ -833,7 +1035,7 @@ func (db *StdNetDB) updateCacheAfterReseed() error {
 
 // validateRouterInfoDataType checks if the data type is valid for RouterInfo storage.
 func validateRouterInfoDataType(dataType byte) error {
-	if dataType != 0 {
+	if dataType != i2np.DatabaseStoreTypeRouterInfo {
 		log.WithField("type", dataType).Warn("Invalid data type for RouterInfo, expected 0")
 		return oops.Errorf("invalid data type for RouterInfo: expected 0, got %d", dataType)
 	}
@@ -915,15 +1117,15 @@ func (db *StdNetDB) persistRouterInfoToFilesystem(key common.Hash, ri router_inf
 // See also [StoreRouterInfoFromMessage], [StoreLeaseSet].
 func (db *StdNetDB) Store(key common.Hash, data []byte, dataType byte) error {
 	switch dataType {
-	case 0:
+	case i2np.DatabaseStoreTypeRouterInfo:
 		return db.StoreRouterInfoFromMessage(key, data, dataType)
-	case 1:
+	case i2np.DatabaseStoreTypeLeaseSet:
 		return db.StoreLeaseSet(key, data, dataType)
-	case 3:
+	case i2np.DatabaseStoreTypeLeaseSet2:
 		return db.StoreLeaseSet2(key, data, dataType)
-	case 5:
+	case i2np.DatabaseStoreTypeEncryptedLeaseSet:
 		return db.StoreEncryptedLeaseSet(key, data, dataType)
-	case 7:
+	case i2np.DatabaseStoreTypeMetaLeaseSet:
 		return db.StoreMetaLeaseSet(key, data, dataType)
 	default:
 		return oops.Errorf("unknown database store type: %d", dataType)
@@ -1029,11 +1231,13 @@ func (db *StdNetDB) decompressAndParseRouterInfo(data []byte) (router_info.Route
 }
 
 // validateRouterInfo verifies hash and signature of RouterInfo.
-// expectedNetID is the I2P network identifier go-i2p participates in. i2pd's
-// production network uses netID 2; a RouterInfo advertising a different (or no)
-// netID belongs to another network and is rejected, matching i2pd which marks
-// such routers unreachable. Keep this in sync with the netId option set on the
-// local RouterInfo.
+// expectedNetID is the default I2P network identifier go-i2p participates in.
+// i2pd's production network uses netID 2; a RouterInfo advertising a different
+// (or no) netID belongs to another network and is rejected, matching i2pd which
+// marks such routers unreachable. This is only the default: the effective value
+// is db.routerInfoExpectedNetID, settable via netdb.SetNetID (driven by the
+// netdb.net_id config knob) to join an isolated testnet. Keep it in sync with
+// the netId option set on the local RouterInfo.
 const expectedNetID = "2"
 
 func (db *StdNetDB) validateRouterInfo(key common.Hash, ri router_info.RouterInfo) error {
@@ -1052,6 +1256,30 @@ func (db *StdNetDB) validateRouterInfo(key common.Hash, ri router_info.RouterInf
 		return err
 	}
 
+	return nil
+}
+
+// verifyRouterInfoNetworkID enforces only the netId match, independent of the
+// strict missing-option validation. It is used on the file/local-import paths
+// (disk load and reseed), which must reject RouterInfos advertising a foreign
+// netId even when strict option validation is disabled — matching i2pd, which
+// deletes foreign-netId RouterInfos imported from disk.
+func (db *StdNetDB) verifyRouterInfoNetworkID(ri router_info.RouterInfo) error {
+	options := ri.Options()
+	opts, err := options.ToGoMap()
+	if err != nil {
+		return oops.Errorf("failed to read RouterInfo options: %w", err)
+	}
+
+	netID, ok := opts["netId"]
+	if !ok || netID == "" {
+		// Missing netId: only rejected under strict validation (see
+		// verifyRouterInfoNetwork); the netId-match rule alone cannot judge it.
+		return nil
+	}
+	if netID != db.routerInfoExpectedNetID {
+		return oops.Errorf("RouterInfo netId %q does not match network %q", netID, db.routerInfoExpectedNetID)
+	}
 	return nil
 }
 
@@ -1409,6 +1637,13 @@ func (db *StdNetDB) loadAndParseRouterInfo(filePath string) (*router_info.Router
 		return nil, oops.Errorf("RouterInfo signature verification failed: %w", err)
 	}
 
+	// Reject RouterInfos advertising a foreign netId (e.g. a netDb directory
+	// shared with a Java I2P or i2pd router on another network), matching
+	// i2pd, which deletes such entries on import.
+	if err := db.verifyRouterInfoNetworkID(*entry.RouterInfo); err != nil {
+		return nil, err
+	}
+
 	return entry.RouterInfo, nil
 }
 
@@ -1595,7 +1830,7 @@ func (db *StdNetDB) cacheLeaseSetEntry(hash common.Hash, entry *Entry) {
 // createRootDirectory creates the root network database directory.
 // Returns the directory mode and any error encountered.
 func (db *StdNetDB) createRootDirectory() (os.FileMode, error) {
-	mode := os.FileMode(0o700)
+	mode := os.FileMode(netDBDirMode)
 	p := db.Path()
 	log.WithField("path", p).Debug("Creating network database directory")
 	err := os.MkdirAll(p, mode)

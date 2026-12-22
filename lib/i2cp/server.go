@@ -73,12 +73,27 @@ type ServerConfig struct {
 	// Maximum number of concurrent sessions
 	MaxSessions int
 
-	// ReadTimeout is the maximum duration for reading requests from clients
-	// Zero means no timeout. Default: 60 seconds
+	// ReadTimeout is the maximum duration for reading requests from clients.
+	// It bounds the idle gap between messages (the header wait), not the
+	// bytes of a single message. The per-message byte read is bounded
+	// separately by MessageReadTimeout (30s) to prevent slow-send attacks.
+	//
+	// Zero means no idle timeout is enforced (idle clients are never
+	// disconnected for inactivity). Default: 0 (disabled).
+	//
+	// To enable idle enforcement, set a value large enough that a legitimate
+	// client cannot trigger it while idle between messages — for example
+	// 5 minutes. A value as low as the previous 60-second default would kill
+	// normal long-lived I2CP client connections that sit idle after the
+	// GetDate/SetDate exchange.
 	ReadTimeout time.Duration
 
-	// WriteTimeout is the maximum duration for writing responses to clients
-	// Zero means no timeout. Default: 30 seconds
+	// WriteTimeout is the maximum duration for a single write to a client
+	// connection. A positive value is honored exactly (GI-I2CP-008). Zero or
+	// negative means "unset", in which case a bounded 5-minute fallback
+	// (minimumWriteTimeout) is used so a stalled client cannot block a writer
+	// indefinitely while holding the per-connection write mutex.
+	// Default: 30 seconds
 	WriteTimeout time.Duration
 
 	// SessionTimeout is how long idle sessions stay alive before being closed
@@ -102,9 +117,9 @@ func DefaultServerConfig() *ServerConfig {
 		ListenAddr:                 config.DefaultI2CPConfig.Address,
 		Network:                    config.DefaultI2CPConfig.Network,
 		MaxSessions:                config.DefaultI2CPConfig.MaxSessions,
-		ReadTimeout:                60 * time.Second,
-		WriteTimeout:               30 * time.Second,
-		SessionTimeout:             30 * time.Minute,
+		ReadTimeout:                defaultServerReadTimeout,
+		WriteTimeout:               defaultServerWriteTimeout,
+		SessionTimeout:             defaultServerSessionTimeout,
 		AllowInsecureCleartextAuth: config.DefaultI2CPConfig.AllowInsecureCleartextAuth,
 	}
 }
@@ -193,6 +208,12 @@ type Server struct {
 
 	// Message ID generation for status tracking
 	nextMessageID atomic.Uint32
+
+	// sessionTunnelWaitTimeouts counts sessions whose tunnel monitor gave up
+	// after the 2-minute wait without the pools becoming ready. Named after the
+	// metric the issue asked for (i2cp.session.tunnel_wait_timeout). Monotonic
+	// for the life of the server; see [Server.GetSessionTunnelWaitTimeouts].
+	sessionTunnelWaitTimeouts atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -636,6 +657,17 @@ func (s *Server) SetNetDB(netdb interface {
 	s.netdb = netdb
 }
 
+// HostnameResolver returns the resolver currently used for hostname-based
+// HostLookup queries, or nil if none is set. Exposed so startup wiring can be
+// asserted in a test: SetNetDB on the resolver is nil-tolerant, so a dropped
+// call degrades silently into every .b32.i2p NAMING LOOKUP answering
+// KEY_NOT_FOUND with no netDb lookup attempted.
+func (s *Server) HostnameResolver() HostnameResolver {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hostnameResolver
+}
+
 // SetHostnameResolver sets the resolver used for hostname-based HostLookup queries.
 // When set, hostname lookups (type 1) will delegate to this resolver instead of
 // returning an error. If nil, hostname lookups return HostReplyFailure.
@@ -831,6 +863,12 @@ func (s *Server) prepareMessagePayload(
 // Uses per-connection write mutex to prevent concurrent write corruption.
 // Holds RLock across mutex acquisition to prevent TOCTOU during
 // session destruction/recreation with 16-bit ID reuse.
+// Re-arms the write deadline before each write (like sendResponse and
+// sendStatusToClient) so the absolute write-deadline floor never lapses
+// while a session is actively delivering. Without this, the deadline set
+// by an earlier response/status write persists on the connection; once it
+// expires the next delivery write fails with os.ErrDeadlineExceeded and
+// the delivery goroutine dies permanently, silently starving the client.
 func (s *Server) sendMessageToClient(conn net.Conn, sessionID uint16, msg *Message) bool {
 	s.mu.RLock()
 	writeMu := s.connWriteMu[sessionID]
@@ -838,6 +876,8 @@ func (s *Server) sendMessageToClient(conn net.Conn, sessionID uint16, msg *Messa
 		writeMu.Lock()
 	}
 	s.mu.RUnlock() // Release RLock after acquiring write mutex ()
+
+	s.applyWriteDeadline(conn)
 
 	err := WriteMessage(conn, msg)
 	if writeMu != nil {
@@ -850,6 +890,15 @@ func (s *Server) sendMessageToClient(conn net.Conn, sessionID uint16, msg *Messa
 			"sessionID": sessionID,
 			"error":     err,
 		}).Error("failed_to_write_message_payload")
+		// A delivery write failure means the session can no longer receive
+		// messages. The delivery goroutine does not restart, so without this
+		// the client would stay attached but permanently deaf. Close the
+		// connection so the read loop's Read errors out and triggers the
+		// normal coordinated teardown (cleanupSessionConnection ->
+		// DestroySession); the client then reconnects instead of silently
+		// starving. Double-close from handleConnection's deferred Close is
+		// harmless (returns ErrClosed).
+		_ = conn.Close()
 		return true
 	}
 	return false

@@ -3,6 +3,7 @@ package ssu2
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	ssu2noise "github.com/go-i2p/go-noise/ssu2"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
+	"golang.org/x/crypto/curve25519"
 	"golang.org/x/time/rate"
 )
 
@@ -274,7 +276,7 @@ func createSSU2TransportStruct(config *Config, identity router_info.RouterInfo, 
 		handler:               NewDefaultHandler(),
 		sessionRegistry:       transport.NewSessionRegistry(l),
 		natStateCache:         &natState{},
-		peerTestGlobalLimiter: rate.NewLimiter(100, 200),
+		peerTestGlobalLimiter: rate.NewLimiter(peerTestGlobalRateLimit, peerTestGlobalBurst),
 		admission:             newHandshakeAdmission(),
 		// Created up front rather than on the first Accept() so Close() can
 		// drain and close it without racing the lazy initialisation.
@@ -300,6 +302,43 @@ func conditionallyInitKeyManagement(t *SSU2Transport, config *Config, ssu2Config
 	return nil
 }
 
+// networkIDFromRouterInfo extracts the I2P network ID advertised in a
+// RouterInfo's "netId" option and returns it as the uint8 SSU2 writes into
+// header byte 14 of every long-header message (and requires of inbound ones).
+//
+// Deriving it from the transport's own identity RouterInfo — rather than
+// leaving go-noise's hardcoded default of 2 — is what makes a non-mainline
+// network (netId != 2) work: a peer on a different network fails the handshake
+// fast, so the wire value must equal the netId we advertise. Returns 0 when the
+// option is absent or unparseable, which go-noise treats as "main network (2)".
+func networkIDFromRouterInfo(ri router_info.RouterInfo) uint8 {
+	options := ri.Options()
+	opts, err := options.ToGoMap()
+	if err != nil {
+		return 0
+	}
+	raw, ok := opts["netId"]
+	if !ok || raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return 0
+	}
+	return uint8(n)
+}
+
+// applyNetworkIDFromIdentity sets the SSU2 handshake networkID from the given
+// identity RouterInfo's netId, leaving go-noise's default when unset.
+func applyNetworkIDFromIdentity(cfg *ssu2noise.SSU2Config, identity router_info.RouterInfo) {
+	if cfg == nil {
+		return
+	}
+	if id := networkIDFromRouterInfo(identity); id != 0 {
+		cfg.NetworkID = id
+	}
+}
+
 // createSSU2Config creates an SSU2Config from the router identity.
 func createSSU2Config(identity router_info.RouterInfo) (*ssu2noise.SSU2Config, error) {
 	identHash, err := identity.IdentHash()
@@ -310,6 +349,7 @@ func createSSU2Config(identity router_info.RouterInfo) (*ssu2noise.SSU2Config, e
 	if err != nil {
 		return nil, WrapSSU2Error(err, "creating SSU2 config")
 	}
+	applyNetworkIDFromIdentity(cfg, identity)
 	cfg = cfg.WithRouterInfoValidator(ssu2noise.DefaultRouterInfoValidator)
 	return cfg, nil
 }
@@ -324,10 +364,10 @@ func createSSU2Config(identity router_info.RouterInfo) (*ssu2noise.SSU2Config, e
 // and the transport's pool limit only rejects them after the fact; the router's
 // limit is never passed down.
 //
-// RequireRetry is the listener's source-address gate. Left at go-noise's
-// default of false, an unauthenticated SessionRequest with a spoofed source
-// reserves a full listener session and reaches Accept(). Turning it on makes
-// the peer answer a Retry before anything is reserved.
+// RequireRetry is the listener's source-address gate. Enabled by default
+// (ssu2.rst ships Address Validation / Retry on since 0.9.56), it makes the peer
+// answer a Retry before anything is reserved, so a spoofed-source SessionRequest
+// never reserves a listener session or reaches Accept().
 func applyListenerLimits(noiseCfg *ssu2noise.SSU2Config, transportCfg *Config) {
 	if noiseCfg == nil || transportCfg == nil {
 		return
@@ -355,7 +395,7 @@ func initializeCryptoKeys(cfg *ssu2noise.SSU2Config, keystore KeystoreProvider) 
 		return WrapSSU2Error(oops.Errorf("encryption private key is nil"), "retrieving encryption key")
 	}
 	cfg.StaticKey = encryptionPrivKey.Bytes()
-	if len(cfg.StaticKey) != 32 {
+	if len(cfg.StaticKey) != staticKeySize {
 		return WrapSSU2Error(
 			oops.Errorf("invalid static key size: expected 32 bytes, got %d", len(cfg.StaticKey)),
 			"loading static key",
@@ -408,6 +448,16 @@ func setupUDPListener(t *SSU2Transport, config *Config, ssu2Config *ssu2noise.SS
 // any other value binds that specific port. Both share the same fallback here
 // so the two paths cannot drift apart, mirroring ntcp2.bindListenerWithFallback.
 func bindPacketConnWithFallback(t *SSU2Transport, config *Config, iport int) (net.PacketConn, string, error) {
+	// router.upnp_enabled=false (threaded in as DisablePortMapping) means "do not
+	// touch the gateway at all", so skip bind-time NAT discovery/mapping and bind
+	// plainly. Previously only the post-bind port mapper honored this flag, so a
+	// public bind still ran UPnP/NAT-PMP discovery — which can block ~128s against
+	// an unresponsive gateway and leak the traversal goroutine — even when the
+	// operator had disabled UPnP. Mirrors ntcp2.bindListenerWithFallback.
+	if config.DisablePortMapping {
+		return bindPlainUDPConn(config.ListenerAddress, iport)
+	}
+
 	if iport == 0 {
 		conn, boundAddr, err := listenWithOSPort(config)
 		if err == nil {
@@ -584,6 +634,14 @@ func (t *SSU2Transport) startInboundAcceptRunner() {
 		t.wg.Add(1)
 		go func() {
 			defer t.wg.Done()
+			// I2P-004: this shutdown goroutine runs unrecovered; a panic in
+			// listener.Close() would otherwise kill the router. Recover and log.
+			defer func() {
+				if r := recover(); r != nil {
+					t.logger.WithField("panic", r).
+						Error("recovered from panic closing SSU2 listener during shutdown")
+				}
+			}()
 			<-t.ctx.Done()
 			t.identityMu.RLock()
 			listener := t.listener
@@ -602,10 +660,26 @@ func (t *SSU2Transport) startInboundAcceptRunner() {
 func (t *SSU2Transport) runInboundAcceptLoop() {
 	defer t.wg.Done()
 	for {
-		if !t.acceptNextInboundConnection() {
+		if t.acceptNextInboundConnectionSafe() {
 			return
 		}
 	}
+}
+
+// acceptNextInboundConnectionSafe processes one accepted connection with panic
+// recovery. I2P-004: the accept loop runs unrecovered, and admission work can
+// touch state derived from untrusted input, so a panic would otherwise kill the
+// whole router process. On panic the connection handling is abandoned and the
+// loop survives. Returns true only when the loop should terminate.
+func (t *SSU2Transport) acceptNextInboundConnectionSafe() (exit bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.logger.WithField("panic", r).
+				Error("recovered from panic in SSU2 accept loop; continuing")
+			exit = false
+		}
+	}()
+	return !t.acceptNextInboundConnection()
 }
 
 // acceptNextInboundConnection processes one accepted connection, returning false
@@ -621,7 +695,7 @@ func (t *SSU2Transport) acceptNextInboundConnection() bool {
 		select {
 		case <-t.ctx.Done():
 			return false
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(listenerSwapPollInterval):
 			return true
 		}
 	}
@@ -634,7 +708,7 @@ func (t *SSU2Transport) acceptNextInboundConnection() bool {
 			return false
 		default:
 			t.logger.WithError(err).Debug("Transient SSU2 accept error; will retry")
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(transientAcceptBackoff)
 			return true
 		}
 	}
@@ -730,10 +804,24 @@ func (t *SSU2Transport) recordHandshakeRefused(remote net.Addr, err error) {
 // never waits on a peer: a failed or timed-out handshake costs this goroutine
 // and a CloseImmediate.
 func (t *SSU2Transport) inboundHandshakeWorker(conn *ssu2noise.SSU2Conn) {
-	remoteAddr := "<unknown>"
-	if conn.RemoteAddr() != nil {
-		remoteAddr = conn.RemoteAddr().String()
-	}
+	// I2P-004: this worker completes the responder half of the SSU2 handshake,
+	// which parses the untrusted SessionRequest before the router's protected
+	// dispatch sites. It runs on its own goroutine with no upstream recover
+	// seam, so a panic in the handshake would otherwise kill the whole router
+	// process. Recovering here drops the offending connection and lets the
+	// worker exit; the process and transport stay alive.
+	defer func() {
+		if r := recover(); r != nil {
+			t.reachMetrics.inboundHandshakeFailures.Add(1)
+			t.logger.WithField("panic", r).
+				Error("recovered from panic in SSU2 inbound handshake worker; dropping connection")
+			closeConnImmediately(conn)
+		}
+	}()
+
+	// conn.RemoteAddr() is never nil: SSU2Conn construction always builds an
+	// SSU2Addr (or errors), so the nil branch was unreachable.
+	remoteAddr := conn.RemoteAddr().String()
 
 	cfg := t.config.Load()
 	handshakeTimeout := cfg.GetHandshakeTimeout()
@@ -887,8 +975,16 @@ func (t *SSU2Transport) trackInboundConnection(conn net.Conn) (net.Conn, bool) {
 	// SessionRequest via conn.GetReplayToken(). See checkConnectionReplay()
 	// for nil-token fallback behavior.
 	if t.checkConnectionReplay(conn) {
-		// Replay detected: close connection and unreserve slot
-		t.sessionRegistry.DecrementCountSafe()
+		// Replay detected. We must remove the registry entry we just inserted
+		// (peerHash -> conn), not merely unreserve the slot: otherwise the dead
+		// connection lingers under the peer hash and every later inbound
+		// connection from that peer is rejected as a "duplicate" until an
+		// outbound dial happens to replace the entry — permanently black-holing
+		// an inbound-only peer (I2P-C-1). RemoveIfSession deletes the entry only
+		// if it still holds our conn and decrements the count exactly once on
+		// success, so it both clears the entry and unreserves the slot, and is
+		// safe against a concurrent outbound promotion.
+		t.sessionRegistry.RemoveIfSession(peerHash, conn)
 		closeConnImmediately(conn)
 		t.logger.WithFields(map[string]interface{}{
 			"remote_addr": conn.RemoteAddr().String(),
@@ -912,7 +1008,7 @@ func (t *SSU2Transport) extractPeerHash(conn net.Conn) data.Hash {
 			return ssu2Addr.RouterHash(), true
 		}
 		return data.Hash{}, false
-	}, 0xFE) // SSU2 marker byte
+	}, peerHashMarkerByte)
 }
 
 // checkConnectionReplay performs anti-replay validation for an inbound SSU2 connection.
@@ -950,7 +1046,7 @@ func (t *SSU2Transport) checkReplayToken(replayToken []byte, remoteAddr string) 
 // If token length is exactly 32 bytes, it is used directly. Otherwise we hash
 // it to 32 bytes to preserve deterministic replay-key semantics.
 func replayTokenToReplayKey(token []byte) [32]byte {
-	if len(token) == 32 {
+	if len(token) == routerHashSize {
 		var replayKey [32]byte
 		copy(replayKey[:], token)
 		return replayKey
@@ -1096,6 +1192,112 @@ func (t *SSU2Transport) SetIdentity(ident router_info.RouterInfo) error {
 	return nil
 }
 
+// UpdateLocalRouterInfo replaces the stored local RouterInfo with a re-signed
+// version that carries this transport's address, without touching anything else.
+// It is the SSU2 counterpart of [NTCP2Transport.UpdateLocalRouterInfo] and exists
+// because the RouterInfo the transport was constructed with is a snapshot: the
+// router adds each transport address to its RouterInfo and re-signs it as it
+// builds the transports in turn, so the copy handed to this constructor predates
+// any address added afterwards.
+//
+// That staleness is not cosmetic. [SSU2Transport.attachLocalRouterInfo] embeds
+// this RouterInfo in the SessionConfirmed message, and i2pd's
+// SSU2Session::ProcessSessionConfirmed takes the expected static key from the
+// SSU2 address of the RouterInfo *in that message*. A RouterInfo still holding
+// only the NTCP2 address has no SSU2 address to read, so i2pd logs "Wrong static
+// key in SessionConfirmed" and drops the session even though the Noise-authenticated
+// key is correct.
+//
+// Unlike [SSU2Transport.SetIdentity] this is a plain address/caps refresh: the
+// identity, the crypto keys, the listener, the intro key, the obfuscation config
+// and the NAT managers are all left exactly as they are, because none of them
+// change when a transport address is added to an already-published identity.
+//
+// The new RouterInfo's SSU2 `s=` must match the live static key; if it does not,
+// the update is rejected and the previous RouterInfo is kept, since every
+// subsequent outbound handshake would otherwise be closed by the peer.
+func (t *SSU2Transport) UpdateLocalRouterInfo(ri router_info.RouterInfo) {
+	cfg := t.config.Load()
+	if cfg == nil || cfg.SSU2Config == nil {
+		t.logger.Error("UpdateLocalRouterInfo: transport config is not initialized, keeping the current RouterInfo")
+		return
+	}
+
+	if err := verifyLocalRouterInfoMatchesStaticKey(ri, cfg.SSU2Config.StaticKey); err != nil {
+		t.logger.WithError(err).Error(
+			"UpdateLocalRouterInfo: new RouterInfo's SSU2 `s=` does not match the " +
+				"live static key — all subsequent outbound SSU2 handshakes will " +
+				"succeed cryptographically but be closed by remote peers (i2pd " +
+				"\"Wrong static key in SessionConfirmed\"). Investigate the call " +
+				"site that supplied this RouterInfo.",
+		)
+		return
+	}
+
+	t.identityMu.Lock()
+	prevCount := t.identity.RouterAddressCount()
+	t.identity = ri
+	t.identityMu.Unlock()
+
+	t.logger.WithFields(logger.Fields{
+		"prev_addr_count": prevCount,
+		"addr_count":      ri.RouterAddressCount(),
+	}).Debug("SSU2 local RouterInfo refreshed for SessionConfirmed")
+}
+
+// LocalRouterInfo returns the RouterInfo this transport sends in outbound
+// SessionConfirmed messages. It is the read side of [UpdateLocalRouterInfo] and
+// is exposed so callers (and tests) can confirm the transport holds the same
+// RouterInfo the router publishes and floods.
+func (t *SSU2Transport) LocalRouterInfo() router_info.RouterInfo {
+	t.identityMu.RLock()
+	defer t.identityMu.RUnlock()
+	return t.identity
+}
+
+// verifyLocalRouterInfoMatchesStaticKey derives the X25519 public key from the
+// transport's static private key and checks that at least one SSU2 RouterAddress
+// in localRI publishes that exact key as its "s=" option. This mirrors the check
+// i2pd performs on the RouterInfo carried in SessionConfirmed: it reads the
+// expected key from that message's SSU2 address, so a RouterInfo with no SSU2
+// address — or with a stale one — fails regardless of the handshake key.
+func verifyLocalRouterInfoMatchesStaticKey(localRI router_info.RouterInfo, staticPriv []byte) error {
+	if len(staticPriv) != staticKeySize {
+		return oops.Errorf("static key is %d bytes (want %d)", len(staticPriv), staticKeySize)
+	}
+	derivedPubKey, err := curve25519.X25519(staticPriv, curve25519.Basepoint)
+	if err != nil {
+		return oops.Wrapf(err, "failed to derive Curve25519 public key from static private key")
+	}
+
+	var publishedKeys [][]byte
+	var ssu2Count int
+	for _, addr := range localRI.RouterAddresses() {
+		if !isSSU2Transport(addr) {
+			continue
+		}
+		ssu2Count++
+		published, err := addr.StaticKey()
+		if err != nil {
+			continue
+		}
+		publishedKeys = append(publishedKeys, published[:])
+	}
+
+	for _, pubKey := range publishedKeys {
+		if subtle.ConstantTimeCompare(pubKey, derivedPubKey) == 1 {
+			return nil
+		}
+	}
+
+	return oops.
+		Code("STATIC_KEY_RI_MISMATCH").
+		With("derived_public_key_b64", encodeBase64(derivedPubKey)).
+		With("ssu2_address_count", ssu2Count).
+		Errorf("derived public key from live SSU2 static private key is not "+
+			"published as `s=` in any of %d SSU2 router addresses", ssu2Count)
+}
+
 // GetSession obtains a transport session with a router given its RouterInfo.
 // It tries direct dial first; if the peer only advertises introducer addresses
 // and a RouterLookupFunc is configured, it falls back to the relay path.
@@ -1146,7 +1348,7 @@ func (t *SSU2Transport) GetSession(routerInfo router_info.RouterInfo) (transport
 		return t.dialViaIntroducer(routerInfo, routerHash)
 	}
 
-	err = oops.Wrapf(ErrInvalidRouterInfo, "no reachable SSU2 address for router %x", routerHash[:4])
+	err = oops.Wrapf(ErrInvalidRouterInfo, "no reachable SSU2 address for router %x", routerHash[:logHashPrefixBytes])
 	t.recordPeerAttempt(routerHash)
 	t.recordPeerFailure(routerHash, err)
 	return nil, err
@@ -1173,7 +1375,7 @@ func (t *SSU2Transport) resolveSessionFromMap(existing interface{}, routerHash d
 
 	// Skip connections already delivered to Accept() (X-2 fix).
 	// The Accept() consumer owns the socket; promotion would create dual ownership.
-	if _, ok := existing.(transport.AcceptedConn); ok {
+	if transport.IsAcceptedConn(existing) {
 		return nil, false
 	}
 
@@ -1187,7 +1389,7 @@ func (t *SSU2Transport) promoteInboundConnection(conn net.Conn, original interfa
 	// Defensive check: refuse to promote an acceptedConn (X-2 fix).
 	// This should never happen if resolveSessionFromMap is correct, but
 	// defense-in-depth prevents dual socket ownership.
-	if _, ok := original.(transport.AcceptedConn); ok {
+	if transport.IsAcceptedConn(original) {
 		t.logger.WithFields(map[string]interface{}{
 			"router_hash": logutil.HashPrefix(routerHash),
 		}).Error("Refusing to promote acceptedConn (already delivered to Accept)")
@@ -1355,7 +1557,8 @@ func resolveRemoteAddr(routerInfo router_info.RouterInfo) (*net.UDPAddr, error) 
 // createBaseDialConfig creates an SSU2 dial config with our identity and crypto keys.
 func (t *SSU2Transport) createBaseDialConfig() (*ssu2noise.SSU2Config, error) {
 	t.identityMu.RLock()
-	identHash, err := t.identity.IdentHash()
+	ourRI := t.identity
+	identHash, err := ourRI.IdentHash()
 	t.identityMu.RUnlock()
 	if err != nil {
 		return nil, oops.Wrapf(err, "failed to get our identity hash")
@@ -1365,12 +1568,15 @@ func (t *SSU2Transport) createBaseDialConfig() (*ssu2noise.SSU2Config, error) {
 	if err != nil {
 		return nil, WrapSSU2Error(err, "creating dial config")
 	}
+	// Write our own network ID into the handshake headers so a testnet dial does
+	// not send the mainline default of 2 (the peer requires a match).
+	applyNetworkIDFromIdentity(dialConfig, ourRI)
 
 	if err := initializeCryptoKeys(dialConfig, t.keystore); err != nil {
 		return nil, err
 	}
 
-	if ik := t.GetIntroKey(); len(ik) == 32 {
+	if ik := t.GetIntroKey(); len(ik) == introKeySize {
 		dialConfig.IntroKey = ik
 	}
 
@@ -1468,7 +1674,7 @@ func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerH
 		}
 		// Skip connections already delivered to Accept() (X-2 fix).
 		// The Accept() consumer owns the socket; treat as concurrent connection attempt.
-		if _, ok := existing.(transport.AcceptedConn); ok {
+		if transport.IsAcceptedConn(existing) {
 			// Close the newly dialed session since we can't reuse the accepted conn.
 			return nil, false, oops.Errorf("peer has accepted connection (owned by Accept consumer)")
 		}
@@ -1645,8 +1851,8 @@ func (t *SSU2Transport) Close() error {
 		t.sessionRegistry.Range(func(key, value interface{}) bool {
 			if session, ok := value.(*SSU2Session); ok {
 				_ = session.Close()
-			} else if accepted, ok := value.(transport.AcceptedConn); ok {
-				if closer, ok := accepted.Value.(interface{ Close() error }); ok {
+			} else if accepted, ok := transport.AcceptedConnValue(value); ok {
+				if closer, ok := accepted.(interface{ Close() error }); ok {
 					_ = closer.Close()
 				}
 			} else if conn, ok := value.(net.Conn); ok {
@@ -1732,9 +1938,22 @@ func (t *SSU2Transport) GetSessionCount() int32 {
 // HasSession returns true if an active session exists for the given peer hash.
 // This lets higher layers (e.g. tunnel peer selection) check reachability
 // without triggering a new dial attempt. Implements transport.Transport.
+//
+// A session that has lost its context is not reported: nothing can be sent over
+// it, and claiming otherwise keeps higher layers from redialling a peer whose
+// link has already died — the reason a half-completed SSU2 handshake (finding
+// 012) could occupy a slot and suppress redials for the life of the router.
+// NTCP2 applies the same gate. Non-session registry entries (a raw inbound
+// connection, or one already handed to Accept) are still reported.
 func (t *SSU2Transport) HasSession(peerHash data.Hash) bool {
-	_, ok := t.sessionRegistry.Load(peerHash)
-	return ok
+	value, ok := t.sessionRegistry.Load(peerHash)
+	if !ok {
+		return false
+	}
+	if session, isSession := value.(*SSU2Session); isSession {
+		return session.IsAlive()
+	}
+	return true
 }
 
 // GetTotalBandwidth returns the total bytes sent and received across all active sessions.
@@ -1826,7 +2045,7 @@ func (t *SSU2Transport) findSessionByHash(hash data.Hash) *SSU2Session {
 
 	// Skip connections already delivered to Accept().
 	// The Accept() consumer owns the socket; promotion would create dual ownership.
-	if _, ok := val.(transport.AcceptedConn); ok {
+	if transport.IsAcceptedConn(val) {
 		return nil
 	}
 

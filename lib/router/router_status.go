@@ -6,6 +6,7 @@ import (
 	"github.com/go-i2p/go-i2p/lib/transport"
 	ntcp "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
 	ssu2 "github.com/go-i2p/go-i2p/lib/transport/ssu2"
+	"github.com/go-i2p/go-i2p/lib/tunnel"
 )
 
 // findTransport returns the first transport of the specified type, or nil if not found.
@@ -106,6 +107,35 @@ func (r *Router) GetTransportSessionFailureStats() transport.MuxSessionFailureSt
 	return muxer.GetSessionFailureStats()
 }
 
+// GetTunnelBuildStats aggregates the tunnel-build counters of the router's
+// exploratory inbound and outbound pools. It sits beside
+// [GetTransportSessionFailureStats] deliberately: the transport counters say how
+// often sessions fail to establish, and these say what the tunnel layer did with
+// that. Issue #55 needed both side by side -- 124 successful handshakes next to
+// 29 builds that never reached a gateway is the signature of selection picking
+// peers it could not dial, and neither counter shows it alone.
+//
+// Returns zero-valued stats when the tunnel manager or its pools are not ready.
+func (r *Router) GetTunnelBuildStats() tunnel.BuildStats {
+	if r.tunnelManager == nil {
+		return tunnel.BuildStats{}
+	}
+	var total tunnel.BuildStats
+	for _, pool := range []*tunnel.Pool{r.tunnelManager.GetInboundPool(), r.tunnelManager.GetOutboundPool()} {
+		if pool == nil {
+			continue
+		}
+		s := pool.GetBuildStats()
+		total.BuildsAttempted += s.BuildsAttempted
+		total.BuildsNoDialableCandidate += s.BuildsNoDialableCandidate
+		total.BuildsRefused += s.BuildsRefused
+		total.PeersPenalizedGatewayUnreachable += s.PeersPenalizedGatewayUnreachable
+		total.PeersPenalizedRefused += s.PeersPenalizedRefused
+		total.PeersPenalizedUnknown += s.PeersPenalizedUnknown
+	}
+	return total
+}
+
 // GetNTCP2TransportMetrics returns a snapshot of NTCP2 transport counters.
 // The snapshot covers handshake, ratchet, and message counters so operators
 // can diagnose transport-level problems.
@@ -147,19 +177,19 @@ func (r *Router) GetSSU2ReachabilityCounters() ssu2.ReachabilitySnapshot {
 //	11 = ERROR_SYMMETRIC_NAT (reachable only via introducers behind a symmetric NAT)
 func (r *Router) GetNetworkStatus() int {
 	if !r.IsRunning() {
-		return 8 // ERROR_I2CP
+		return statusErrorI2CP
 	}
 	// Hidden mode is a configuration posture that must be reported regardless
 	// of transient peer-count or reseeding state; check it first.
 	if r.cfg != nil && r.cfg.Hidden {
-		return 3 // HIDDEN
+		return statusHidden
 	}
 	if r.IsReseeding() || r.GetActiveSessionCount() == 0 {
-		return 1 // TESTING — no active peers yet
+		return statusTesting
 	}
 	// Firewalled: has peers but no confirmed external address.
 	if r.collectBestExternalAddr() == "" {
-		return 2 // FIREWALLED
+		return statusFirewalled
 	}
 	// We have a confirmed external address. If NAT detection concluded that
 	// unsolicited inbound connections are blocked, report the specific
@@ -173,18 +203,18 @@ func (r *Router) GetNetworkStatus() int {
 	// definition, so report OK and never a firewalled variant. This makes the
 	// verdict deterministic regardless of PeerTest timing.
 	if r.directPublicExternalAddr() != "" {
-		return 0 // OK — directly reachable via public IPv4
+		return statusOK // directly reachable via public IPv4
 	}
-	if code := r.inboundBlockedStatusCode(); code != 0 {
+	if code := r.inboundBlockedStatusCode(); code != statusOK {
 		return code
 	}
-	return 0 // OK
+	return statusOK
 }
 
 // inboundBlockedStatusCode returns the I2PControl status code that describes how
-// NAT detection found inbound connectivity to be blocked (2 = FIREWALLED,
-// 11 = ERROR_SYMMETRIC_NAT), or 0 when SSU2 is unavailable or NAT detection has
-// not (yet) found a relay-requiring NAT. Returning 0 in the unavailable /
+// NAT detection found inbound connectivity to be blocked (statusFirewalled or
+// statusErrorSymmetricNAT), or statusOK when SSU2 is unavailable or NAT
+// detection has not (yet) found a relay-requiring NAT. Returning statusOK in the unavailable /
 // not-yet-tested / directly-reachable cases ensures such routers are never
 // misreported as inbound-blocked.
 func (r *Router) inboundBlockedStatusCode() int {

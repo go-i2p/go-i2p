@@ -98,6 +98,11 @@ type Publisher struct {
 	// routerInfoProvider supplies our local RouterInfo for publishing
 	routerInfoProvider RouterInfoProvider
 
+	// routerInfoFilePath is where our own RouterInfo is written on each
+	// publish, for external tooling to parse the ident hash. Guarded by
+	// fieldMu; empty disables the write.
+	routerInfoFilePath string
+
 	// publishing control
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -114,12 +119,15 @@ type Publisher struct {
 	ackTimeout               time.Duration // how long to wait for a floodfill DeliveryStatus ACK
 	routerInfoPublishSuccess atomic.Uint64
 	routerInfoPublishFail    atomic.Uint64
-	routerInfoSendSuccess    atomic.Uint64
-	routerInfoSendFail       atomic.Uint64
-	routerInfoVerifySuccess  atomic.Uint64
-	routerInfoVerifyFail     atomic.Uint64
-	ackReplyTokenReceived    atomic.Uint64
-	ackReplyTokenUnexpected  atomic.Uint64
+	// routerInfoPublishDirectNoAck counts publications accepted on a direct reply
+	// route without a DeliveryStatus ACK (best-effort ack). See waitForPublishAckTokens.
+	routerInfoPublishDirectNoAck atomic.Uint64
+	routerInfoSendSuccess        atomic.Uint64
+	routerInfoSendFail           atomic.Uint64
+	routerInfoVerifySuccess      atomic.Uint64
+	routerInfoVerifyFail         atomic.Uint64
+	ackReplyTokenReceived        atomic.Uint64
+	ackReplyTokenUnexpected      atomic.Uint64
 
 	// pendingReplyTokens tracks outstanding DatabaseStore reply tokens awaiting
 	// DeliveryStatus acknowledgements from floodfills.
@@ -127,6 +135,14 @@ type Publisher struct {
 	// ackedReplyTokens tracks recently acknowledged reply tokens so publication
 	// attempts can wait on their own tokens instead of a global ack counter.
 	ackedReplyTokens sync.Map // map[uint32]time.Time
+	// directReplyTokens marks reply tokens whose DatabaseStore used a direct
+	// reply route (reply_tunnel_id == 0, reply_gateway == our own hash). On that
+	// route the floodfill stores and floods the entry the moment it receives the
+	// DatabaseStore, but the DeliveryStatus ack must be delivered back to us
+	// directly over transport - which a brand-new router cannot receive until its
+	// own RouterInfo has propagated to the floodfill. Publication on a direct
+	// route therefore treats the ack as best-effort rather than mandatory.
+	directReplyTokens sync.Map // map[uint32]time.Time
 }
 
 type publisherLoopSpec struct {
@@ -155,9 +171,9 @@ type PublisherConfig struct {
 // See also [PublisherConfig], [NewPublisher].
 func DefaultPublisherConfig() PublisherConfig {
 	return PublisherConfig{
-		RouterInfoInterval: 30 * time.Minute,
-		LeaseSetInterval:   5 * time.Minute,
-		FloodfillCount:     4,
+		RouterInfoInterval: defaultRouterInfoPublishInterval,
+		LeaseSetInterval:   defaultLeaseSetPublishInterval,
+		FloodfillCount:     defaultFloodfillPeers,
 	}
 }
 
@@ -183,9 +199,9 @@ func NewPublisher(db NetworkDatabase, pool *tunnel.Pool, transport SessionProvid
 		routerInfoInterval: config.RouterInfoInterval,
 		leaseSetInterval:   config.LeaseSetInterval,
 		floodfillCount:     config.FloodfillCount,
-		verifyTimeout:      15 * time.Second,
-		sendAttemptTimeout: 20 * time.Second,
-		ackTimeout:         20 * time.Second,
+		verifyTimeout:      publisherVerifyTimeout,
+		sendAttemptTimeout: publisherSendAttemptTimeout,
+		ackTimeout:         publisherAckTimeout,
 	}
 }
 
@@ -228,6 +244,24 @@ func (p *Publisher) SetForceTargetResolver(r Resolver) {
 	p.fieldMu.Lock()
 	p.forceTargetResolver = r
 	p.fieldMu.Unlock()
+}
+
+// SetRouterInfoFilePath configures where our own RouterInfo is written on each
+// publish (base64, one line, atomic). External tooling — dashboards, topology
+// collectors — parses that file to derive this router's ident hash instead of
+// reaching into the NetDB. An empty path (the default) disables the write.
+func (p *Publisher) SetRouterInfoFilePath(path string) {
+	p.fieldMu.Lock()
+	p.routerInfoFilePath = path
+	p.fieldMu.Unlock()
+}
+
+// routerInfoFileConfigured reports the current router.info path under a read
+// lock, so the publish loop never races a concurrent setter.
+func (p *Publisher) routerInfoFileConfigured() string {
+	p.fieldMu.RLock()
+	defer p.fieldMu.RUnlock()
+	return p.routerInfoFilePath
 }
 
 // Start begins periodic publishing of RouterInfo and LeaseSets.
@@ -277,16 +311,30 @@ func (p *Publisher) periodicLoop(interval time.Duration, action func()) {
 	defer ticker.Stop()
 
 	// Execute action immediately on start
-	action()
+	p.runPublishAction(action)
 
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
-			action()
+			p.runPublishAction(action)
 		}
 	}
+}
+
+// runPublishAction runs one publisher action with panic recovery. The publish
+// loops parse and act on network responses with no upstream recover seam; a
+// panic in one action must not permanently kill the periodic publisher, so it
+// is recovered here and the loop continues to the next tick.
+func (p *Publisher) runPublishAction(action func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			logAt("Publisher.periodicLoop").WithField("panic", r).
+				Error("recovered from panic in publisher action; continuing loop")
+		}
+	}()
+	action()
 }
 
 func (p *Publisher) publisherLoopSpecs() []publisherLoopSpec {
@@ -305,7 +353,7 @@ func (p *Publisher) runPublisherLoop(loop publisherLoopSpec) {
 // This makes our router discoverable in the I2P network by distributing our
 // RouterInfo to the closest floodfill routers in the DHT.
 func (p *Publisher) publishOurRouterInfo() {
-	p.cleanupStaleReplyTokens(45 * time.Minute)
+	p.cleanupStaleReplyTokens(replyTokenMaxAge)
 
 	log.WithFields(logger.Fields{"at": "publishOurRouterInfo"}).Debug("Publishing our RouterInfo")
 
@@ -327,7 +375,7 @@ func (p *Publisher) publishOurRouterInfo() {
 	if err == nil {
 		log.WithFields(logger.Fields{
 			"at":                     "publishOurRouterInfo",
-			"router_identity_prefix": riHash.String()[:16],
+			"router_identity_prefix": riHash.String()[:hashLogPrefixHexChars],
 			"router_identity_full":   riHash.String(),
 		}).Debug("RouterInfo details before publishing")
 	}
@@ -337,6 +385,18 @@ func (p *Publisher) publishOurRouterInfo() {
 		log.WithFields(logger.Fields{"at": "publishOurRouterInfo"}).Warn("Local RouterInfo is invalid, skipping publishing")
 		return
 	}
+
+	// The on-disk copy declares our current identity to local tooling, so it is
+	// written before the network publish and independently of it: a small
+	// testnet may have no floodfill routers at all, which is exactly when the
+	// operator needs the hash. It is written after IsValid() (a broken identity
+	// must not reach the file) but before the publishability check below,
+	// because address publishability is a network concern — a hidden or
+	// unreachable router still has an identity worth observing.
+	if path := p.routerInfoFileConfigured(); path != "" {
+		logRouterInfoFileWrite(path, WriteRouterInfoFile(path, *ri))
+	}
+
 	if err := ri.ValidatePublishable(); err != nil {
 		log.WithError(err).Warn("Local RouterInfo contains unpublishable addresses, skipping publishing")
 		return
@@ -350,7 +410,7 @@ func (p *Publisher) publishOurRouterInfo() {
 
 	log.WithFields(logger.Fields{
 		"at":              "publishOurRouterInfo",
-		"router_identity": riHash.String()[:16],
+		"router_identity": riHash.String()[:hashLogPrefixHexChars],
 		"timestamp":       time.Now().UTC().Format(time.RFC3339),
 	}).Info("Successfully published our RouterInfo to floodfill routers")
 }
@@ -375,7 +435,7 @@ func (p *Publisher) ForceRouterInfoRepublish() error {
 
 // publishAllLeaseSets publishes all LeaseSets in the database
 func (p *Publisher) publishAllLeaseSets() {
-	p.cleanupStaleReplyTokens(45 * time.Minute)
+	p.cleanupStaleReplyTokens(replyTokenMaxAge)
 
 	log.WithFields(logger.Fields{"at": "publishAllLeaseSets"}).Debug("Publishing all LeaseSets")
 
@@ -522,7 +582,7 @@ func (p *Publisher) PublishRouterInfo(ri router_info.RouterInfo) error {
 		ffHashes := make([]string, 0, len(floodfills))
 		for _, ff := range floodfills {
 			ffHash, _ := ff.IdentHash()
-			ffHashes = append(ffHashes, ffHash.String()[:16])
+			ffHashes = append(ffHashes, ffHash.String()[:hashLogPrefixHexChars])
 		}
 		log.WithFields(logger.Fields{
 			"at":               "PublishRouterInfo",
@@ -541,7 +601,7 @@ func (p *Publisher) PublishRouterInfo(ri router_info.RouterInfo) error {
 	log.WithFields(logger.Fields{
 		"at":                "PublishRouterInfo",
 		"router_info_bytes": len(riBytes),
-		"hash":              hash.String()[:16],
+		"hash":              hash.String()[:hashLogPrefixHexChars],
 	}).Debug("RouterInfo serialized for distribution")
 
 	compressed, err := gzipCompress(riBytes)
@@ -550,15 +610,15 @@ func (p *Publisher) PublishRouterInfo(ri router_info.RouterInfo) error {
 	}
 
 	// RouterInfo DatabaseStore payload MUST be: 2-byte compressed length + gzip bytes.
-	payload := make([]byte, 2+len(compressed))
-	binary.BigEndian.PutUint16(payload[:2], uint16(len(compressed)))
-	copy(payload[2:], compressed)
+	payload := make([]byte, databaseStoreLengthFieldSize+len(compressed))
+	binary.BigEndian.PutUint16(payload[:databaseStoreLengthFieldSize], uint16(len(compressed)))
+	copy(payload[databaseStoreLengthFieldSize:], compressed)
 
 	log.WithFields(logger.Fields{
 		"at":                "PublishRouterInfo",
 		"uncompressed_size": len(riBytes),
 		"compressed_size":   len(compressed),
-		"hash":              hash.String()[:16],
+		"hash":              hash.String()[:hashLogPrefixHexChars],
 	}).Debug("RouterInfo compressed for transmission")
 
 	// Live networks can temporarily lack direct transport reachability to one of
@@ -576,13 +636,24 @@ func (p *Publisher) PublishRouterInfo(ri router_info.RouterInfo) error {
 
 	// Wait for a DeliveryStatus ACK from at least one floodfill. A matching ACK
 	// is proof the floodfill accepted and stored the DatabaseStore message.
-	// Without an ACK the DSM was silently dropped or rejected by all floodfills.
-	if p.waitForPublishAckTokens(ackTokens, p.ackTimeout) {
+	// Without an ACK the DSM was silently dropped or rejected by all floodfills,
+	// UNLESS the publication used a direct reply route, where the ack cannot reach
+	// a not-yet-propagated router even though the floodfill stored and flooded the
+	// entry on receipt (see waitForPublishAckTokens).
+	if confirmed, ackReceived := p.waitForPublishAckTokens(ackTokens, p.ackTimeout); confirmed {
 		p.routerInfoPublishSuccess.Add(1)
-		log.WithFields(logger.Fields{
-			"at":   "PublishRouterInfo",
-			"hash": logutil.HashPrefixPlain(hash),
-		}).Debug("RouterInfo publication confirmed by floodfill ACK")
+		if ackReceived {
+			log.WithFields(logger.Fields{
+				"at":   "PublishRouterInfo",
+				"hash": logutil.HashPrefixPlain(hash),
+			}).Debug("RouterInfo publication confirmed by floodfill ACK")
+		} else {
+			p.routerInfoPublishDirectNoAck.Add(1)
+			log.WithFields(logger.Fields{
+				"at":   "PublishRouterInfo",
+				"hash": logutil.HashPrefixPlain(hash),
+			}).Debug("RouterInfo publication accepted on direct reply route (best-effort ACK not received)")
+		}
 		return nil
 	}
 
@@ -612,6 +683,16 @@ func (p *Publisher) sendDatabaseStoreMessagesWithMinSuccess(hash common.Hash, da
 	resultCh := make(chan sendResult, len(floodfills))
 	for _, ff := range floodfills {
 		go func(floodfill router_info.RouterInfo) {
+			// The collector below reads exactly len(floodfills) results, so a
+			// panic must still produce one or the join hangs. Recover, log, and
+			// report the failure as an error result.
+			defer func() {
+				if r := recover(); r != nil {
+					logAt("sendDatabaseStoreMessagesWithMinSuccess").WithField("panic", r).
+						Error("recovered from panic in floodfill DatabaseStore send goroutine")
+					resultCh <- sendResult{err: oops.Errorf("panic in floodfill send: %v", r)}
+				}
+			}()
 			token, err := p.sendDatabaseStoreToFloodfill(hash, data, dataType, floodfill)
 			resultCh <- sendResult{token: token, err: err}
 		}(ff)
@@ -684,6 +765,18 @@ func (p *Publisher) verifyRouterInfoRetrievable(target common.Hash, floodfills [
 	results := make(chan verifyResult, len(floodfills))
 	for _, ff := range floodfills {
 		go func(floodfill router_info.RouterInfo) {
+			// The collector below reads exactly len(floodfills) results, so a
+			// panic must still produce one or the join hangs. Every normal send
+			// in this body is immediately followed by return, so a panic can only
+			// happen before the first send; recovering here emits a non-matching
+			// result without double-sending.
+			defer func() {
+				if r := recover(); r != nil {
+					logAt("verifyRouterInfoRetrievable").WithField("panic", r).
+						Error("recovered from panic in floodfill verification goroutine")
+					results <- verifyResult{matched: false, reason: fmt.Sprintf("panic in verification: %v", r)}
+				}
+			}()
 			ctx, cancel := context.WithTimeout(p.ctx, p.verifyTimeout)
 			defer cancel()
 
@@ -800,7 +893,7 @@ func (p *Publisher) selectFloodfillsForPublishing(hash common.Hash) ([]router_in
 		}).Warn("forced target router not in local NetDB; attempting network lookup")
 
 		if resolver != nil {
-			if ri, rerr := resolver.Lookup(*forcedHash, 30*time.Second); rerr == nil && ri != nil {
+			if ri, rerr := resolver.Lookup(*forcedHash, defaultLookupTimeout); rerr == nil && ri != nil {
 				p.db.StoreRouterInfo(*ri)
 				log.WithFields(logger.Fields{
 					"at":          "selectFloodfillsForPublishing",
@@ -873,7 +966,7 @@ func prioritizeFloodfillFallback(db NetworkDatabase, candidates []router_info.Ro
 	for _, ri := range candidates {
 		hash, err := ri.IdentHash()
 		if err != nil {
-			scored = append(scored, scoredFloodfill{ri: ri, score: 0.5, stale: false})
+			scored = append(scored, scoredFloodfill{ri: ri, score: neutralPeerScore, stale: false})
 			continue
 		}
 		scored = append(scored, scoredFloodfill{
@@ -948,6 +1041,17 @@ func (p *Publisher) sendDatabaseStoreMessages(hash common.Hash, data []byte, dat
 	resultCh := make(chan sendResult, len(floodfills))
 	for _, ff := range floodfills {
 		go func(floodfill router_info.RouterInfo) {
+			// The collector below reads exactly len(floodfills) results, so a
+			// panic must still produce one or the join hangs. The channel is
+			// buffered and never closed, so the send itself cannot panic; a panic
+			// can only occur in sendDatabaseStoreToFloodfill, before the send.
+			defer func() {
+				if r := recover(); r != nil {
+					logAt("sendDatabaseStoreMessages").WithField("panic", r).
+						Error("recovered from panic in floodfill DatabaseStore send goroutine")
+					resultCh <- sendResult{err: oops.Errorf("panic in floodfill send: %v", r)}
+				}
+			}()
 			_, err := p.sendDatabaseStoreToFloodfill(hash, data, dataType, floodfill)
 			resultCh <- sendResult{err: err}
 		}(ff)
@@ -1028,22 +1132,45 @@ func (p *Publisher) sendDatabaseStoreToFloodfill(hash common.Hash, data []byte, 
 		"tunnel_id":      selectedTunnel.ID,
 	}).Trace("Sending DatabaseStore message to floodfill through tunnel")
 
-	// Create and wrap DatabaseStore message for tunnel delivery
-	tunnelGateway, err := p.createTunnelGatewayMessage(hash, data, dataType, selectedTunnel.ID)
+	// Build the DatabaseStore I2NP message and serialize it. These bytes are the
+	// tunnel payload; the gateway wraps them in delivery instructions, fragments
+	// them to fit 1003-byte blocks, and encrypts one AES layer per hop.
+	dbStoreMsg, err := p.createDatabaseStoreMessage(hash, data, dataType)
 	if err != nil {
 		return 0, err
 	}
+	dbStoreBytes, err := dbStoreMsg.MarshalBinary()
+	if err != nil {
+		return 0, oops.Errorf("failed to marshal DatabaseStore I2NP message: %w", err)
+	}
 
-	log.WithFields(logger.Fields{
-		"tunnel_id":        selectedTunnel.ID,
-		"gateway_hash":     logutil.HashPrefixPlain(gatewayHash),
-		"floodfill_hash":   logutil.HashPrefixPlain(ffHash),
-		"gateway_msg_type": tunnelGateway.Type(),
-	}).Debug("Sending DatabaseStore through tunnel gateway")
+	// Encapsulate as the tunnel's creator. A bare type-19 TunnelGateway handed to
+	// hop 0 is not a degraded send: hop 0 cannot consume a gateway message for a
+	// tunnel it only participates in, and the cleartext payload identifies us as
+	// the sender (the I2P-002 leak class). Only the creator holds every hop's
+	// layer key, so only it can build a peelable record.
+	gw, err := selectedTunnel.CreatorGateway()
+	if err != nil {
+		return 0, oops.Wrapf(err, "outbound tunnel %d cannot encapsulate traffic", selectedTunnel.ID)
+	}
 
-	// Send message through gateway router
-	if err := p.sendMessageThroughGateway(gatewayHash, tunnelGateway); err != nil {
-		return 0, err
+	// DTLocal delivery: the tunnel's endpoint router processes the DatabaseStore
+	// in its router context (stores it and floods it toward the target), which is
+	// how reference implementations publish through an exploratory outbound
+	// tunnel. We have no inbound tunnel for the floodfill, so DTTunnel addressing
+	// is not available here.
+	records, err := gw.SendWithDelivery(dbStoreBytes, tunnel.LocalDelivery())
+	if err != nil {
+		return 0, oops.Wrapf(err, "failed to encapsulate DatabaseStore for tunnel %d", selectedTunnel.ID)
+	}
+
+	// Hand each layered record to hop 0 as a type-18 TunnelData addressed with
+	// hop 0's own receive tunnel ID.
+	hopReceiveID := gw.HopReceiveTunnelID()
+	for i, record := range records {
+		if err := p.sendTunnelRecordToGateway(gatewayHash, hopReceiveID, record); err != nil {
+			return 0, oops.Wrapf(err, "failed to send tunnel record %d/%d to gateway", i+1, len(records))
+		}
 	}
 
 	log.WithFields(logger.Fields{
@@ -1051,9 +1178,28 @@ func (p *Publisher) sendDatabaseStoreToFloodfill(hash common.Hash, data []byte, 
 		"floodfill_hash": logutil.HashPrefixPlain(ffHash),
 		"tunnel_id":      selectedTunnel.ID,
 		"gateway_hash":   logutil.HashPrefixPlain(gatewayHash),
-	}).Debug("DatabaseStore sent to tunnel gateway for transmission")
+		"record_count":   len(records),
+	}).Debug("DatabaseStore encapsulated and sent to tunnel gateway")
 
 	return 0, nil
+}
+
+// sendTunnelRecordToGateway wraps one 1028-byte layered tunnel record in a
+// type-18 TunnelData message and hands it to the gateway router (hop 0).
+//
+// The TunnelData header carries hop 0's own receive tunnel ID; the record's
+// first 4 bytes (the in-clear next-hop ID) travel inside the 1024-byte payload,
+// so the header carries record bytes 4..1027.
+func (p *Publisher) sendTunnelRecordToGateway(gatewayHash common.Hash, hopReceiveID tunnel.TunnelID, record []byte) error {
+	if len(record) != tunnel.TunnelMessageSize {
+		return oops.Errorf("tunnel record must be %d bytes, got %d", tunnel.TunnelMessageSize, len(record))
+	}
+
+	var payload [i2np.TunnelDataPayloadSize]byte
+	copy(payload[:], record[tunnel.TunnelIDSize:])
+
+	msg := i2np.NewTunnelDataMessage(hopReceiveID, payload)
+	return p.sendMessageThroughGateway(gatewayHash, msg)
 }
 
 // sendDatabaseStoreDirect sends a DatabaseStore message directly to a floodfill
@@ -1072,19 +1218,6 @@ func (p *Publisher) sendDatabaseStoreDirect(hash common.Hash, data []byte, dataT
 	ffHash, err := floodfill.IdentHash()
 	if err != nil {
 		return 0, oops.Errorf("failed to get floodfill hash: %w", err)
-	}
-
-	if dbStore, ok := msg.(*i2np.DatabaseStore); ok {
-		if binary.BigEndian.Uint32(dbStore.ReplyToken[:]) != 0 && binary.BigEndian.Uint32(dbStore.ReplyTunnelID[:]) == 0 {
-			dbStore.ReplyGateway = ffHash
-			log.WithFields(logger.Fields{
-				"at":                     "sendDatabaseStoreDirect",
-				"data_hash":              logutil.HashPrefixPlain(hash),
-				"floodfill_hash":         logutil.HashPrefixPlain(ffHash),
-				"direct_reply_gateway":   logutil.HashPrefixPlain(dbStore.ReplyGateway),
-				"reply_route_correction": "direct_reply_gateway_to_target_floodfill",
-			}).Debug("Corrected direct DatabaseStore reply gateway to floodfill target")
-		}
 	}
 
 	log.WithFields(logger.Fields{
@@ -1164,41 +1297,6 @@ func (p *Publisher) attemptTunnelSelection() (*tunnel.TunnelState, common.Hash, 
 	return selectedTunnel, gatewayHash, nil
 }
 
-// createTunnelGatewayMessage creates a TunnelGateway message containing a DatabaseStore
-// message. This wraps the DatabaseStore for delivery through an outbound tunnel.
-func (p *Publisher) createTunnelGatewayMessage(hash common.Hash, data []byte, dataType byte, tunnelID tunnel.TunnelID) (i2np.Message, error) {
-	// Create DatabaseStore I2NP message
-	dbStoreMsg, err := p.createDatabaseStoreMessage(hash, data, dataType)
-	if err != nil {
-		return nil, err
-	}
-	if dbStore, ok := dbStoreMsg.(*i2np.DatabaseStore); ok {
-		exp := dbStore.Expiration()
-		log.WithFields(logger.Fields{
-			"at":              "createTunnelGatewayMessage",
-			"data_hash":       logutil.HashPrefixPlain(hash),
-			"store_type":      dataType,
-			"message_id":      dbStore.MessageID(),
-			"expiration_utc":  exp.UTC().Format(time.RFC3339Nano),
-			"expires_in":      time.Until(exp).String(),
-			"reply_token":     binary.BigEndian.Uint32(dbStore.ReplyToken[:]),
-			"reply_tunnel_id": binary.BigEndian.Uint32(dbStore.ReplyTunnelID[:]),
-			"reply_gateway":   logutil.HashPrefixPlain(dbStore.ReplyGateway),
-			"outbound_tunnel": tunnelID,
-		}).Debug("DatabaseStore fields before tunnel wrapping")
-	}
-
-	// Marshal DatabaseStore message for tunnel wrapping
-	dbStoreMsgBytes, err := dbStoreMsg.MarshalBinary()
-	if err != nil {
-		return nil, oops.Errorf("failed to marshal DatabaseStore I2NP message: %w", err)
-	}
-
-	// Create TunnelGateway message to inject DatabaseStore into outbound tunnel
-	tunnelGateway := i2np.NewTunnelGatewayMessage(tunnelID, dbStoreMsgBytes)
-	return tunnelGateway, nil
-}
-
 // createDatabaseStoreMessage creates a DatabaseStore I2NP message with the provided
 // hash, data, and type. The dataType should be one of the DATABASE_STORE_TYPE_* constants:
 // - DatabaseStoreTypeRouterInfo (0): For RouterInfo entries
@@ -1259,10 +1357,12 @@ func (p *Publisher) createDatabaseStoreMessage(hash common.Hash, data []byte, da
 			return nil, oops.Errorf("failed to generate DatabaseStore reply token: %w", err)
 		}
 		dbStore.ReplyToken = replyToken
+		gatewayResolved := false
 		if p.routerInfoProvider != nil {
 			if ri, err := p.routerInfoProvider.GetRouterInfo(); err == nil {
 				if riHash, err := ri.IdentHash(); err == nil {
 					dbStore.ReplyGateway = riHash
+					gatewayResolved = riHash != (common.Hash{})
 				}
 			}
 		}
@@ -1276,6 +1376,14 @@ func (p *Publisher) createDatabaseStoreMessage(hash common.Hash, data []byte, da
 			"reply_route":     "direct_router",
 		}).Debug("DatabaseStore direct reply route selected")
 		p.registerPendingReplyToken(replyToken)
+		// Only a direct route with a resolved reply gateway can ever receive the
+		// DeliveryStatus (the floodfill reflects it back to that hash). Mark it
+		// best-effort so bootstrap publication is not blocked by the propagation
+		// chicken-and-egg. A zero gateway means the floodfill has nowhere to send
+		// the ack, so publication still requires the ack there.
+		if gatewayResolved {
+			p.registerDirectReplyToken(replyToken)
+		}
 	}
 	return dbStore, nil
 }
@@ -1297,44 +1405,81 @@ func (p *Publisher) localRouterHash() (common.Hash, bool) {
 
 // waitForPublishAckTokens waits for a DeliveryStatus ACK for one of the provided
 // reply tokens. This avoids cross-attribution between concurrent publish attempts.
-func (p *Publisher) waitForPublishAckTokens(tokens []uint32, timeout time.Duration) bool {
+//
+// It returns (confirmed, ackReceived):
+//   - ackReceived=true: a matching DeliveryStatus arrived; publication is proven.
+//   - confirmed=true, ackReceived=false: no ack arrived but every candidate token
+//     used a direct reply route, where the floodfill stores and floods the entry
+//     on receipt and the ack cannot reach a not-yet-propagated router. The
+//     successful send is accepted as proof of publication (best-effort ack).
+//   - confirmed=false: no ack and at least one token used a tunnel reply route,
+//     where the ack reliably returns; the missing ack is a real failure.
+func (p *Publisher) waitForPublishAckTokens(tokens []uint32, timeout time.Duration) (confirmed, ackReceived bool) {
 	if len(tokens) == 0 {
-		return false
+		return false, false
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
-	poll := time.NewTicker(250 * time.Millisecond)
+	poll := time.NewTicker(publishAckPollInterval)
 	defer poll.Stop()
 	for {
 		select {
 		case <-p.ctx.Done():
-			return false
+			return false, false
 		case <-deadline.C:
 			pendingTokenCount := 0
+			directRouteCount := 0
+			candidateCount := 0
 			for _, token := range tokens {
 				if token == 0 {
 					continue
 				}
+				candidateCount++
 				if _, ok := p.pendingReplyTokens.Load(token); ok {
 					pendingTokenCount++
 				}
+				if _, ok := p.directReplyTokens.Load(token); ok {
+					directRouteCount++
+				}
+			}
+			// A direct reply route (reply_tunnel_id == 0, reply_gateway == our own
+			// hash) means the floodfill must return the DeliveryStatus to us over a
+			// direct transport session. A brand-new router cannot receive that reply
+			// until its own RouterInfo has propagated to the floodfill, so the ack is
+			// expected to be lost during bootstrap even though the floodfill stored
+			// and flooded the entry on receipt. Accept the successful send as proof of
+			// publication only when EVERY candidate token used the direct route; if
+			// any token used a tunnel reply route (where the ack reliably returns), a
+			// missing ack is a genuine failure and we must not mask it.
+			if candidateCount > 0 && directRouteCount == candidateCount {
+				log.WithFields(logger.Fields{
+					"at":                       "waitForPublishAckTokens",
+					"timeout":                  timeout.String(),
+					"candidate_tokens":         candidateCount,
+					"candidate_tokens_pending": pendingTokenCount,
+					"direct_route_tokens":      directRouteCount,
+					"ack_ok_total":             p.ackReplyTokenReceived.Load(),
+					"ack_unexpected_total":     p.ackReplyTokenUnexpected.Load(),
+				}).Debug("No DeliveryStatus ACK on direct reply route; accepting send as publication (best-effort ack)")
+				return true, false
 			}
 			log.WithFields(logger.Fields{
 				"at":                       "waitForPublishAckTokens",
 				"timeout":                  timeout.String(),
-				"candidate_tokens":         len(tokens),
+				"candidate_tokens":         candidateCount,
 				"candidate_tokens_pending": pendingTokenCount,
+				"direct_route_tokens":      directRouteCount,
 				"ack_ok_total":             p.ackReplyTokenReceived.Load(),
 				"ack_unexpected_total":     p.ackReplyTokenUnexpected.Load(),
 			}).Debug("timed out waiting for DeliveryStatus ACK tokens")
-			return false
+			return false, false
 		case <-poll.C:
 			for _, token := range tokens {
 				if token == 0 {
 					continue
 				}
 				if _, ok := p.ackedReplyTokens.Load(token); ok {
-					return true
+					return true, true
 				}
 			}
 		}
@@ -1389,6 +1534,17 @@ func (p *Publisher) registerPendingReplyToken(token [4]byte) {
 	p.pendingReplyTokens.Store(key, time.Now())
 }
 
+// registerDirectReplyToken marks a reply token as belonging to a DatabaseStore
+// that used a direct reply route, so waitForPublishAckTokens can treat its ack
+// as best-effort. See [Publisher.directReplyTokens].
+func (p *Publisher) registerDirectReplyToken(token [4]byte) {
+	key := binary.BigEndian.Uint32(token[:])
+	if key == 0 {
+		return
+	}
+	p.directReplyTokens.Store(key, time.Now())
+}
+
 func (p *Publisher) cleanupStaleReplyTokens(ttl time.Duration) {
 	if ttl <= 0 {
 		return
@@ -1405,6 +1561,13 @@ func (p *Publisher) cleanupStaleReplyTokens(ttl time.Duration) {
 		ackedAt, ok := value.(time.Time)
 		if !ok || ackedAt.Before(cutoff) {
 			p.ackedReplyTokens.Delete(key)
+		}
+		return true
+	})
+	p.directReplyTokens.Range(func(key, value any) bool {
+		createdAt, ok := value.(time.Time)
+		if !ok || createdAt.Before(cutoff) {
+			p.directReplyTokens.Delete(key)
 		}
 		return true
 	})
@@ -1473,7 +1636,7 @@ func (p *Publisher) selectReplyRoute() ([4]byte, common.Hash, bool) {
 // Floodfills use a non-zero token to decide whether to flood the store entry.
 func generateReplyToken() ([4]byte, error) {
 	var token [4]byte
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < replyTokenGenerationAttempts; attempt++ {
 		if _, err := crand.Read(token[:]); err != nil {
 			return [4]byte{}, err
 		}
@@ -1534,11 +1697,11 @@ func (p *Publisher) getGatewayRouterInfo(gatewayHash common.Hash) (*router_info.
 	// Get RouterInfo from NetDB using the hash
 	riChan := p.db.GetRouterInfo(gatewayHash)
 	if riChan == nil {
-		return nil, oops.Errorf("gateway %x not found in NetDB", gatewayHash[:8])
+		return nil, oops.Errorf("gateway %x not found in NetDB", gatewayHash[:hashLogPrefixBytes])
 	}
 	ri, ok := <-riChan
 	if !ok {
-		return nil, oops.Errorf("failed to retrieve RouterInfo for gateway %x", gatewayHash[:8])
+		return nil, oops.Errorf("failed to retrieve RouterInfo for gateway %x", gatewayHash[:hashLogPrefixBytes])
 	}
 
 	// Check if RouterInfo has a valid identity by verifying we can get its hash.
@@ -1547,7 +1710,7 @@ func (p *Publisher) getGatewayRouterInfo(gatewayHash common.Hash) (*router_info.
 	// For transport purposes, we only need a valid identity to establish a session.
 	_, err := ri.IdentHash()
 	if err != nil {
-		return nil, oops.Errorf("gateway %x not found in NetDB or has no valid identity: %w", gatewayHash[:8], err)
+		return nil, oops.Errorf("gateway %x not found in NetDB or has no valid identity: %w", gatewayHash[:hashLogPrefixBytes], err)
 	}
 
 	return &ri, nil
@@ -1583,18 +1746,19 @@ func (p *Publisher) PublishOurRouterInfo() {
 // See also [PublisherStats], [Publisher].
 func (p *Publisher) GetStats() PublisherStats {
 	return PublisherStats{
-		RouterInfoInterval:       p.routerInfoInterval,
-		LeaseSetInterval:         p.leaseSetInterval,
-		FloodfillCount:           p.floodfillCount,
-		IsRunning:                p.ctx.Err() == nil,
-		RouterInfoPublishSuccess: p.routerInfoPublishSuccess.Load(),
-		RouterInfoPublishFail:    p.routerInfoPublishFail.Load(),
-		RouterInfoSendSuccess:    p.routerInfoSendSuccess.Load(),
-		RouterInfoSendFail:       p.routerInfoSendFail.Load(),
-		RouterInfoVerifySuccess:  p.routerInfoVerifySuccess.Load(),
-		RouterInfoVerifyFail:     p.routerInfoVerifyFail.Load(),
-		ReplyTokenAckReceived:    p.ackReplyTokenReceived.Load(),
-		ReplyTokenAckUnexpected:  p.ackReplyTokenUnexpected.Load(),
+		RouterInfoInterval:           p.routerInfoInterval,
+		LeaseSetInterval:             p.leaseSetInterval,
+		FloodfillCount:               p.floodfillCount,
+		IsRunning:                    p.ctx.Err() == nil,
+		RouterInfoPublishSuccess:     p.routerInfoPublishSuccess.Load(),
+		RouterInfoPublishFail:        p.routerInfoPublishFail.Load(),
+		RouterInfoPublishDirectNoAck: p.routerInfoPublishDirectNoAck.Load(),
+		RouterInfoSendSuccess:        p.routerInfoSendSuccess.Load(),
+		RouterInfoSendFail:           p.routerInfoSendFail.Load(),
+		RouterInfoVerifySuccess:      p.routerInfoVerifySuccess.Load(),
+		RouterInfoVerifyFail:         p.routerInfoVerifyFail.Load(),
+		ReplyTokenAckReceived:        p.ackReplyTokenReceived.Load(),
+		ReplyTokenAckUnexpected:      p.ackReplyTokenUnexpected.Load(),
 	}
 }
 
@@ -1611,12 +1775,15 @@ type PublisherStats struct {
 	IsRunning                bool
 	RouterInfoPublishSuccess uint64
 	RouterInfoPublishFail    uint64
-	RouterInfoSendSuccess    uint64
-	RouterInfoSendFail       uint64
-	RouterInfoVerifySuccess  uint64
-	RouterInfoVerifyFail     uint64
-	ReplyTokenAckReceived    uint64
-	ReplyTokenAckUnexpected  uint64
+	// RouterInfoPublishDirectNoAck counts publications accepted on a direct reply
+	// route without a DeliveryStatus ACK (best-effort ack).
+	RouterInfoPublishDirectNoAck uint64
+	RouterInfoSendSuccess        uint64
+	RouterInfoSendFail           uint64
+	RouterInfoVerifySuccess      uint64
+	RouterInfoVerifyFail         uint64
+	ReplyTokenAckReceived        uint64
+	ReplyTokenAckUnexpected      uint64
 }
 
 // Compile-time interface check

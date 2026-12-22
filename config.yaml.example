@@ -13,12 +13,57 @@ working_dir: /home/user/.go-i2p/config
 router:
   # How often to update our RouterInfo
   info_refresh_interval: 30m
-  # How long messages stay valid
+
+  # Path where this router writes its own RouterInfo (base64, one line), so
+  # external tooling — a monitoring dashboard, a topology collector — can
+  # derive the router's ident hash without reaching into the NetDB. Written on
+  # every RouterInfo publish, atomically, and world-readable because a
+  # RouterInfo is public data. Set to "" to disable.
+  # Default: <working_dir>/router.info (i.e. ~/.go-i2p/config/router.info)
+  # router_info_file: "/root/.go-i2p/config/router.info"
+  # How long messages stay valid (outgoing I2NP message TTL).
   message_expiration_time: 60s
   # Maximum number of active transport sessions
   max_concurrent_sessions: 200
   # Participate in transit tunnels for the network
   accept_tunnels: true
+  # Attempt UPnP/NAT-PMP port mapping on a public transport bind.
+  # When true (default) the SSU2 transport asks the gateway to open a port so
+  # the router is reachable without manual firewall rules. Set false to keep a
+  # public bind from requesting a port mapping — for explicit firewall control
+  # or a stronger anonymity posture. Reported by I2PControl as
+  # i2p.router.net.upnp.
+  # Default: true.
+  upnp_enabled: true
+  # External address override: the host[:port] this router advertises in its
+  # RouterInfo transport addresses, overriding auto-detection. Set it when the
+  # router sits behind a NAT/firewall with no UPnP/NAT-PMP and no
+  # publicly-routable interface (e.g. a Docker container), but you have
+  # port-forwarded the transport ports and know the reachable public address.
+  # When set, NTCP2 and SSU2 publish host=/port= for this address instead of a
+  # caps-only address, so peers (i2pd/Java) can open inbound connections back
+  # to us. The port is optional: omit it to advertise each transport's own bound
+  # port with the overridden host. Use a publicly-routable IP so the published
+  # address also flips our caps from U (unreachable) to R (reachable).
+  # Hidden mode still wins: with hidden: true no transport addresses are
+  # published at all, override included.
+  # Default: "" (auto-detect).
+  # external_address: "203.0.113.7:8888"
+  # Testnet mode: run against a small, isolated test network.
+  # When true the router expresses no bootstrap peer floor. Normally go-i2p
+  # refuses to finish starting until it holds at least 40 RouterInfos (or
+  # bootstrap.low_peer_threshold, whichever is larger) and its watchdog triggers
+  # an emergency reseed whenever the count drops below that floor. A testnet
+  # cannot supply production-scale peer counts, so that floor makes the router
+  # exit before I2PControl starts and reads as a failure on a healthy testnet;
+  # reseeding to reach it would also pull production RouterInfos into the test
+  # network. In testnet mode the NetDB is seeded once, best-effort, from
+  # whatever bootstrap source is configured, and all further peer discovery
+  # stays in-network.
+  # Testnet mode does NOT change the netId advertised or accepted: the test
+  # network must still use RouterInfos carrying the production netId.
+  # Default: false (production floor applies).
+  testnet: false
   # Hidden mode: client-only operation behind NAT/firewall.
   # When true, this router publishes caps containing "H" (hidden) and "U"
   # (unreachable), publishes no transport addresses with host/port, and
@@ -33,6 +78,12 @@ router:
   # dial a new inbound connection. Recommended for firewalled/NATted routers.
   # Implied by hidden: true.
   always_one_hop_outbound: false
+  # Force inbound exploratory tunnels to use zero hops: this router serves as
+  # both the inbound gateway and the inbound endpoint, so no remote hop has to
+  # deliver the build reply back to us. Useful behind a strict NAT when no
+  # reachable transport address is published. Implied by hidden: true.
+  # Default: false.
+  always_zero_hop_inbound: false
   # Maximum bandwidth in bytes/sec (0 = unlimited)
   max_bandwidth: 1048576
   # Optional RouterInfo bandwidth capability tier override (K/L/M/N/O/P/X).
@@ -51,7 +102,7 @@ netdb:
   max_lease_sets: 1000
   # How often to check for expired entries
   expiration_check_interval: 1m
-  # When to refresh LeaseSets before expiration
+  # When to refresh LeaseSets before expiration.
   lease_set_refresh_threshold: 2m
   # How often to explore the network
   exploration_interval: 5m
@@ -59,13 +110,30 @@ netdb:
   floodfill_enabled: false
   # Require netId and router.version on inbound RouterInfos
   strict_routerinfo_network_validation: true
+  # I2P network ID this router advertises and accepts. "2" is the production
+  # I2P network (matches i2pd). Set to another value (e.g. "3") to join an
+  # isolated testnet: the local RouterInfo advertises this netId and inbound
+  # RouterInfos carrying a different netId are rejected. It must match the
+  # netId used by the test network's RouterInfos and reseed data.
+  net_id: "2"
   # Enable source-based RouterInfo admission limits when cache reaches this usage percentage
   routerinfo_admission_pressure_threshold_pct: 80
 
 # Bootstrap Configuration
 bootstrap:
-  # Trigger reseeding when peer count falls below this threshold
+  # Trigger reseeding when peer count falls below this threshold.
+  # Ignored entirely when router.testnet is true: a testnet expresses no floor.
   low_peer_threshold: 10
+
+  # RouterInfo count below which startup refuses to continue and the NetDB
+  # watchdog escalates from in-network discovery to an emergency reseed.
+  # The default (40) suits mainnet. A small private network cannot supply 40
+  # peers, so lower this (e.g. 1) to let startup complete and I2PControl bind
+  # without waiting on a count the network will never reach. 0 means "use the
+  # default". Ignored entirely when router.testnet is true, which expresses no
+  # floor at all. bootstrap.low_peer_threshold still raises the effective floor
+  # when it is larger than this value.
+  emergency_reseed_floor: 40
   
   # Bootstrap type: which bootstrap method to use exclusively
   # Valid values:
@@ -174,12 +242,17 @@ i2pcontrol:
   address: "localhost:7650"
   
   # Password for authentication
-  # The well-known default "itoopie" is REFUSED at startup. A random password
-  # is generated when the config file is first created. Operators must set a
-  # non-default password here.
+  # The well-known default "itoopie" is accepted only on a loopback bind; it is
+  # refused on any non-loopback address. A random password is generated when the
+  # config file is first created, so this placeholder should be replaced.
   password: "CHANGE_ME"
   
   # Enable HTTPS (recommended for remote access)
+  # With use_https true and no cert_file/key_file below, go-i2p generates and
+  # persists a self-signed certificate in the working directory
+  # (i2pcontrol.crt.pem / i2pcontrol.key.pem, the same names i2pd uses) and
+  # reuses it on later startups, so clients can pin it byte-for-byte. Set
+  # cert_file and key_file to use your own material instead.
   use_https: false
 
   # Explicit browser CORS allowlist for /jsonrpc.
@@ -218,9 +291,11 @@ tunnel:
   length: 3
   # How long tunnels stay active
   lifetime: 10m
-  # How often to test tunnel health
+  # How often to test tunnel health.
+  # NOTE: not yet honored — active tunnel liveness testing is not wired into the
+  # pool maintenance loop; these values are parsed but do not change behavior.
   test_interval: 60s
-  # Maximum time to wait for test response
+  # Maximum time to wait for test response (see test_interval note above).
   test_timeout: 5s
   # Maximum time to wait for tunnel build
   build_timeout: 90s
@@ -261,29 +336,33 @@ transport:
   ssu2_max_inflight_handshakes: 0
   ssu2_max_handshakes_per_source: 0
   # Source-address validation: answer a tokenless SessionRequest with a Retry so a
-  # spoofed source costs the spoofer more than it costs us. LEAVE THIS OFF: the
-  # go-noise version this build pins mishandles the Retry issuance for a
-  # Noise-encrypted SessionRequest and drops EVERY inbound SessionRequest when it
-  # is enabled, causing a total inbound SSU2 outage. Kept as an opt-in only for
-  # when that upstream path is fixed.
-  ssu2_require_retry: false
+  # spoofed source costs the spoofer more than it costs us. ON by default per
+  # ssu2.rst (Address Validation / Retry ships enabled since 0.9.56); the pinned
+  # go-noise answers a tokenless SessionRequest from header values alone, so the
+  # Retry round-trip completes with conformant peers. Set false to opt out; the
+  # transport's own handshake budget bounds a spoofed flood either way.
+  ssu2_require_retry: true
   
   # Connection parameters
+  # connection_timeout bounds the TCP connect phase of an outbound dial.
+  # idle_timeout seeds the adaptive idle-expire window (clamped to protocol
+  # bounds). Both are honored.
   connection_timeout: 30s
   idle_timeout: 5m
+  # Maximum inbound I2NP payload (bytes) accepted on the wire.
   max_message_size: 32768  # 32 KiB
 
 # Performance Tuning
 performance:
   # Buffer for router message processing
   message_queue_size: 256
-  # Concurrent message processing workers (0 = use GOMAXPROCS)
+  # Concurrent message processing workers (0 = use GOMAXPROCS).
   worker_pool_size: 8
-  # Cache size for garlic sessions
+  # Cache size for garlic sessions.
   garlic_encryption_cache_size: 1000
-  # Cache size for message fragment reassembly
+  # Cache size for message fragment reassembly.
   fragment_cache_size: 500
-  # How often to run cleanup tasks
+  # How often to run router cleanup tasks (expired-entry sweeps).
   cleanup_interval: 5m
 
 # Congestion Control

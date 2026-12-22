@@ -42,9 +42,9 @@ type ReplyProcessorConfig struct {
 // See also [ReplyProcessorConfig].
 func DefaultReplyProcessorConfig() ReplyProcessorConfig {
 	return ReplyProcessorConfig{
-		BuildTimeout:     90 * time.Second,
-		MaxRetries:       3,
-		RetryBackoff:     5 * time.Second,
+		BuildTimeout:     defaultReplyBuildTimeout,
+		MaxRetries:       defaultReplyMaxRetries,
+		RetryBackoff:     defaultReplyRetryBackoff,
 		EnableDecryption: true,
 	}
 }
@@ -86,6 +86,9 @@ type PendingBuildRequest struct {
 	// discarded, because that is a de-anonymization vector
 	// (tunnel-creation-ecies.rst "Build Records").
 	PhonyChecksum [sha256.Size]byte
+
+	// retry overrides the processor's default retry callback.
+	retry func(tunnelID buildrecord.TunnelID, isInbound bool, hopCount int) error
 }
 
 // hopCount returns the number of real hops this build is waiting replies from.
@@ -99,20 +102,6 @@ func (p *PendingBuildRequest) hopCount() int {
 		return len(p.ReplyKeys)
 	}
 	return p.HopCount
-}
-
-// pathEntryCount returns how many of the build's wire slots carry something the
-// creator cares about: one per real hop, plus one for the phony record when the
-// build carried one. Anything past that on the wire is random padding.
-func (p *PendingBuildRequest) pathEntryCount() int {
-	if p == nil {
-		return 0
-	}
-	n := p.hopCount()
-	if p.HasPhonyRecord {
-		n++
-	}
-	return n
 }
 
 // ReplyProcessor handles tunnel build reply processing with timeout and retry logic.
@@ -250,6 +239,19 @@ func (rp *ReplyProcessor) SetPendingBuildRecordSlots(tunnelID buildrecord.Tunnel
 	pending.RecordSlots = recordSlots
 	pending.HasPhonyRecord = hasPhony
 	pending.PhonyChecksum = phonyChecksum
+	return nil
+}
+
+// SetPendingBuildRetry overrides the retry callback for one pending build.
+func (rp *ReplyProcessor) SetPendingBuildRetry(tunnelID buildrecord.TunnelID, fn func(buildrecord.TunnelID, bool, int) error) error {
+	rp.mutex.Lock()
+	defer rp.mutex.Unlock()
+
+	pending, exists := rp.pendingBuilds[tunnelID]
+	if !exists {
+		return oops.Errorf("no pending build for tunnel %d when setting retry target", tunnelID)
+	}
+	pending.retry = fn
 	return nil
 }
 
@@ -651,7 +653,11 @@ func (rp *ReplyProcessor) handleBuildFailure(
 
 // retryBuild attempts to retry a failed tunnel build with exponential backoff.
 func (rp *ReplyProcessor) retryBuild(tunnelID buildrecord.TunnelID, pending *PendingBuildRequest) error {
-	if rp.retryCallback == nil {
+	retry := pending.retry
+	if retry == nil {
+		retry = rp.retryCallback
+	}
+	if retry == nil {
 		log.WithFields(logger.Fields{"at": "retryBuild"}).Warn("No retry callback configured, cannot retry tunnel build")
 		return oops.Errorf("retry not available")
 	}
@@ -681,7 +687,7 @@ func (rp *ReplyProcessor) retryBuild(tunnelID buildrecord.TunnelID, pending *Pen
 			log.WithField("tunnel_id", tunnelID).Debug("Skipping retry callback: processor stopped")
 			return
 		}
-		if err := rp.retryCallback(tunnelID, pending.IsInbound, pending.HopCount); err != nil {
+		if err := retry(tunnelID, pending.IsInbound, pending.HopCount); err != nil {
 			log.WithFields(logger.Fields{
 				"tunnel_id": tunnelID,
 				"error":     err,

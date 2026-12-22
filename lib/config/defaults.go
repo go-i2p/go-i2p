@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -67,6 +68,13 @@ type RouterDefaults struct {
 	// Default: 30 minutes
 	RouterInfoRefreshInterval time.Duration
 
+	// RouterInfoFile is the path where the router writes its own RouterInfo
+	// (base64) for external tooling: dashboards, topology collectors and
+	// identity scanners parse it to derive the router's ident hash. Written on
+	// every RouterInfo publish. Empty disables the file.
+	// Default: <working_dir>/router.info
+	RouterInfoFile string
+
 	// MessageExpirationTime is how long messages stay valid
 	// Default: 60 seconds (I2P protocol standard)
 	MessageExpirationTime time.Duration
@@ -78,6 +86,20 @@ type RouterDefaults struct {
 	// BandwidthTier is the RouterInfo bandwidth capability letter (K/L/M/N/O/P/X).
 	// Default: "" (auto-derived from configured bandwidth/session limits).
 	BandwidthTier string
+
+	// UpnpEnabled controls whether the router attempts UPnP/NAT-PMP port
+	// mapping on its public transport bind. When true (the default, matching
+	// the reference implementation and prior go-i2p behavior) the SSU2
+	// transport opens a port mapping; set false to keep a public bind from
+	// asking the gateway to open a port, which some operators prefer for
+	// explicit firewall control or a stronger anonymity posture.
+	// Default: true
+	UpnpEnabled bool
+
+	// ExternalAddress is the host[:port] advertised in the RouterInfo transport
+	// addresses, overriding auto-detection. Empty (the default) auto-detects.
+	// See RouterConfig.ExternalAddress.
+	ExternalAddress string
 }
 
 // NetDBDefaults contains default values for network database configuration
@@ -115,6 +137,10 @@ type NetDBDefaults struct {
 	// Default: true
 	StrictRouterInfoNetworkValidation bool
 
+	// NetID is the I2P network identifier advertised and accepted.
+	// Default: "2" (production I2P network)
+	NetID string
+
 	// RouterInfoAdmissionPressureThresholdPct sets the cache utilization
 	// percentage where source-based RouterInfo admission limits engage.
 	// Default: 80
@@ -126,6 +152,11 @@ type BootstrapDefaults struct {
 	// LowPeerThreshold triggers reseeding when peer count falls below this
 	// Default: 10 peers
 	LowPeerThreshold int
+
+	// EmergencyReseedFloor is the RouterInfo count below which startup is
+	// gated and the watchdog triggers an emergency reseed.
+	// Default: 40 peers (DefaultEmergencyReseedFloor)
+	EmergencyReseedFloor int
 
 	// BootstrapType specifies which bootstrap method to use
 	// Valid values: "auto", "file", "reseed", "local"
@@ -327,7 +358,7 @@ type TunnelDefaults struct {
 // Probabilistic rejection starts at the soft limit and increases toward 100%
 // as we approach the hard limit.
 func (t TunnelDefaults) SoftLimitParticipatingTunnels() int {
-	return t.MaxParticipatingTunnels / 2
+	return t.MaxParticipatingTunnels / participatingTunnelSoftLimitDivisor
 }
 
 // TransportDefaults contains default values for transport layer
@@ -390,23 +421,22 @@ type TransportDefaults struct {
 	// SSU2RequireRetry turns on the SSU2 listener's source-address validation:
 	// the listener answers a SessionRequest that carries no valid retry token
 	// with a Retry, so the initiator must prove it can receive packets at the
-	// claimed source address before this router spends a handshake on it. In
-	// principle that makes a spoofed-source flood cost the spoofer more than it
-	// costs us.
+	// claimed source address before this router spends a handshake on it. That
+	// makes a spoofed-source flood cost the spoofer more than it costs us.
 	//
-	// Do NOT enable this yet. The go-noise version this repo pins treats the
-	// SessionRequest as if it were a Token Request when issuing the Retry token
-	// and AEAD-opens its payload with the intro key; a Noise-encrypted
-	// SessionRequest payload can never satisfy that, so every inbound
-	// SessionRequest — including valid peers — is dropped. Enabling it is a
-	// total inbound SSU2 outage. See ssu2.DefaultRequireRetry for the full
-	// failure mode.
+	// It is enabled by default: ssu2.rst's rollout table ships Address Validation
+	// (Retry) on since 0.9.56, and the pinned go-noise answers a tokenless
+	// SessionRequest from header values alone, so the Retry round-trip completes
+	// with conformant peers. An earlier go-noise pinned here routed the
+	// SessionRequest through its Token-Request path and AEAD-opened the
+	// Noise-encrypted payload with the intro key, which always failed and dropped
+	// every inbound SessionRequest; that upstream path is now fixed.
 	//
 	// The transport's pre-authentication bounds (SSU2MaxInflightHandshakes,
-	// SSU2MaxHandshakesPerSource) are what cap the cost of a spoofed flood today,
-	// and they do not depend on this knob.
+	// SSU2MaxHandshakesPerSource) cap the cost of a spoofed flood independently,
+	// so turning this off does not lose that protection.
 	//
-	// Default: false (opt-in).
+	// Default: true (matches ssu2.DefaultRequireRetry).
 	SSU2RequireRetry bool
 
 	// ConnectionTimeout is maximum time to establish connection
@@ -469,10 +499,13 @@ func buildRouterDefaults(baseDir, workingDir string) RouterDefaults {
 	return RouterDefaults{
 		BaseDir:                   baseDir,
 		WorkingDir:                workingDir,
-		RouterInfoRefreshInterval: 30 * time.Minute,
-		MessageExpirationTime:     60 * time.Second,
-		MaxConcurrentSessions:     200,
+		RouterInfoRefreshInterval: DefaultRouterInfoRefreshInterval,
+		RouterInfoFile:            filepath.Join(workingDir, "router.info"),
+		MessageExpirationTime:     DefaultMessageExpirationTime,
+		MaxConcurrentSessions:     DefaultMaxConcurrentSessions,
 		BandwidthTier:             "",
+		UpnpEnabled:               true,
+		ExternalAddress:           "",
 	}
 }
 
@@ -480,14 +513,15 @@ func buildRouterDefaults(baseDir, workingDir string) RouterDefaults {
 func buildNetDBDefaults(workingDir string) NetDBDefaults {
 	return NetDBDefaults{
 		Path:                                    filepath.Join(workingDir, "netDb"),
-		MaxRouterInfos:                          5000,
-		MaxLeaseSets:                            1000,
-		ExpirationCheckInterval:                 1 * time.Minute,
-		LeaseSetRefreshThreshold:                2 * time.Minute,
-		ExplorationInterval:                     5 * time.Minute,
+		MaxRouterInfos:                          DefaultMaxRouterInfos,
+		MaxLeaseSets:                            DefaultMaxLeaseSets,
+		ExpirationCheckInterval:                 DefaultNetDBExpirationCheckInterval,
+		LeaseSetRefreshThreshold:                DefaultNetDBLeaseSetRefreshThreshold,
+		ExplorationInterval:                     DefaultNetDBExplorationInterval,
 		FloodfillEnabled:                        false,
 		StrictRouterInfoNetworkValidation:       true,
-		RouterInfoAdmissionPressureThresholdPct: 80,
+		NetID:                                   DefaultNetID,
+		RouterInfoAdmissionPressureThresholdPct: DefaultRouterInfoAdmissionPressurePct,
 	}
 }
 
@@ -496,16 +530,17 @@ func buildNetDBDefaults(workingDir string) NetDBDefaults {
 // with DefaultBootstrapConfig.
 func buildBootstrapDefaults(workingDir string) BootstrapDefaults {
 	return BootstrapDefaults{
-		LowPeerThreshold:    10,
-		BootstrapType:       "auto",
-		ReseedTimeout:       60 * time.Second,
-		MinimumReseedPeers:  50,
-		ReseedRetryInterval: 5 * time.Minute,
-		ReseedServers:       KnownReseedServers,
-		ReseedStrategy:      ReseedStrategyUnion,
-		PeerCacheEnabled:    true,
-		PeerCachePath:       filepath.Join(workingDir, "peerCache"),
-		PeerCacheMaxSize:    500,
+		LowPeerThreshold:     DefaultLowPeerThreshold,
+		EmergencyReseedFloor: DefaultEmergencyReseedFloor,
+		BootstrapType:        "auto",
+		ReseedTimeout:        DefaultReseedTimeout,
+		MinimumReseedPeers:   DefaultMinimumReseedPeers,
+		ReseedRetryInterval:  DefaultReseedRetryInterval,
+		ReseedServers:        KnownReseedServers,
+		ReseedStrategy:       ReseedStrategyUnion,
+		PeerCacheEnabled:     true,
+		PeerCachePath:        filepath.Join(workingDir, "peerCache"),
+		PeerCacheMaxSize:     DefaultPeerCacheMaxSize,
 	}
 }
 
@@ -513,14 +548,14 @@ func buildBootstrapDefaults(workingDir string) BootstrapDefaults {
 func buildI2CPDefaults() I2CPDefaults {
 	return I2CPDefaults{
 		Enabled:                    true,
-		Address:                    "localhost:7654",
+		Address:                    fmt.Sprintf("localhost:%d", DefaultI2CPPort),
 		Network:                    "tcp",
-		MaxSessions:                100,
+		MaxSessions:                DefaultI2CPMaxSessions,
 		AllowInsecureCleartextAuth: false,
-		MessageQueueSize:           64,
-		SessionTimeout:             30 * time.Minute,
-		ReadTimeout:                60 * time.Second,
-		WriteTimeout:               30 * time.Second,
+		MessageQueueSize:           DefaultI2CPMessageQueueSize,
+		SessionTimeout:             DefaultSessionTimeout,
+		ReadTimeout:                DefaultI2CPReadTimeout,
+		WriteTimeout:               DefaultI2CPWriteTimeout,
 	}
 }
 
@@ -532,12 +567,12 @@ func buildI2CPDefaults() I2CPDefaults {
 func buildI2PControlDefaults() I2PControlDefaults {
 	return I2PControlDefaults{
 		Enabled:                         true,
-		Address:                         "localhost:7650",
-		Password:                        "itoopie",
+		Address:                         fmt.Sprintf("localhost:%d", DefaultI2PControlPort),
+		Password:                        DefaultI2PControlPassword,
 		UseHTTPS:                        false,
 		CertFile:                        "",
 		KeyFile:                         "",
-		TokenExpiration:                 10 * time.Minute,
+		TokenExpiration:                 DefaultI2PControlTokenExpiration,
 		AllowPlaintextNonLoopback:       false,
 		AllowDefaultPasswordNonLoopback: false,
 		CORSAllowedOrigins:              nil,
@@ -547,23 +582,23 @@ func buildI2PControlDefaults() I2PControlDefaults {
 // buildTunnelDefaults creates default tunnel configuration values.
 func buildTunnelDefaults() TunnelDefaults {
 	return TunnelDefaults{
-		MinPoolSize:             4,
-		MaxPoolSize:             6,
-		TunnelLength:            3,
-		TunnelLifetime:          10 * time.Minute,
-		TunnelTestInterval:      60 * time.Second,
-		TunnelTestTimeout:       5 * time.Second,
-		BuildTimeout:            90 * time.Second,
-		BuildRetries:            3,
-		ReplaceBeforeExpiration: 2 * time.Minute,
-		MaintenanceInterval:     30 * time.Second,
+		MinPoolSize:             DefaultTunnelPoolMinSize,
+		MaxPoolSize:             DefaultTunnelPoolMaxSize,
+		TunnelLength:            DefaultTunnelLength,
+		TunnelLifetime:          DefaultTunnelLifetime,
+		TunnelTestInterval:      DefaultTunnelTestInterval,
+		TunnelTestTimeout:       DefaultTunnelTestTimeout,
+		BuildTimeout:            DefaultTunnelBuildTimeout,
+		BuildRetries:            DefaultTunnelBuildRetries,
+		ReplaceBeforeExpiration: DefaultTunnelReplaceBeforeExpiration,
+		MaintenanceInterval:     DefaultTunnelMaintenanceInterval,
 		// Participating tunnel limits (resource exhaustion protection)
-		MaxParticipatingTunnels:    15000,
+		MaxParticipatingTunnels:    DefaultMaxParticipatingTunnels,
 		ParticipatingLimitsEnabled: true,
 		PerSourceRateLimitEnabled:  true,
-		MaxBuildRequestsPerMinute:  10,
-		BuildRequestBurstSize:      3,
-		SourceBanDuration:          5 * time.Minute,
+		MaxBuildRequestsPerMinute:  DefaultMaxBuildRequestsPerMinute,
+		BuildRequestBurstSize:      DefaultBuildRequestBurstSize,
+		SourceBanDuration:          DefaultSourceBanDuration,
 	}
 }
 
@@ -572,7 +607,7 @@ func buildTransportDefaults() TransportDefaults {
 	return TransportDefaults{
 		NTCP2Enabled:        true,
 		NTCP2Port:           0, // Random port
-		NTCP2MaxConnections: 200,
+		NTCP2MaxConnections: DefaultNTCP2MaxConnections,
 		// Zero defers to the NTCP2 transport's own documented defaults
 		// (ntcp2.DefaultMaxInflightHandshakes / DefaultMaxHandshakesPerSource)
 		// rather than restating the numbers here, so the two cannot drift.
@@ -587,21 +622,21 @@ func buildTransportDefaults() TransportDefaults {
 		SSU2MaxConnections:         0,
 		SSU2MaxInflightHandshakes:  0,
 		SSU2MaxHandshakesPerSource: 0,
-		SSU2RequireRetry:           false,
-		ConnectionTimeout:          30 * time.Second,
-		IdleTimeout:                5 * time.Minute,
-		MaxMessageSize:             32768, // 32 KiB
+		SSU2RequireRetry:           true,
+		ConnectionTimeout:          DefaultTransportConnectionTimeout,
+		IdleTimeout:                DefaultTransportIdleTimeout,
+		MaxMessageSize:             DefaultTransportMaxMessageSizeBytes, // 32 KiB
 	}
 }
 
 // buildPerformanceDefaults creates default performance tuning configuration values.
 func buildPerformanceDefaults() PerformanceDefaults {
 	return PerformanceDefaults{
-		MessageQueueSize:          256,
-		WorkerPoolSize:            8,
-		GarlicEncryptionCacheSize: 1000,
-		FragmentCacheSize:         500,
-		CleanupInterval:           5 * time.Minute,
+		MessageQueueSize:          DefaultPerformanceMessageQueueSize,
+		WorkerPoolSize:            DefaultWorkerPoolSize,
+		GarlicEncryptionCacheSize: DefaultGarlicEncryptionCacheSize,
+		FragmentCacheSize:         DefaultFragmentCacheSize,
+		CleanupInterval:           DefaultPerformanceCleanupInterval,
 	}
 }
 
@@ -692,7 +727,7 @@ func validateNetDBPath(path string) error {
 
 // validateNetDBMaxRouterInfos validates the max router infos setting.
 func validateNetDBMaxRouterInfos(maxRouterInfos int) error {
-	return validateMinInt("max_router_infos", "NetDBConfig", maxRouterInfos, 10)
+	return validateMinInt("max_router_infos", "NetDBConfig", maxRouterInfos, MinRouterInfos)
 }
 
 // validateNetDBMaxLeaseSets validates the max lease sets setting.
@@ -701,9 +736,9 @@ func validateNetDBMaxLeaseSets(maxLeaseSets int) error {
 }
 
 func validateRouterInfoAdmissionPressureThresholdPct(threshold int) error {
-	if threshold < 1 || threshold > 99 {
+	if threshold < MinAdmissionPressurePct || threshold > MaxAdmissionPressurePct {
 		log.WithField("router_info_admission_pressure_threshold_pct", threshold).Error("Invalid NetDB configuration")
-		return newValidationError("NetDB.RouterInfoAdmissionPressureThresholdPct must be between 1 and 99")
+		return newValidationError(fmt.Sprintf("NetDB.RouterInfoAdmissionPressureThresholdPct must be between %d and %d", MinAdmissionPressurePct, MaxAdmissionPressurePct))
 	}
 	return nil
 }
@@ -738,6 +773,7 @@ func validateBootstrap(bootstrap BootstrapDefaults) error {
 	return runValidation(
 		"validateBootstrapConfig", "validating_bootstrap_settings", "bootstrap configuration validated successfully",
 		func() error { return validateLowPeerThreshold(bootstrap.LowPeerThreshold) },
+		func() error { return validateEmergencyReseedFloor(bootstrap.EmergencyReseedFloor) },
 		func() error { return validateMinimumReseedPeers(bootstrap.MinimumReseedPeers) },
 		func() error { return validateBootstrapType(bootstrap.BootstrapType) },
 		func() error { return validateReseedStrategyIfSet(bootstrap.ReseedStrategy) },
@@ -765,6 +801,23 @@ func logValidationSuccess(at, message string) {
 // validateLowPeerThreshold validates the LowPeerThreshold setting.
 func validateLowPeerThreshold(threshold int) error {
 	return validateMinInt("low_peer_threshold", "BootstrapConfig", threshold, 1)
+}
+
+// validateEmergencyReseedFloor validates the EmergencyReseedFloor setting.
+// 0 is permitted and means "use the built-in default"; negative values are
+// rejected because they would silently disable the floor, which router.testnet
+// expresses explicitly.
+func validateEmergencyReseedFloor(floor int) error {
+	if floor >= 0 {
+		return nil
+	}
+	log.WithFields(logger.Fields{
+		"at":                     "validateBootstrapConfig",
+		"reason":                 "emergency_reseed_floor_too_low",
+		"emergency_reseed_floor": floor,
+		"minimum_required":       0,
+	}).Error("invalid BootstrapConfig configuration")
+	return newValidationError("BootstrapConfig.emergency_reseed_floor must be at least 0 (0 uses the default)")
 }
 
 // validateMinimumReseedPeers validates the MinimumReseedPeers setting.
@@ -820,7 +873,7 @@ func validateI2CPMaxSessions(maxSessions int) error {
 			"max_sessions":    maxSessions,
 			"maximum_allowed": MaxI2CPSessions,
 		}).Error("invalid I2CP configuration")
-		return newValidationError("I2CP.MaxSessions must be at most 320")
+		return newValidationError(fmt.Sprintf("I2CP.MaxSessions must be at most %d", MaxI2CPSessions))
 	}
 
 	return nil
@@ -891,17 +944,17 @@ func validateI2PControlSecurity(i2pcontrol I2PControlDefaults) error {
 		return nil
 	}
 
-	isLocalhost := strings.HasPrefix(i2pcontrol.Address, "localhost:") ||
-		strings.HasPrefix(i2pcontrol.Address, "127.0.0.1:") ||
-		strings.HasPrefix(i2pcontrol.Address, "[::1]:")
+	isLocalhost := strings.HasPrefix(i2pcontrol.Address, LocalhostPrefix) ||
+		strings.HasPrefix(i2pcontrol.Address, LoopbackIPv4Prefix) ||
+		strings.HasPrefix(i2pcontrol.Address, LoopbackIPv6Prefix)
 
 	// Hard reject: non-localhost + default password (regardless of HTTPS)
-	if !isLocalhost && i2pcontrol.Password == "itoopie" {
+	if !isLocalhost && i2pcontrol.Password == DefaultI2PControlPassword {
 		log.WithFields(logger.Fields{
 			"at":     "validateI2PControlConfig",
 			"reason": "insecure_remote_access",
 		}).Error("I2PControl refuses to start with default password on non-localhost")
-		return newValidationError("I2PControl cannot use default password 'itoopie' on non-localhost address " + i2pcontrol.Address + "; change the password")
+		return newValidationError("I2PControl cannot use default password '" + DefaultI2PControlPassword + "' on non-localhost address " + i2pcontrol.Address + "; change the password")
 	}
 
 	// Warn: non-localhost + HTTP (even with custom password, tokens travel in cleartext)
@@ -913,8 +966,9 @@ func validateI2PControlSecurity(i2pcontrol I2PControlDefaults) error {
 		}).Warn("I2PControl is bound to a non-localhost address over HTTP — auth tokens will be sent in cleartext; enable HTTPS for production use")
 	}
 
-	// Warn: default password on localhost (server startup enforces refusal)
-	if i2pcontrol.Password == "itoopie" {
+	// Warn: default password on localhost (acceptable for local use, but
+	// should be changed for production).
+	if i2pcontrol.Password == DefaultI2PControlPassword {
 		log.WithFields(logger.Fields{
 			"at":     "validateI2PControlConfig",
 			"reason": "default_password",
@@ -924,9 +978,19 @@ func validateI2PControlSecurity(i2pcontrol I2PControlDefaults) error {
 	return nil
 }
 
-// validateI2PControlHTTPS checks that cert and key files are provided when HTTPS is enabled.
+// validateI2PControlHTTPS checks that cert and key files are consistent when
+// HTTPS is enabled.
+//
+// Neither path set is valid: the router then generates and persists a
+// self-signed pair under the working directory, so HTTPS works without manual
+// certificate preparation. Setting only one of the two is rejected — it signals
+// operator-managed material, and silently generating the other half would
+// produce a pair nobody intended.
 func validateI2PControlHTTPS(i2pcontrol I2PControlDefaults) error {
 	if !i2pcontrol.UseHTTPS {
+		return nil
+	}
+	if i2pcontrol.CertFile == "" && i2pcontrol.KeyFile == "" {
 		return nil
 	}
 	if i2pcontrol.CertFile == "" {
@@ -1044,14 +1108,14 @@ func validateParticipatingLimits(tunnel TunnelDefaults) error {
 	if !tunnel.ParticipatingLimitsEnabled {
 		return nil
 	}
-	if tunnel.MaxParticipatingTunnels < 100 {
+	if tunnel.MaxParticipatingTunnels < MinParticipatingTunnels {
 		log.WithFields(logger.Fields{
 			"at":                        "validateTunnelConfig",
 			"reason":                    "max_participating_tunnels_too_low",
 			"max_participating_tunnels": tunnel.MaxParticipatingTunnels,
-			"minimum_required":          100,
+			"minimum_required":          MinParticipatingTunnels,
 		}).Error("invalid tunnel configuration")
-		return newValidationError("Tunnel.MaxParticipatingTunnels must be at least 100")
+		return newValidationError(fmt.Sprintf("Tunnel.MaxParticipatingTunnels must be at least %d", MinParticipatingTunnels))
 	}
 	return nil
 }
@@ -1109,9 +1173,9 @@ func validateTransport(transport TransportDefaults) error {
 
 // validateTransportSizes checks message size and connection count limits.
 func validateTransportSizes(transport TransportDefaults) error {
-	if transport.MaxMessageSize < 1024 {
+	if transport.MaxMessageSize < MinMaxMessageSizeBytes {
 		log.WithField("max_message_size", transport.MaxMessageSize).Error("Invalid transport configuration")
-		return newValidationError("Transport.MaxMessageSize must be at least 1024 bytes")
+		return newValidationError(fmt.Sprintf("Transport.MaxMessageSize must be at least %d bytes", MinMaxMessageSizeBytes))
 	}
 	if transport.NTCP2MaxConnections < 1 {
 		log.WithField("ntcp2_max_connections", transport.NTCP2MaxConnections).Error("Invalid transport configuration")
@@ -1149,15 +1213,15 @@ func validateTransportSizes(transport TransportDefaults) error {
 }
 
 // validateTransportPorts checks that NTCP2 and SSU2 ports are within the
-// valid range (0–65535, where 0 means OS-assigned).
+// valid range (0–MaxPort, where 0 means OS-assigned).
 func validateTransportPorts(transport TransportDefaults) error {
-	if transport.NTCP2Port < 0 || transport.NTCP2Port > 65535 {
+	if transport.NTCP2Port < 0 || transport.NTCP2Port > MaxPort {
 		log.WithField("ntcp2_port", transport.NTCP2Port).Error("Invalid transport configuration")
-		return newValidationError("Transport.NTCP2Port must be between 0 and 65535")
+		return newValidationError(fmt.Sprintf("Transport.NTCP2Port must be between 0 and %d", MaxPort))
 	}
-	if transport.SSU2Port < 0 || transport.SSU2Port > 65535 {
+	if transport.SSU2Port < 0 || transport.SSU2Port > MaxPort {
 		log.WithField("ssu2_port", transport.SSU2Port).Error("Invalid transport configuration")
-		return newValidationError("Transport.SSU2Port must be between 0 and 65535")
+		return newValidationError(fmt.Sprintf("Transport.SSU2Port must be between 0 and %d", MaxPort))
 	}
 	return nil
 }

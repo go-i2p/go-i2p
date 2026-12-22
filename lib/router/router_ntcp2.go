@@ -54,6 +54,15 @@ func applyNTCP2SessionLimits(dst *ntcp.Config, src *config.TransportDefaults) {
 	dst.MaxSessions = src.NTCP2MaxConnections
 	dst.MaxInflightHandshakes = src.NTCP2MaxInflightHandshakes
 	dst.MaxHandshakesPerSource = src.NTCP2MaxHandshakesPerSource
+	// transport.connection_timeout bounds the TCP connect phase of an outbound
+	// dial. Zero keeps the transport's built-in default (I2P C1: this knob was
+	// previously read into config but never reached the dial).
+	dst.ConnectionTimeout = src.ConnectionTimeout
+	// transport.idle_timeout seeds the adaptive idle-expire window (clamped to
+	// protocol bounds by the transport). Zero keeps the built-in default
+	// (I2P C1: this knob was previously read into config but never reached the
+	// idle reaper).
+	dst.IdleTimeout = src.IdleTimeout
 }
 
 // createNTCP2TransportInstance creates and configures the NTCP2 transport with peer tracking.
@@ -66,6 +75,14 @@ func createNTCP2TransportInstance(r *Router, ri *router_info.RouterInfo, addr st
 	}
 	ntcp2Config.WorkingDir = r.cfg.WorkingDir
 	applyNTCP2SessionLimits(ntcp2Config, r.cfg.Transport)
+	// router.upnp_enabled=false suppresses the UPnP/NAT-PMP port mapping the
+	// transport would otherwise open on a public bind (I2P-H-5: NTCP2 was the
+	// half still mapping unconditionally; this mirrors the SSU2 gate).
+	ntcp2Config.DisablePortMapping = !r.cfg.UpnpEnabled
+	// router.external_address forces the advertised host[:port] in our
+	// RouterInfo, overriding auto-detection (for NAT/Docker with port
+	// forwarding and no gateway/public interface).
+	ntcp2Config.ExternalAddress = r.cfg.ExternalAddress
 
 	log.WithField("at", "buildNTCP2Transport").Debug("creating NTCP2 transport instance")
 	ntcp2Transport, err := ntcp.NewNTCP2Transport(*ri, ntcp2Config, r.keystore)

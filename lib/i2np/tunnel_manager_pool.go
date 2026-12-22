@@ -15,7 +15,7 @@ func (tm *TunnelManager) GetOutboundPool() *tunnel.Pool {
 	return tm.outboundPool
 }
 
-// getPoolForTunnel returns the appropriate pool based on tunnel direction.
+// getPoolForTunnel returns the exploratory pool for the given direction.
 func (tm *TunnelManager) getPoolForTunnel(isInbound bool) *tunnel.Pool {
 	if isInbound {
 		return tm.inboundPool
@@ -23,8 +23,24 @@ func (tm *TunnelManager) getPoolForTunnel(isInbound bool) *tunnel.Pool {
 	return tm.outboundPool
 }
 
-// retryTunnelBuild routes retry requests to the appropriate pool.
-// This wrapper is used by the ReplyProcessor for automatic tunnel build retries.
+// resolvePool returns the owner pool, or the exploratory pool if there is none.
+func (tm *TunnelManager) resolvePool(owner *tunnel.Pool, isInbound bool) *tunnel.Pool {
+	if owner != nil {
+		return owner
+	}
+	return tm.getPoolForTunnel(isInbound)
+}
+
+func (tm *TunnelManager) poolForMessage(messageID int, isInbound bool) *tunnel.Pool {
+	tm.buildMutex.RLock()
+	defer tm.buildMutex.RUnlock()
+	if req, ok := tm.pendingBuilds[messageID]; ok {
+		return tm.resolvePool(req.ownerPool, isInbound)
+	}
+	return tm.getPoolForTunnel(isInbound)
+}
+
+// retryTunnelBuild is the retry for builds without an owner pool.
 func (tm *TunnelManager) retryTunnelBuild(tunnelID tunnel.TunnelID, isInbound bool, hopCount int) error {
 	pool := tm.getPoolForTunnel(isInbound)
 	if pool == nil {

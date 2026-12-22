@@ -130,16 +130,30 @@ type buildRequestProcessor struct {
 	processor        *MessageProcessor
 	msg              Message
 	inputMessageType int
-	parse            func([]byte) ([]BuildRequestRecord, []int, error)
+	// source is the authenticated peer that delivered the build message — the
+	// previous hop for every record we accept. Threaded to RegisterParticipant
+	// so the participant pins its previous hop (robust across build formats:
+	// STBM records carry no OurIdent, so the delivering peer is the only
+	// universally-available prev-hop identity). Zero when source attribution is
+	// unavailable, which leaves the participant unpinned.
+	source common.Hash
+	parse  func([]byte) ([]BuildRequestRecord, []int, map[int]stbmSlotCrypto, error)
 }
 
 func newBuildRequestProcessor(p *MessageProcessor, msg Message) buildRequestProcessor {
+	// Capture the delivering peer (the previous hop) when the dispatcher
+	// threaded it, so accepted participants can pin their previous hop.
+	var source common.Hash
+	if sp, ok := msg.(SourceHashProvider); ok {
+		source = sp.SourceHash()
+	}
 	return buildRequestProcessor{
 		processor:        p,
 		msg:              msg,
 		inputMessageType: msg.Type(),
-		parse: func(data []byte) ([]BuildRequestRecord, []int, error) {
-			return p.parseTunnelBuildRecords(data, msg.MessageID())
+		source:           source,
+		parse: func(data []byte) ([]BuildRequestRecord, []int, map[int]stbmSlotCrypto, error) {
+			return p.parseTunnelBuildRecords(data)
 		},
 	}
 }
@@ -161,13 +175,13 @@ func (b buildRequestProcessor) process() error {
 		return err
 	}
 
-	records, slotIndices, err := b.parse(data)
+	records, slotIndices, slotCrypto, err := b.parse(data)
 	if err != nil {
 		return oops.Wrapf(err, "failed to parse tunnel build records")
 	}
 
 	b.processor.logParsedBuildRequest(b.msg.MessageID(), len(records))
-	return b.processor.processAllBuildRecords(b.msg.MessageID(), records, slotIndices, data, b.inputMessageType)
+	return b.processor.processAllBuildRecords(b.msg.MessageID(), records, slotIndices, slotCrypto, data, b.inputMessageType, b.source)
 }
 
 // pendingInboundBuildMatcher is optionally implemented by a
@@ -279,7 +293,10 @@ func (p *MessageProcessor) logParsedBuildRequest(messageID, recordCount int) {
 // with our static key is the sole proof that the record is ours. Records we could
 // not decrypt are never added to the list. slotIndices[i] is the position record
 // i occupied in the message - the reply/forward transform must use it, not the
-// index within this filtered list.
+// index within this filtered list. slotCrypto carries the per-slot Noise-derived
+// reply key and transcript hash produced during decryption; it is threaded
+// through to the reply transform so no per-processor shared state is needed and
+// concurrent build messages cannot clobber each other.
 //
 // Per tunnel-creation-ecies.rst, a hop sends the OutboundTunnelBuildReply (type 26)
 // only if it is the outbound endpoint (request record flag bit 6); every other
@@ -293,7 +310,7 @@ func (p *MessageProcessor) logParsedBuildRequest(messageID, recordCount int) {
 // added to the list by tryParseAndAppendRecord, so this function will be called with an
 // empty list. Callers must call SetOurRouterHash before processing any tunnel
 // build messages.
-func (p *MessageProcessor) processAllBuildRecords(messageID int, records []BuildRequestRecord, slotIndices []int, rawData []byte, inputMessageType int) error {
+func (p *MessageProcessor) processAllBuildRecords(messageID int, records []BuildRequestRecord, slotIndices []int, slotCrypto map[int]stbmSlotCrypto, rawData []byte, inputMessageType int, source common.Hash) error {
 	var zeroHash common.Hash
 	if p.ourRouterHash == zeroHash {
 		log.WithFields(logger.Fields{
@@ -308,7 +325,7 @@ func (p *MessageProcessor) processAllBuildRecords(messageID int, records []Build
 		if i < len(slotIndices) {
 			slot = slotIndices[i]
 		}
-		p.processSingleBuildRecord(messageID, slot, record, rawData, inputMessageType)
+		p.processSingleBuildRecord(messageID, slot, record, slotCrypto, rawData, inputMessageType, source)
 	}
 	return nil
 }
@@ -317,7 +334,8 @@ func (p *MessageProcessor) processAllBuildRecords(messageID int, records []Build
 // After validating and accepting/rejecting the request, it generates an encrypted
 // BuildResponseRecord and forwards it to the next hop.
 // inputMessageType is passed to generateAndSendBuildReply for correct reply type mapping.
-func (p *MessageProcessor) processSingleBuildRecord(messageID, index int, record BuildRequestRecord, rawData []byte, inputMessageType int) {
+// slotCrypto carries this message's per-slot Noise-derived reply state.
+func (p *MessageProcessor) processSingleBuildRecord(messageID, index int, record BuildRequestRecord, slotCrypto map[int]stbmSlotCrypto, rawData []byte, inputMessageType int, source common.Hash) {
 	accepted, rejectCode, reason := p.participantManager.ProcessBuildRequest(record.OurIdent)
 
 	// availableBW is the bandwidth (KB/s) advertised back to the tunnel creator
@@ -333,7 +351,7 @@ func (p *MessageProcessor) processSingleBuildRecord(messageID, index int, record
 			rejectCode = bwReject
 			p.handleRejectedBuildRecord(messageID, index, record, rejectCode,
 				"insufficient transit bandwidth")
-		} else if err := p.handleAcceptedBuildRecord(messageID, index, record); err != nil {
+		} else if err := p.handleAcceptedBuildRecord(messageID, index, record, source); err != nil {
 			// Registration failed — send a rejection reply so the tunnel builder
 			// knows this hop is non-functional instead of a phantom success.
 			// Use the spec-sanctioned bandwidth rejection (0x03): 0x01 is a
@@ -350,7 +368,7 @@ func (p *MessageProcessor) processSingleBuildRecord(messageID, index int, record
 	}
 
 	// Generate and send build reply message
-	if err := p.generateAndSendBuildReply(messageID, index, record, rejectCode, availableBW, rawData, inputMessageType); err != nil {
+	if err := p.generateAndSendBuildReply(messageID, index, record, rejectCode, availableBW, slotCrypto, rawData, inputMessageType); err != nil {
 		log.WithError(err).WithFields(logger.Fields{
 			"at":             "processSingleBuildRecord",
 			"message_id":     messageID,
@@ -381,8 +399,8 @@ func (p *MessageProcessor) processSingleBuildRecord(messageID, index int, record
 //
 // The reply/forward body has wire size 1 byte count + N × 218 bytes.
 // See [I2P Spec: Tunnel Creation ECIES](https://github.com/i2p/i2p.www/blob/master/i2p2www/spec/tunnel-creation-ecies.rst) "Message Flow" and "Symmetric Encryption of Records".
-func (p *MessageProcessor) generateAndSendBuildReply(messageID, index int, record BuildRequestRecord, replyCode byte, availableBW uint32, rawData []byte, inputMessageType int) error {
-	transformed, err := p.encryptBuildReply(messageID, index, replyCode, availableBW, rawData)
+func (p *MessageProcessor) generateAndSendBuildReply(messageID, index int, record BuildRequestRecord, replyCode byte, availableBW uint32, slotCrypto map[int]stbmSlotCrypto, rawData []byte, inputMessageType int) error {
+	transformed, err := p.encryptBuildReply(index, replyCode, availableBW, slotCrypto, rawData)
 	if err != nil {
 		return err
 	}
@@ -454,20 +472,14 @@ func (p *MessageProcessor) logBuildRequestForward(messageID, index int, record B
 	}).Debug("relayed STBM build request to next hop")
 }
 
-// encryptBuildReply encrypts a short tunnel build reply.
-func (p *MessageProcessor) encryptBuildReply(messageID, index int, replyCode byte, availableBW uint32, rawData []byte) ([]byte, error) {
-	p.mu.Lock()
-
-	slotKey := newStbmSlotKey(messageID, index)
-	crypto, ok := p.stbmSlotCrypto[slotKey]
-
-	if !ok {
-		p.mu.Unlock()
-		return nil, fmt.Errorf("missing short tunnel build reply crypto for message %d, slot %d", messageID, index)
+// encryptBuildReply encrypts a short tunnel build reply. The per-slot Noise-derived
+// reply state is supplied by the caller (slotCrypto) rather than read from shared
+// processor state, so concurrent build messages cannot interfere with each other.
+func (p *MessageProcessor) encryptBuildReply(index int, replyCode byte, availableBW uint32, slotCrypto map[int]stbmSlotCrypto, rawData []byte) ([]byte, error) {
+	var crypto stbmSlotCrypto
+	if slotCrypto != nil {
+		crypto = slotCrypto[index]
 	}
-
-	delete(p.stbmSlotCrypto, slotKey)
-	p.mu.Unlock()
 
 	encryptedReply, err := p.buildSTBMReplyMessage(rawData, index, crypto, replyCode, availableBW)
 	if err != nil {
@@ -583,25 +595,25 @@ func (p *MessageProcessor) encryptOwnSTBMSlot(replyData []byte, slotOffset int, 
 // the available transit bandwidth (KB/s) via the "b" option mapping (i2pd
 // TransitTunnel reply); otherwise the options field is empty (0x0000) and the
 // remaining bytes are random padding.
-func (p *MessageProcessor) prepareSTBMSlotCleartext(replyCode byte, availableBW uint32) [ShortBuildRecordSize - 16]byte {
-	var cleartext [ShortBuildRecordSize - 16]byte // 202 bytes
+func (p *MessageProcessor) prepareSTBMSlotCleartext(replyCode byte, availableBW uint32) [ShortBuildReplyCleartextSize]byte {
+	var cleartext [ShortBuildReplyCleartextSize]byte
 
 	optionBytes := encodeBuildReplyOptions(availableBW)
-	if len(optionBytes) > 0 && len(optionBytes) <= 201 {
+	if len(optionBytes) > 0 && len(optionBytes) <= ShortBuildReplyCodeOffset {
 		// Write the serialized options mapping at the front, random-pad the rest.
 		copy(cleartext[0:], optionBytes)
-		_, _ = rand.Read(cleartext[len(optionBytes):201]) // padding (error ignored)
+		_, _ = rand.Read(cleartext[len(optionBytes):ShortBuildReplyCodeOffset]) // padding (error ignored)
 	} else {
-		cleartext[0] = 0x00                   // options high byte (empty mapping)
-		cleartext[1] = 0x00                   // options low byte
-		_, err := rand.Read(cleartext[2:201]) // padding (error ignored, acceptable for padding)
+		cleartext[0] = 0x00                                                                       // options high byte (empty mapping)
+		cleartext[1] = 0x00                                                                       // options low byte
+		_, err := rand.Read(cleartext[shortBuildReplyEmptyOptionsSize:ShortBuildReplyCodeOffset]) // padding
 		if err != nil {
 			log.WithFields(logger.Fields{
 				"at": "prepareSTBMSlotCleartext",
 			}).Warn("Error in padding generation", err)
 		}
 	}
-	cleartext[201] = replyCode
+	cleartext[ShortBuildReplyCodeOffset] = replyCode
 	return cleartext
 }
 
@@ -679,7 +691,7 @@ func (p *MessageProcessor) forwardBuildReply(messageID int, record BuildRequestR
 // handleAcceptedBuildRecord logs acceptance and registers the tunnel participation.
 // Returns an error if participant registration fails, so the caller can send a
 // rejection reply instead of falsely reporting success.
-func (p *MessageProcessor) handleAcceptedBuildRecord(messageID, index int, record BuildRequestRecord) error {
+func (p *MessageProcessor) handleAcceptedBuildRecord(messageID, index int, record BuildRequestRecord, source common.Hash) error {
 	log.WithFields(logger.Fields{
 		"at":             "processTunnelBuildRequest",
 		"message_id":     messageID,
@@ -688,10 +700,20 @@ func (p *MessageProcessor) handleAcceptedBuildRecord(messageID, index int, recor
 		"target_hash":    logutil.HashPrefix(record.OurIdent),
 	}).Debug("accepting tunnel build request")
 
-	expiry := time.Now().Add(10 * time.Minute) // Tunnel lifetime per I2P spec
+	// Pin the previous hop to the peer that delivered the build message — the
+	// only router that can legitimately feed this tunnel. STBM records carry no
+	// OurIdent (zero), so the delivering peer is the only universally-available
+	// prev-hop identity; fall back to record.OurIdent when source attribution is
+	// unavailable but the record carries one.
+	prevHop := source
+	if prevHop == (common.Hash{}) {
+		prevHop = record.OurIdent
+	}
+
+	expiry := time.Now().Add(participantTunnelLifetime)
 	err := p.participantManager.RegisterParticipant(
 		record.ReceiveTunnel,
-		record.OurIdent,
+		prevHop,
 		expiry,
 		record.LayerKey,
 		record.IVKey,
@@ -722,16 +744,20 @@ func (p *MessageProcessor) handleRejectedBuildRecord(messageID, index int, recor
 
 // parseTunnelBuildRecords parses the short build request records from message
 // data. Returns the parsed records (in slot order) together with the slot index
-// each record occupied in the message. Only records that decrypt with our static
+// each record occupied in the message and a per-message map of the Noise-derived
+// reply state for each decrypted slot. Only records that decrypt with our static
 // key are returned; the slot index is needed downstream because a relay hop's
 // own slot is NOT necessarily position 0 of the filtered list, and the reply /
-// forward transform must write and obfuscate by the true slot index.
-func (p *MessageProcessor) parseTunnelBuildRecords(data []byte, messageID int) ([]BuildRequestRecord, []int, error) {
+// forward transform must write and obfuscate by the true slot index. The reply
+// state map is owned by this single message-processing call and threaded to the
+// reply transform, so concurrent build messages never share mutable state.
+func (p *MessageProcessor) parseTunnelBuildRecords(data []byte) ([]BuildRequestRecord, []int, map[int]stbmSlotCrypto, error) {
 	recordCount, err := p.validateAndGetRecordCount(data)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return p.parseRecordsFromData(data, recordCount, ShortBuildRecordSize, messageID)
+
+	return p.parseRecordsFromData(data, recordCount, ShortBuildRecordSize)
 }
 
 // validateAndGetRecordCount validates the data and extracts the record count.
@@ -745,39 +771,40 @@ func (p *MessageProcessor) validateAndGetRecordCount(data []byte) (int, error) {
 		return 0, oops.Errorf("invalid record count: %d (must be 1-8)", recordCount)
 	}
 
-	if len(data) < 1+recordCount*ShortBuildRecordSize {
-		return 0, oops.Errorf("insufficient data for %d records", recordCount)
-	}
-
 	return recordCount, nil
 }
 
 // parseRecordsFromData iterates through the data and parses each record,
-// recording the slot index of each record that decrypts to us.
-func (p *MessageProcessor) parseRecordsFromData(data []byte, recordCount, recordSize, messageID int) ([]BuildRequestRecord, []int, error) {
+// recording the slot index of each record that decrypts to us. It also collects
+// the per-slot Noise-derived reply state into a map owned by this call, which is
+// threaded to the reply transform so no per-processor shared state is needed.
+func (p *MessageProcessor) parseRecordsFromData(data []byte, recordCount, recordSize int) ([]BuildRequestRecord, []int, map[int]stbmSlotCrypto, error) {
 	records := make([]BuildRequestRecord, 0, recordCount)
 	slotIndices := make([]int, 0, recordCount)
+	slotCrypto := make(map[int]stbmSlotCrypto)
 	offset := 1
 
 	for i := 0; i < recordCount; i++ {
 		if len(data)-offset < recordSize {
-			return nil, nil, oops.Errorf("insufficient data for record %d: have %d, need %d", i, len(data)-offset, recordSize)
+			return nil, nil, nil, oops.Errorf("insufficient data for record %d: have %d, need %d", i, len(data)-offset, recordSize)
 		}
 
 		recordData := data[offset : offset+recordSize]
 		before := len(records)
-		p.tryParseAndAppendRecord(&records, recordData, i, messageID)
+		p.tryParseAndAppendRecord(&records, slotCrypto, recordData, i)
 		if len(records) > before {
 			slotIndices = append(slotIndices, i)
 		}
 		offset += recordSize
 	}
 
-	return records, slotIndices, nil
+	return records, slotIndices, slotCrypto, nil
 }
 
 // tryParseAndAppendRecord attempts to decrypt a single 218-byte short build
-// request record destined for us and, on success, appends the parsed record.
+// request record destined for us and, on success, appends the parsed record and
+// records its Noise-derived reply state in slotCrypto (the per-message map owned
+// by the caller).
 //
 // A record is only ever accepted if it authenticates under our static X25519
 // key. Records that are not addressed to us, or that fail to decrypt, are
@@ -785,7 +812,7 @@ func (p *MessageProcessor) parseRecordsFromData(data []byte, recordCount, record
 // records to be detected and rejected, and accepting a cleartext record on the
 // strength of its OurIdent field alone would let any peer register a transit
 // tunnel with attacker-chosen layer, IV and reply keys.
-func (p *MessageProcessor) tryParseAndAppendRecord(records *[]BuildRequestRecord, recordData []byte, index, messageID int) {
+func (p *MessageProcessor) tryParseAndAppendRecord(records *[]BuildRequestRecord, slotCrypto map[int]stbmSlotCrypto, recordData []byte, index int) {
 	if len(recordData) < ShortBuildRecordSize {
 		return
 	}
@@ -798,18 +825,19 @@ func (p *MessageProcessor) tryParseAndAppendRecord(records *[]BuildRequestRecord
 		return
 	}
 
-	record, err := p.decryptShortRecord(recordData, index, messageID)
+	record, crypto, err := p.decryptShortRecord(recordData, index)
 	if err != nil {
 		log.WithError(err).WithField("record_index", index).
 			Warn("STBM ECIES decryption failed; rejecting record destined for us")
 		return
 	}
+	slotCrypto[index] = crypto
 	*records = append(*records, record)
 }
 
 // decryptShortRecord decrypts a 218-byte STBM record using ECIES-X25519-AEAD.
-// As a side effect it populates p.stbmSlotCrypto[index] with the Noise-derived
-// reply key and transcript hash that are needed to build the AEAD reply.
+// It returns the Noise-derived reply key and transcript hash (stbmSlotCrypto)
+// that are needed to build the AEAD reply, alongside the decrypted record.
 //
 // The short record format does not carry layer/IV keys in its cleartext, so the
 // transit hop and the tunnel creator must derive them from the Noise chaining
@@ -820,34 +848,26 @@ func (p *MessageProcessor) tryParseAndAppendRecord(records *[]BuildRequestRecord
 // (tunnel-creation-ecies.rst "Reply keys"). The hop learns which branch applies
 // from its own decrypted record's Flag bit 6. We populate record.LayerKey and
 // record.IVKey here so handleAcceptedBuildRecord registers real (non-zero) keys.
-func (p *MessageProcessor) decryptShortRecord(recordData []byte, index, messageID int) (BuildRequestRecord, error) {
+func (p *MessageProcessor) decryptShortRecord(recordData []byte, index int) (BuildRequestRecord, stbmSlotCrypto, error) {
 	var encrypted [218]byte
-	copy(encrypted[:], recordData[:218])
+	copy(encrypted[:], recordData[:ShortBuildRecordSize])
 	record, preReplyCK, noiseHash, err := decryptSTBMRecord(encrypted, p.ourPrivateKey)
 	if err != nil {
-		return BuildRequestRecord{}, err
+		return BuildRequestRecord{}, stbmSlotCrypto{}, err
 	}
 
 	isOBEP := record.Flag&tunnel.FlagOBEP != 0
 	keys, err := deriveSTBMHopKeys(preReplyCK, isOBEP)
 	if err != nil {
-		return BuildRequestRecord{}, oops.Wrapf(err, "failed to derive STBM reply/layer keys for slot %d", index)
+		return BuildRequestRecord{}, stbmSlotCrypto{}, oops.Wrapf(err, "failed to derive STBM reply/layer keys for slot %d", index)
 	}
 
-	p.mu.Lock()
-	if p.stbmSlotCrypto == nil {
-		p.stbmSlotCrypto = make(map[stbmSlotKey]stbmSlotCrypto)
-	}
-	stbmSlotKey := newStbmSlotKey(messageID, index)
-
-	p.stbmSlotCrypto[stbmSlotKey] = stbmSlotCrypto{replyKey: keys.ReplyKey, noiseHash: noiseHash}
-
-	p.mu.Unlock()
+	crypto := stbmSlotCrypto{replyKey: keys.ReplyKey, noiseHash: noiseHash}
 
 	copy(record.LayerKey[:], keys.LayerKey[:])
 	copy(record.IVKey[:], keys.IVKey[:])
 
-	return record, nil
+	return record, crypto, nil
 }
 
 // isRecordForUs checks whether the first 16 bytes of the encrypted record

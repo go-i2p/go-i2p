@@ -7,6 +7,7 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/session_key"
+	"github.com/go-i2p/go-i2p/lib/config"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/go-i2p/lib/tunnel/build"
 	"github.com/go-i2p/logger"
@@ -34,8 +35,10 @@ type buildRequest struct {
 	retryCount      int                      // Number of retry attempts
 	useShortBuild   bool                     // True if using STBM, false for legacy VTB
 	isInbound       bool                     // True if this is an inbound tunnel
+	endpointID      tunnel.TunnelID          // Our receive tunnel ID; inbound only
 	isClientTunnel  bool                     // True if this tunnel belongs to an I2CP client session
 	clientSessionID uint16                   // Session ID if isClientTunnel=true; 0 otherwise
+	ownerPool       *tunnel.Pool             // Pool that requested the build; nil = exploratory
 }
 
 // expiredBuild tracks a recently expired build request for late-reply accounting.
@@ -65,6 +68,7 @@ type TunnelManager struct {
 	cleanupStop      chan struct{}         // Signal to stop cleanup goroutine
 	cleanupMutex     sync.Mutex            // Protects cleanupTicker/close coordination
 	cleanupStarted   bool                  // Whether cleanup goroutine has been started (under cleanupMutex)
+	stopped          bool                  // Set by Stop() (under cleanupMutex); blocks late cleanup start
 	stopOnce         sync.Once             // Ensures Stop() is idempotent (no double-close panic)
 	replyProcessor   *ReplyProcessor       // Handles reply decryption and processing
 	// garlicKeyRegistrar receives one-time garlic keys derived from STBM Noise
@@ -88,19 +92,35 @@ type TunnelManager struct {
 	clientBuildSuccessWindow *buildEventWindow // successful I2CP client session tunnel builds
 	clientBuildRejectWindow  *buildEventWindow // rejected I2CP client session tunnel builds
 	clientBuildExpireWindow  *buildEventWindow // timed-out I2CP client session tunnel builds
+
+	// poolConfig carries the operator's tunnel settings so the pools built here
+	// (and rebuilt by SetPeerSelector) honor the documented tunnel.* knobs
+	// instead of DefaultPoolConfig(). Defaults to config.Defaults().Tunnel.
+	poolConfig config.TunnelDefaults
 }
 
 // NewTunnelManager creates a new tunnel manager with build request tracking.
 // The background cleanup goroutine is started lazily on the first build request,
 // avoiding resource leaks if the TunnelManager is created but never used.
 // Creates separate inbound and outbound tunnel pools for proper statistics tracking.
+// The pools use built-in defaults; use NewTunnelManagerWithConfig to honor the
+// operator's tunnel.* settings.
 func NewTunnelManager(peerSelector tunnel.PeerSelector) *TunnelManager {
+	return NewTunnelManagerWithConfig(peerSelector, config.Defaults().Tunnel)
+}
+
+// NewTunnelManagerWithConfig creates a tunnel manager whose inbound/outbound
+// pools are built from the operator's tunnel configuration, so the documented
+// tunnel.* knobs (min/max_pool_size, length, lifetime, build_retries,
+// replace_before_expiration, maintenance_interval) reach the pools that enforce
+// them. A zero-valued cfg field falls back to the built-in pool default.
+func NewTunnelManagerWithConfig(peerSelector tunnel.PeerSelector, cfg config.TunnelDefaults) *TunnelManager {
 	// Create separate pools for inbound and outbound tunnels
-	inboundConfig := tunnel.DefaultPoolConfig()
+	inboundConfig := tunnel.PoolConfigFromTunnelDefaults(cfg)
 	inboundConfig.IsInbound = true
 	inboundPool := tunnel.NewTunnelPoolWithConfig(peerSelector, inboundConfig)
 
-	outboundConfig := tunnel.DefaultPoolConfig()
+	outboundConfig := tunnel.PoolConfigFromTunnelDefaults(cfg)
 	outboundConfig.IsInbound = false
 	outboundPool := tunnel.NewTunnelPoolWithConfig(peerSelector, outboundConfig)
 
@@ -109,6 +129,7 @@ func NewTunnelManager(peerSelector tunnel.PeerSelector) *TunnelManager {
 		inboundPool:              inboundPool,
 		outboundPool:             outboundPool,
 		peerSelector:             peerSelector,
+		poolConfig:               cfg,
 		pendingBuilds:            make(map[int]*buildRequest),
 		expiredBuilds:            make(map[int]expiredBuild),
 		cleanupStop:              make(chan struct{}),
@@ -161,11 +182,14 @@ func NewTunnelManager(peerSelector tunnel.PeerSelector) *TunnelManager {
 }
 
 // ensureCleanupStarted lazily starts the background cleanup goroutine.
-// Safe to call multiple times; the goroutine is started at most once.
+// Safe to call multiple times; the goroutine is started at most once. It is a
+// no-op after Stop(): a build or late reply can arrive after shutdown has begun
+// (pool Stop, in-flight reply delivery), and starting the cleanup goroutine then
+// would leak it — Stop() already fired and will never close cleanupStop again.
 func (tm *TunnelManager) ensureCleanupStarted() {
 	tm.cleanupMutex.Lock()
 	defer tm.cleanupMutex.Unlock()
-	if tm.cleanupStarted {
+	if tm.cleanupStarted || tm.stopped {
 		return
 	}
 	tm.cleanupStarted = true
@@ -194,6 +218,7 @@ func (tm *TunnelManager) SetInboundHandler(h InboundHandlerRegistrar) {
 func (tm *TunnelManager) Stop() {
 	tm.stopOnce.Do(func() {
 		tm.cleanupMutex.Lock()
+		tm.stopped = true
 		if tm.cleanupTicker != nil {
 			tm.cleanupTicker.Stop()
 		}
@@ -239,11 +264,11 @@ func (tm *TunnelManager) SetPeerSelector(selector tunnel.PeerSelector) {
 		if tm.outboundPool != nil {
 			tm.outboundPool.Stop()
 		}
-		inboundConfig := tunnel.DefaultPoolConfig()
+		inboundConfig := tunnel.PoolConfigFromTunnelDefaults(tm.poolConfig)
 		inboundConfig.IsInbound = true
 		tm.inboundPool = tunnel.NewTunnelPoolWithConfig(selector, inboundConfig)
 
-		outboundConfig := tunnel.DefaultPoolConfig()
+		outboundConfig := tunnel.PoolConfigFromTunnelDefaults(tm.poolConfig)
 		outboundConfig.IsInbound = false
 		tm.outboundPool = tunnel.NewTunnelPoolWithConfig(selector, outboundConfig)
 	}

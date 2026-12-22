@@ -207,7 +207,7 @@ func (u *BlockUnframer) processBlock(block Block) (msg i2np.Message, terminated 
 func (u *BlockUnframer) readFrame() ([]byte, error) {
 	// NTCP2Conn.Read() returns decrypted frame payload
 	// Max frame payload is ~64KB, allocate a buffer for it
-	buf := make([]byte, 65536)
+	buf := make([]byte, maxFrameReadBufferSize)
 	n, err := u.conn.Read(buf)
 	if err != nil {
 		return nil, err
@@ -223,8 +223,8 @@ func (u *BlockUnframer) parseI2NPBlock(data []byte) (i2np.Message, error) {
 		return nil, oops.Errorf("I2NP block data too short: %d bytes", len(data))
 	}
 
-	msg := &i2np.BaseI2NPMessage{}
-	if err := msg.UnmarshalShortI2NP(data); err != nil {
+	msg, err := i2np.ParseInboundShortI2NP(data)
+	if err != nil {
 		return nil, err
 	}
 

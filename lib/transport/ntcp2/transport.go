@@ -213,6 +213,46 @@ func NewNTCP2Transport(identity router_info.RouterInfo, config *Config, keystore
 	return transport, nil
 }
 
+// networkIDFromRouterInfo extracts the I2P network ID advertised in a
+// RouterInfo's "netId" option and returns it as the uint8 the go-noise
+// handshake writes into (and requires of) the message-1 options block.
+//
+// Deriving the handshake networkID from the transport's own identity RouterInfo
+// — rather than leaving go-noise's hardcoded default of 2 — is what makes a
+// non-mainline network (netId != 2) work end to end: i2pd rejects a session
+// whose handshake networkID does not match its own ("SessionRequest networkID 2
+// mismatch. Expected 5"), so the wire value must equal the netId we advertise.
+//
+// Returns 0 when the option is absent or unparseable, which go-noise treats as
+// "use the main-network default (2)".
+func networkIDFromRouterInfo(ri router_info.RouterInfo) uint8 {
+	options := ri.Options()
+	opts, err := options.ToGoMap()
+	if err != nil {
+		return 0
+	}
+	raw, ok := opts["netId"]
+	if !ok || raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return 0
+	}
+	return uint8(n)
+}
+
+// applyNetworkIDFromIdentity sets the go-noise handshake networkID from the
+// given identity RouterInfo's netId, leaving the default when unset.
+func applyNetworkIDFromIdentity(config *ntcp2.Config, identity router_info.RouterInfo) {
+	if config == nil {
+		return
+	}
+	if id := networkIDFromRouterInfo(identity); id != 0 {
+		config.WithNetworkID(id)
+	}
+}
+
 // createNTCP2Config creates and initializes the NTCP2 configuration from router identity.
 func createNTCP2Config(identity router_info.RouterInfo, cancel context.CancelFunc) (*ntcp2.Config, error) {
 	identHash, err := identity.IdentHash()
@@ -224,6 +264,7 @@ func createNTCP2Config(identity router_info.RouterInfo, cancel context.CancelFun
 		cancel()
 		return nil, err
 	}
+	applyNetworkIDFromIdentity(ntcp2Config, identity)
 	return applyNTCP2FrameSettings(ntcp2Config), nil
 }
 
@@ -276,7 +317,7 @@ func loadStaticKeyFromRouter(ntcp2Config *ntcp2.Config, identity router_info.Rou
 
 	// Use the encryption private key as the NTCP2 static key
 	ntcp2Config.StaticKey = encryptionPrivKey.Bytes()
-	if len(ntcp2Config.StaticKey) != 32 {
+	if len(ntcp2Config.StaticKey) != staticKeySize {
 		if cancel != nil {
 			cancel()
 		}
@@ -321,7 +362,11 @@ func buildTransportInstance(config *Config, identity router_info.RouterInfo, key
 	}
 	// Initialize atomic.Pointer[Config] with Store
 	t.config.Store(config)
-	atomic.StoreInt64(&t.idleExpireWriteTime, int64(ntcp2MaxExpireIdleTime))
+	// Seed the adaptive idle-expire window from the operator's
+	// transport.idle_timeout (clamped to the protocol bounds). Previously this
+	// always started at the built-in maximum, so the knob never reached the idle
+	// reaper (I2P C1). The window still adapts up/down with capacity from here.
+	atomic.StoreInt64(&t.idleExpireWriteTime, int64(config.GetIdleTimeout()))
 	return t
 }
 
@@ -345,14 +390,31 @@ func (t *NTCP2Transport) runIdleMaintenance() {
 		case <-t.ctx.Done():
 			return
 		case <-ticker.C:
-			t.runIdleMaintenancePass()
+			// I2P-004: this maintenance loop runs unrecovered; a panic in the pass
+			// (which walks sessions whose state derives from remote input) would
+			// kill the router. Recover and skip one pass.
+			t.runIdleMaintenancePassSafe()
 		}
 	}
 }
 
+// runIdleMaintenancePassSafe runs one idle-maintenance pass with panic
+// recovery. I2P-004: the maintenance goroutine has no upstream recover seam,
+// so a panic would otherwise take down the whole router process. The panic is
+// logged and the pass skipped; the loop survives to the next interval.
+func (t *NTCP2Transport) runIdleMaintenancePassSafe() {
+	defer func() {
+		if r := recover(); r != nil {
+			t.logger.WithField("panic", r).
+				Error("recovered from panic in NTCP2 idle maintenance pass; skipping this interval")
+		}
+	}()
+	t.runIdleMaintenancePass()
+}
+
 func (t *NTCP2Transport) runIdleMaintenancePass() {
 	now := time.Now()
-	haveCapacity := t.haveCapacity(33)
+	haveCapacity := t.haveCapacity(capacityThresholdPercent)
 	t.updateIdleExpireWriteTime(haveCapacity)
 	expire := t.currentIdleExpireWriteTime()
 
@@ -372,7 +434,7 @@ func (t *NTCP2Transport) runIdleMaintenancePass() {
 				reapedDeadSessions++
 				t.logger.WithField("peer_hash", logutil.HashPrefixPlain(hash.Bytes())).
 					Warn("Reaping NTCP2 session cancelled without a teardown")
-				go func() { _ = session.Close() }()
+				safeGo("NTCP2Transport.reapDeadSession", func() { _ = session.Close() })
 			}
 			return true
 		}
@@ -447,7 +509,7 @@ func (t *NTCP2Transport) haveCapacity(percent int) bool {
 		return true
 	}
 	current := int(t.sessionRegistry.Count())
-	return current*100 < maxSessions*percent
+	return current*percentBase < maxSessions*percent
 }
 
 // probeAndBindNAT is the OS/NAT-interaction seam behind bindOSAssignedPort.
@@ -494,6 +556,16 @@ func bindOSAssignedPort(config *Config) (net.Listener, string, error) {
 // any other value binds that specific port. Both share the same fallback here
 // so the two paths cannot drift apart.
 func bindListenerWithFallback(transport *NTCP2Transport, config *Config, iport int) (net.Listener, string, error) {
+	// router.upnp_enabled=false (threaded in as DisablePortMapping) means "do not
+	// touch the gateway at all", so skip bind-time NAT discovery/mapping and bind
+	// plainly. Previously only the post-bind port mapper honored this flag, so a
+	// public bind still ran UPnP/NAT-PMP discovery — which can block ~128s against
+	// an unresponsive gateway and leak the traversal goroutine — even when the
+	// operator had disabled UPnP.
+	if config.DisablePortMapping {
+		return bindPlainTCPListener(config.ListenerAddress, iport)
+	}
+
 	if iport == 0 {
 		listener, boundAddr, err := bindOSAssignedPort(config)
 		if err == nil {
@@ -594,13 +666,21 @@ func setupNetworkListener(transport *NTCP2Transport, config *Config, ntcp2Config
 	host, portStr, _ := net.SplitHostPort(boundAddr)
 	if !nat.IsLoopbackAddress(host) {
 		port, _ := strconv.Atoi(portStr)
-		cfg := &nat.PortMapperConfig{
-			Network:      "tcp",
-			InternalPort: port,
-			Context:      transport.ctx,
+		// router.upnp_enabled=false (threaded in as DisablePortMapping) suppresses
+		// the gateway port mapping, mirroring the SSU2 gate (I2P-H-5). Without this,
+		// NTCP2 was the half that still mapped unconditionally on a public bind.
+		if config.DisablePortMapping {
+			transport.logger.WithField("internal_port", port).
+				Info("UPnP/NAT-PMP port mapping disabled by config (router.upnp_enabled=false)")
+		} else {
+			cfg := &nat.PortMapperConfig{
+				Network:      "tcp",
+				InternalPort: port,
+				Context:      transport.ctx,
+			}
+			transport.portMapperManager = nat.NewPortMapperManager(cfg)
+			transport.logger.WithField("internal_port", port).Info("Started TCP port mapper")
 		}
-		transport.portMapperManager = nat.NewPortMapperManager(cfg)
-		transport.logger.WithField("internal_port", port).Info("Started TCP port mapper")
 	}
 
 	return attachNTCP2Listener(transport, tcpListener, ntcp2Config)
@@ -645,7 +725,7 @@ func (t *NTCP2Transport) Accept() (net.Conn, error) {
 // is unblocked promptly on shutdown.
 func (t *NTCP2Transport) startInboundAcceptRunner() {
 	t.acceptRunOnce.Do(func() {
-		t.pendingConns = make(chan net.Conn, 64)
+		t.pendingConns = make(chan net.Conn, pendingConnsQueueSize)
 		t.wg.Add(1)
 		go t.runInboundAcceptLoop()
 		// Ensure listener.Accept() unblocks when the transport is cancelled.
@@ -653,6 +733,16 @@ func (t *NTCP2Transport) startInboundAcceptRunner() {
 		t.wg.Add(1)
 		go func() {
 			defer t.wg.Done()
+			// I2P-004: this shutdown goroutine runs unrecovered; a panic in
+			// listener.Close() would otherwise kill the router. Recover and log.
+			defer func() {
+				if r := recover(); r != nil {
+					log.WithFields(logger.Fields{
+						"at":    "startInboundAcceptRunner",
+						"panic": r,
+					}).Error("recovered from panic closing NTCP2 listener during shutdown")
+				}
+			}()
 			<-t.ctx.Done()
 			t.identityMu.RLock()
 			listener := t.listener
@@ -676,10 +766,26 @@ func (t *NTCP2Transport) startInboundAcceptRunner() {
 func (t *NTCP2Transport) runInboundAcceptLoop() {
 	defer t.wg.Done()
 	for {
-		if !t.acceptNextConnection() {
+		if t.acceptNextConnectionSafe() {
 			return
 		}
 	}
+}
+
+// acceptNextConnectionSafe accepts and processes one incoming connection with
+// panic recovery. I2P-004: the accept loop runs unrecovered, and admission
+// work can touch state derived from untrusted input, so a panic would otherwise
+// kill the whole router process. On panic the connection handling is abandoned
+// and the loop survives. Returns true only when the loop should terminate.
+func (t *NTCP2Transport) acceptNextConnectionSafe() (exit bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.logger.WithField("panic", r).
+				Error("recovered from panic in NTCP2 accept loop; continuing")
+			exit = false
+		}
+	}()
+	return !t.acceptNextConnection()
 }
 
 // acceptNextConnection accepts and processes one incoming connection.
@@ -705,7 +811,7 @@ func (t *NTCP2Transport) acceptNextConnection() bool {
 			// Shutdown signaled; exit loop.
 			t.logger.Debug("Listener is nil and transport shutting down; terminating accept loop")
 			return false
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(listenerSwapPollInterval):
 			// Listener temporarily nil (likely during SetIdentity swap); retry.
 			t.logger.Debug("Listener is nil but transport running; waiting for listener swap to complete")
 			return true
@@ -738,7 +844,7 @@ func (t *NTCP2Transport) acceptNextConnection() bool {
 		default:
 			// Transient error: log as info, sleep briefly to avoid tight loop, and continue
 			t.logger.WithError(err).Debug("Transient accept error; will retry")
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(transientAcceptBackoff)
 			return true
 		}
 	}
@@ -836,6 +942,22 @@ func (t *NTCP2Transport) recordHandshakeRefused(remote net.Addr, err error) {
 // to prevent indefinite blocking and slot reservation exhaustion.
 // Use handshake context with timeout to prevent goroutine leaks on slow handshakes
 func (t *NTCP2Transport) inboundHandshakeWorker(conn net.Conn) {
+	// I2P-004: this worker performs the full NTCP2 inbound handshake, which
+	// parses untrusted remote bytes before the router's protected dispatch
+	// sites. It runs on its own goroutine with no upstream recover seam, so a
+	// panic in the handshake would otherwise kill the whole router process.
+	// Recovering here drops the offending connection and lets the worker exit;
+	// the process and transport stay alive.
+	defer func() {
+		if r := recover(); r != nil {
+			t.logger.WithField("panic", r).
+				Error("recovered from panic in NTCP2 inbound handshake worker; dropping connection")
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+
 	// TE-1 fix: Create context with timeout for handshake, using t.ctx as parent
 	// so that transport shutdown deadline is also honored. This prevents handshakes
 	// from continuing beyond the transport context deadline, which ensures:
@@ -887,7 +1009,7 @@ func (t *NTCP2Transport) inboundHandshakeWorker(conn net.Conn) {
 	// Use a timeout to send to the pending queue to avoid indefinitely blocking
 	// and holding a reserved slot when the queue is full or Accept() is slow.
 	// If the send times out, close the connection and unreserve.
-	queueTimeout := 5 * time.Second
+	queueTimeout := defaultPendingConnQueueTimeout
 	if cfg := t.config.Load(); cfg != nil && cfg.PendingConnQueueTimeout > 0 {
 		queueTimeout = cfg.PendingConnQueueTimeout
 	}
@@ -896,7 +1018,7 @@ func (t *NTCP2Transport) inboundHandshakeWorker(conn net.Conn) {
 
 	// TE-2 fix: Track queue depth for capacity planning
 	queueLen := len(t.pendingConns)
-	if uint64(queueLen) == 64 {
+	if uint64(queueLen) == pendingConnsQueueSize {
 		// Queue is full, increment metric
 		t.metrics.pendingConnsQueueFullEvents.Add(1)
 	}
@@ -1140,7 +1262,7 @@ func (t *NTCP2Transport) extractAndStorePeerRouterInfo(ntcp2Conn msg3PeerConn, c
 			"remote_addr":          conn.RemoteAddr().String(),
 			"total_parse_failures": atomic.LoadInt32(&t.routerInfoParseFailures),
 			"ri_bytes_len":         len(riBytes),
-			"ri_bytes_prefix":      fmt.Sprintf("%x", riBytes[:min(16, len(riBytes))]),
+			"ri_bytes_prefix":      fmt.Sprintf("%x", riBytes[:min(logRouterInfoPrefixBytes, len(riBytes))]),
 		}).Warn("Inbound NTCP2: failed to parse peer RouterInfo from msg3; aborting handshake")
 		_ = ntcp2Conn.Close()
 		// No slot was reserved before handshake, so no unreserve needed.
@@ -1361,7 +1483,7 @@ func (t *NTCP2Transport) extractPeerHash(conn net.Conn) data.Hash {
 			return ntcpAddr.RouterHash(), true
 		}
 		return data.Hash{}, false
-	}, 0xFF) // NTCP2 marker byte
+	}, peerHashMarkerByte)
 }
 
 // trackedConn wraps a net.Conn to execute a cleanup function when closed.
@@ -1590,8 +1712,21 @@ func (t *NTCP2Transport) handleDataPhaseRouterInfo(remoteAddr string, peerHash d
 		return
 	}
 
-	// Flood the original wire bytes as a RouterInfo DatabaseStore.
-	flooder.FloodDatabaseStore(receivedHash, riBytes, i2np.DatabaseStoreTypeRouterInfo)
+	// Flood the RouterInfo as a properly framed RouterInfo DatabaseStore. The
+	// NTCP2 block carries the RouterInfo UNCOMPRESSED (ntcp2.rst: RI blocks are
+	// never gzip-compressed), but a DatabaseStore of type RouterInfo MUST carry a
+	// 2-byte big-endian compressed length followed by the gzip-compressed
+	// RouterInfo. Flooding the raw block bytes produced an uncompressed,
+	// mis-framed payload that every recipient's validator silently rejected — the
+	// flood was unfloodable (I2P-D-1). BuildRouterInfoStorePayload applies the
+	// required framing.
+	payload, err := i2np.BuildRouterInfoStorePayload(riBytes)
+	if err != nil {
+		t.logger.WithError(err).WithField("remote_addr", remoteAddr).
+			Debug("NTCP2 data phase: failed to build RouterInfo flood payload; not flooding")
+		return
+	}
+	flooder.FloodDatabaseStore(receivedHash, payload, i2np.DatabaseStoreTypeRouterInfo)
 }
 
 // SetIdentity updates the router identity used for new inbound handshakes,
@@ -1695,6 +1830,7 @@ func (t *NTCP2Transport) createNTCP2ConfigFromIdentity(ident router_info.RouterI
 		t.logger.WithError(err).Error("Failed to create new NTCP2 config for identity update")
 		return nil, WrapNTCP2Error(err, "updating identity")
 	}
+	applyNetworkIDFromIdentity(ntcp2Config, ident)
 	return applyNTCP2FrameSettings(ntcp2Config), nil
 }
 
@@ -1756,7 +1892,10 @@ func (t *NTCP2Transport) resolveSessionMapEntry(existing interface{}) sessionMap
 
 	// Skip connections already delivered to Accept() (X-1 fix).
 	// The Accept() consumer owns the socket; promotion would create dual ownership.
-	if _, ok := existing.(transport.AcceptedConn); ok {
+	// Match both value and pointer forms: SessionRegistry.MarkAccepted stores the
+	// pointer form, so a value-only assertion misclassified accepted entries as
+	// unexpected map entries.
+	if transport.IsAcceptedConn(existing) {
 		return sessionMapEntryResolution{kind: entryIsAcceptedConn}
 	}
 
@@ -1846,7 +1985,7 @@ func (t *NTCP2Transport) validateExistingSession(s *NTCP2Session, routerHash dat
 		// The stale session was cancelled without a teardown (or its teardown
 		// is still in flight); close it so its socket is released too.
 		if !s.CloseRequested() {
-			go func() { _ = s.Close() }()
+			safeGo("NTCP2Transport.closeStaleSession", func() { _ = s.Close() })
 		}
 		return nil, false
 	}
@@ -1866,7 +2005,7 @@ func (t *NTCP2Transport) promoteInboundConnection(conn net.Conn, original interf
 	// Defensive check: refuse to promote an acceptedConn (X-1 fix).
 	// This should never happen if findExistingSession is correct, but
 	// defense-in-depth prevents dual socket ownership.
-	if _, ok := original.(transport.AcceptedConn); ok {
+	if transport.IsAcceptedConn(original) {
 		atomic.AddInt32(&t.acceptedConnPromotionAttempts, 1)
 		routerHashBytes := routerHash.Bytes()
 		t.logger.WithFields(map[string]interface{}{
@@ -2009,11 +2148,17 @@ func shouldRefreshRouterInfoOnDialFailure(err error) bool {
 // finalizeOutboundSession sets up the session object and records success metrics.
 // E-4 fix: Ensure unreserveSessionSlot is called on all failure paths.
 func (t *NTCP2Transport) finalizeOutboundSession(conn *ntcp2.Conn, routerHash data.Hash, routerHashBytes [32]byte, dialStart time.Time) (transport.TransportSession, error) {
-	session := t.setupSession(conn, routerHash)
+	session, slotReleased := t.setupSession(conn, routerHash)
 	if session == nil {
-		// setupSession failed (corrupt session map entry or other issues).
-		// We must unreserve the slot since we're not creating a session.
-		t.unreserveSessionSlot()
+		// setupSession failed to hand back an owned session (corrupt session map
+		// entry, or the peer already has an acceptedConn/session). setupSession
+		// releases the reservation itself on every nil path, so only release it
+		// here if it reports it did not — otherwise we double-decrement and drive
+		// sessionCount negative (the accounting bug behind the "would go negative"
+		// CRITICAL log).
+		if !slotReleased {
+			t.unreserveSessionSlot()
+		}
 		return nil, oops.Errorf("failed to set up session for %x: corrupt session map entry, connection closed", routerHashBytes[:8])
 	}
 	if n := t.getPeerConnNotifier(); n != nil {
@@ -2164,9 +2309,11 @@ func (t *NTCP2Transport) logTCPConnectionAttempt(tcpAddrString string, peerHashB
 func (t *NTCP2Transport) performNTCP2Handshake(ntcp2Addr net.Addr, tcpAddrString string, peerHashBytes []byte, config *ntcp2.Config, tcpDialStart time.Time) (*ntcp2.Conn, error) {
 	t.logger.WithField("remote_addr", ntcp2Addr.String()).Debug("Dialing NTCP2 connection")
 
-	// Phase 1a: TCP dial with a 10 s deadline (P0.2: reduced from 30 s to avoid
-	// blocking goroutines for 30 s against hosts that silently drop SYN packets).
-	dialCtx, dialCancel := context.WithTimeout(t.ctx, 10*time.Second)
+	// Phase 1a: TCP dial with a deadline. The default is 10 s (P0.2: reduced from
+	// 30 s to avoid blocking goroutines against hosts that silently drop SYN
+	// packets), but the operator can override it via transport.connection_timeout
+	// (I2P C1: this knob previously never reached the dial).
+	dialCtx, dialCancel := context.WithTimeout(t.ctx, t.config.Load().GetConnectionTimeout())
 	defer dialCancel()
 	tcpDialer := &net.Dialer{}
 	tcpConn, err := tcpDialer.DialContext(dialCtx, "tcp", tcpAddrString)
@@ -2204,7 +2351,7 @@ func (t *NTCP2Transport) performNTCP2Handshake(ntcp2Addr net.Addr, tcpAddrString
 		// Both initiator and responder must behave identically on failure.
 		raw := extractRawConn(conn.UnderlyingConn())
 		t.logger.WithError(err).Debug("Outbound handshake failed, applying probing resistance")
-		applyProbingResistance(raw)
+		applyProbingResistance(handshakeCtx, raw)
 		_ = conn.Close()
 		return nil, WrapNTCP2Error(err, "NTCP2 handshake (probing resistance applied)")
 	}
@@ -2345,6 +2492,13 @@ func (t *NTCP2Transport) createNTCP2ConfigForAddress(routerInfo router_info.Rout
 	if err != nil {
 		return nil, WrapNTCP2Error(err, "creating NTCP2 config")
 	}
+	// The initiator writes its OWN network ID into msg1's options block, and the
+	// responder requires it to match its own — so both sides must agree. Derive it
+	// from our identity RouterInfo (which carries the configured netId), not the
+	// peer's, so a testnet dial does not send the mainline default of 2.
+	t.identityMu.RLock()
+	applyNetworkIDFromIdentity(config, t.identity)
+	t.identityMu.RUnlock()
 	// Raise the outbound frame budget to the spec maximum before anything else
 	// touches this config: go-noise's 16 KiB default would cap every message
 	// this session can send, and the session drops rather than fragments
@@ -2381,7 +2535,7 @@ func (t *NTCP2Transport) ensureLocalStaticKeyConfigured() ([]byte, error) {
 	if cfg == nil || cfg.Config == nil {
 		return nil, oops.Errorf("ntcp2 config is not initialized")
 	}
-	if len(cfg.Config.StaticKey) == 32 {
+	if len(cfg.Config.StaticKey) == staticKeySize {
 		return cfg.Config.StaticKey, nil
 	}
 
@@ -2397,7 +2551,7 @@ func (t *NTCP2Transport) ensureLocalStaticKeyConfigured() ([]byte, error) {
 	if cfg == nil || cfg.Config == nil {
 		return nil, oops.Errorf("ntcp2 config is not initialized")
 	}
-	if len(cfg.Config.StaticKey) == 32 {
+	if len(cfg.Config.StaticKey) == staticKeySize {
 		return cfg.Config.StaticKey, nil
 	}
 
@@ -2409,7 +2563,7 @@ func (t *NTCP2Transport) ensureLocalStaticKeyConfigured() ([]byte, error) {
 	if err := loadStaticKeyFromRouter(cfg.Config, identity, t.keystore, nil); err != nil {
 		return nil, WrapNTCP2Error(err, "loading static key from router keystore")
 	}
-	if len(cfg.Config.StaticKey) != 32 {
+	if len(cfg.Config.StaticKey) != staticKeySize {
 		return nil, oops.Errorf("invalid static key size after keystore load: got %d", len(cfg.Config.StaticKey))
 	}
 
@@ -2453,15 +2607,27 @@ func (t *NTCP2Transport) attachLocalRouterInfo(config *ntcp2.Config) error {
 		"ri_addr_count":   addrCount,
 		"sig_valid":       sigValid,
 		"sig_verify_err":  fmt.Sprintf("%v", sigErr),
-		"ri_bytes_prefix": fmt.Sprintf("%x", riBytes[:min(16, len(riBytes))]),
-		"ri_bytes_suffix": fmt.Sprintf("%x", riBytes[max(0, len(riBytes)-16):]),
+		"ri_bytes_prefix": fmt.Sprintf("%x", riBytes[:min(logRouterInfoPrefixBytes, len(riBytes))]),
+		"ri_bytes_suffix": fmt.Sprintf("%x", riBytes[max(0, len(riBytes)-logRouterInfoPrefixBytes):]),
 		"ri_bytes_full":   fmt.Sprintf("%x", riBytes),
 	}).Debug("LocalRouterInfo for msg3 outbound")
 	config.WithLocalRouterInfo(riBytes)
 	return nil
 }
 
-func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) *NTCP2Session {
+// setupSession registers a freshly-dialled outbound connection in the session
+// map. It returns the live session for the peer (either the one it stored, or an
+// existing one it reused) and whether the caller's reserved session slot has
+// already been released.
+//
+// The slotReleased return is the single source of truth for slot accounting on
+// this path: setupSession releases the reservation itself whenever it does not
+// hand back an owned session (the peer already has a session/acceptedConn, or a
+// corrupt entry was discarded). The caller (finalizeOutboundSession) must
+// release the slot only when slotReleased is false, so a single reservation is
+// never released twice — the double-decrement that previously drove sessionCount
+// negative under the outbound reuse race.
+func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) (*NTCP2Session, bool) {
 	// Create session WITHOUT starting workers to avoid spawning goroutines
 	// that may be immediately discarded if an existing session wins the race.
 	session := NewNTCP2SessionDeferred(conn, t.ctx, t.logger)
@@ -2469,10 +2635,8 @@ func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) *N
 	// ntcp2.rst §"RouterInfo Block" requires a data-phase RouterInfo block to be
 	// validated and stored as a local DatabaseStore, and flooded when its flag
 	// requests it. Without this wiring the block is parsed and discarded.
-	remoteAddr := ""
-	if ra := conn.RemoteAddr(); ra != nil {
-		remoteAddr = ra.String()
-	}
+	// conn.RemoteAddr() is never nil: NewNTCP2Conn rejects a nil remote address.
+	remoteAddr := conn.RemoteAddr().String()
 	session.SetRouterInfoCallback(func(riBytes []byte, floodRequested bool) {
 		t.handleDataPhaseRouterInfo(remoteAddr, routerHash, riBytes, floodRequested)
 	})
@@ -2491,6 +2655,18 @@ func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) *N
 		// and return the existing one. Release the reserved session slot.
 		_ = session.Close()
 		t.unreserveSessionSlot()
+		// If the existing entry is an accepted marker, the Accept() consumer
+		// owns that socket and will promote it to a session shortly. It is not
+		// corrupt: do not delete it and do not attempt to reuse it here. Return
+		// nil so the caller abandons this redundant outbound dial; the accepted
+		// session is found and reused on the next lookup once promoted.
+		if transport.IsAcceptedConn(existing) {
+			routerHashBytes := routerHash.Bytes()
+			t.logger.WithFields(map[string]interface{}{
+				"router_hash": logutil.HashPrefixPlain(routerHashBytes),
+			}).Debug("setupSession: peer already has an accepted connection owned by Accept — abandoning redundant dial")
+			return nil, true
+		}
 		resolved := t.resolveExistingSession(existing, routerHash)
 		if resolved == nil {
 			// resolveExistingSession encountered an unexpected map entry type.
@@ -2501,9 +2677,10 @@ func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) *N
 			t.logger.WithFields(map[string]interface{}{
 				"router_hash": logutil.HashPrefixPlain(routerHashBytes),
 			}).Error("setupSession: corrupt session map entry deleted, connection already closed — caller must re-dial")
-			return nil
+			return nil, true
 		}
-		return resolved
+		// Reused an existing session; this dial's reservation was released above.
+		return resolved, true
 	}
 
 	// We won the store — start workers NOW
@@ -2530,7 +2707,8 @@ func (t *NTCP2Transport) setupSession(conn *ntcp2.Conn, routerHash data.Hash) *N
 
 	session.StartWorkers()
 
-	return session
+	// We own the session and its reservation; the caller must NOT release the slot.
+	return session, false
 }
 
 // resolveExistingSession safely extracts or promotes an existing session map
@@ -2593,7 +2771,7 @@ func (t *NTCP2Transport) promoteRawConnToSession(rawConn net.Conn, routerHash da
 	// AcceptedConn by another goroutine, we must not attempt promotion as that would
 	// violate the ownership invariant (Accept() consumer owns the socket).
 	// This race window exists between resolveSessionMapEntry's type check and this call.
-	if _, ok := existing.(transport.AcceptedConn); ok {
+	if transport.IsAcceptedConn(existing) {
 		atomic.AddInt32(&t.acceptedConnPromotionAttempts, 1)
 		routerHashBytes := routerHash.Bytes()
 		t.logger.WithFields(map[string]interface{}{
@@ -2659,7 +2837,7 @@ func (t *NTCP2Transport) promoteRawConnToSession(rawConn net.Conn, routerHash da
 	_ = promoted.Close()
 
 	if winner, exists := t.sessionRegistry.Load(routerHash); exists {
-		if _, isAcceptedConn := winner.(transport.AcceptedConn); isAcceptedConn {
+		if transport.IsAcceptedConn(winner) {
 			// Accept() won against us. The connection is now owned by
 			// Accept() and will be delivered to the listener. We don't increment the counter
 			// here because we already incremented it at line 1910 (or didn't, if existing
@@ -2940,6 +3118,16 @@ func (t *NTCP2Transport) closeIndividualSession(key, value interface{}) {
 			if err := closer.Close(); err != nil && hashOk {
 				routerHashBytes := routerHash.Bytes()
 				t.logger.WithError(err).WithField("router_hash", logutil.HashPrefixPlain(routerHashBytes)).Warn("Error closing accepted connection")
+			}
+		}
+	case *transport.AcceptedConn:
+		// Pointer-form marker stored by SessionRegistry.MarkAccepted.
+		if wrapped, ok := transport.AcceptedConnValue(v); ok {
+			if closer, ok := wrapped.(interface{ Close() error }); ok {
+				if err := closer.Close(); err != nil && hashOk {
+					routerHashBytes := routerHash.Bytes()
+					t.logger.WithError(err).WithField("router_hash", logutil.HashPrefixPlain(routerHashBytes)).Warn("Error closing accepted connection")
+				}
 			}
 		}
 	case net.Conn:

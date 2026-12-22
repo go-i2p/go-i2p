@@ -10,6 +10,7 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/crypto/rand"
+	"github.com/go-i2p/crypto/types"
 	noiseratchet "github.com/go-i2p/go-noise/ratchet"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -33,6 +34,50 @@ type GarlicSessionManager struct {
 	// It helps correlate inbound garlic tags with registration activity.
 	oneTimeDiagMu sync.Mutex
 	oneTimeDiag   map[[8]byte]struct{}
+
+	// repliedTo records when we answered each peer's New Session, by key hash.
+	// See EncryptToPeer.
+	repliedMu sync.Mutex
+	repliedTo map[[32]byte]time.Time
+}
+
+const (
+	// garlicSessionReplaceAge is when a New Session replaces the peer's previous
+	// session, and so needs a new reply (ratchet.sessionReplaceAge).
+	garlicSessionReplaceAge = 3 * time.Minute
+	// garlicReplyRecordTTL outlives any unconfirmed session.
+	garlicReplyRecordTTL = 15 * time.Minute
+)
+
+// garlicEncryptionCacheSize is the package-level cap on active garlic sessions
+// per manager, set at router startup from performance.garlic_encryption_cache_size
+// (C1: the knob previously never reached behavior — every manager used go-noise's
+// hardcoded MaxGarlicSessions). Zero selects go-noise's built-in default.
+// Guarded by garlicEncryptionCacheSizeMu because it is read at manager
+// construction while the router sets it once during startup.
+var (
+	garlicEncryptionCacheSize   int
+	garlicEncryptionCacheSizeMu sync.RWMutex
+)
+
+// SetGarlicEncryptionCacheSize sets the active-garlic-session cap applied to
+// newly created GarlicSessionManagers. A non-positive value selects go-noise's
+// built-in default. Called from router startup with
+// performance.garlic_encryption_cache_size.
+func SetGarlicEncryptionCacheSize(size int) {
+	garlicEncryptionCacheSizeMu.Lock()
+	if size < 0 {
+		size = 0
+	}
+	garlicEncryptionCacheSize = size
+	garlicEncryptionCacheSizeMu.Unlock()
+}
+
+// GetGarlicEncryptionCacheSize returns the configured cap (0 = go-noise default).
+func GetGarlicEncryptionCacheSize() int {
+	garlicEncryptionCacheSizeMu.RLock()
+	defer garlicEncryptionCacheSizeMu.RUnlock()
+	return garlicEncryptionCacheSize
 }
 
 // NewGarlicSessionManager creates a new garlic session manager with the given private key.
@@ -42,7 +87,12 @@ func NewGarlicSessionManager(privateKey [32]byte) (*GarlicSessionManager, error)
 		"at": "NewGarlicSessionManager",
 	}).Debug("Creating new garlic session manager")
 
-	inner, err := noiseratchet.NewSessionManager(privateKey)
+	var opts []noiseratchet.SessionManagerOption
+	if limit := GetGarlicEncryptionCacheSize(); limit > 0 {
+		opts = append(opts, noiseratchet.WithMaxSessions(limit))
+	}
+
+	inner, err := noiseratchet.NewSessionManager(privateKey, opts...)
 	if err != nil {
 		return nil, oops.Wrapf(err, "failed to create session manager")
 	}
@@ -59,7 +109,12 @@ func GenerateGarlicSessionManager() (*GarlicSessionManager, error) {
 		"at": "GenerateGarlicSessionManager",
 	}).Debug("Generating new garlic session manager with fresh key pair")
 
-	inner, err := noiseratchet.GenerateSessionManager()
+	var opts []noiseratchet.SessionManagerOption
+	if limit := GetGarlicEncryptionCacheSize(); limit > 0 {
+		opts = append(opts, noiseratchet.WithMaxSessions(limit))
+	}
+
+	inner, err := noiseratchet.GenerateSessionManager(opts...)
 	if err != nil {
 		return nil, oops.Wrapf(err, "failed to generate session manager")
 	}
@@ -108,6 +163,74 @@ func (sm *GarlicSessionManager) EncryptGarlicMessage(
 	return sm.inner.EncryptGarlicMessage(hashArr, destinationPubKey, payload)
 }
 
+// EncryptToPeer encrypts garlic cloves for a destination, continuing whichever
+// garlic session it has with us. Sessions we opened are stored under the
+// destination hash, and sessions the peer opened under the hash of its key.
+func (sm *GarlicSessionManager) EncryptToPeer(
+	destinationHash common.Hash,
+	destinationPubKey [32]byte,
+	cloves [][]byte,
+) ([]byte, error) {
+	if len(cloves) == 0 {
+		return nil, oops.Errorf("cannot encrypt garlic message with zero cloves")
+	}
+	builder := noiseratchet.NSReplyPayloadBuilder()
+	for _, clove := range cloves {
+		builder = builder.AddBlock(noiseratchet.NewGarlicCloveBlock(clove))
+	}
+	payload, err := builder.Build()
+	if err != nil {
+		return nil, oops.Wrapf(err, "failed to build ratchet payload")
+	}
+
+	// A New Session must be answered before we may continue it, and only once: the
+	// peer drops its handshake state on the first reply and cannot read another.
+	// Until it confirms, we use a session of our own.
+	peerHash := types.SHA256(destinationPubKey[:])
+	if msg, ok := sm.replyOnce(peerHash, payload); ok {
+		return msg, nil
+	}
+	// Without a DateTime block this payload cannot open a session, so this fails
+	// unless there is one to continue.
+	if msg, err := sm.inner.EncryptGarlicMessage(peerHash, destinationPubKey, payload); err == nil {
+		return msg, nil
+	}
+	return sm.EncryptGarlicMessage(destinationHash, destinationPubKey, cloves)
+}
+
+func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]byte, bool) {
+	sm.repliedMu.Lock()
+	defer sm.repliedMu.Unlock()
+
+	if _, replied := sm.repliedTo[peerHash]; replied {
+		return nil, false
+	}
+	msg, err := sm.inner.EncryptNewSessionReply(peerHash, payload)
+	if err != nil {
+		return nil, false
+	}
+	now := time.Now()
+	for hash, at := range sm.repliedTo {
+		if now.Sub(at) > garlicReplyRecordTTL {
+			delete(sm.repliedTo, hash)
+		}
+	}
+	if sm.repliedTo == nil {
+		sm.repliedTo = make(map[[32]byte]time.Time)
+	}
+	sm.repliedTo[peerHash] = now
+	return msg, true
+}
+
+// noteNewSession allows another reply once a New Session replaces the old one.
+func (sm *GarlicSessionManager) noteNewSession(peerHash [32]byte) {
+	sm.repliedMu.Lock()
+	defer sm.repliedMu.Unlock()
+	if at, replied := sm.repliedTo[peerHash]; replied && time.Since(at) > garlicSessionReplaceAge {
+		delete(sm.repliedTo, peerHash)
+	}
+}
+
 // DecryptGarlicMessage decrypts an encrypted garlic message.
 // Handles both New Session and Existing Session message types.
 //
@@ -135,6 +258,9 @@ func (sm *GarlicSessionManager) DecryptGarlicMessage(encryptedGarlic []byte) ([]
 	}
 
 	sm.logDecryptSuccess(incomingTag, oneTimeTagRegistered, oneTimeTagMapSizeAfter, sessionTag)
+	if sessionHash != nil {
+		sm.noteNewSession(*sessionHash)
+	}
 
 	garlicData, err := extractGarlicFromPayload(payload)
 	if err != nil {
@@ -145,16 +271,16 @@ func (sm *GarlicSessionManager) DecryptGarlicMessage(encryptedGarlic []byte) ([]
 }
 
 // extractIncomingTag extracts the 8-byte session tag from the encrypted message.
-func (sm *GarlicSessionManager) extractIncomingTag(encryptedGarlic []byte) [8]byte {
-	var incomingTag [8]byte
-	if len(encryptedGarlic) >= 8 {
-		copy(incomingTag[:], encryptedGarlic[:8])
+func (sm *GarlicSessionManager) extractIncomingTag(encryptedGarlic []byte) [garlicSessionTagSize]byte {
+	var incomingTag [garlicSessionTagSize]byte
+	if len(encryptedGarlic) >= garlicSessionTagSize {
+		copy(incomingTag[:], encryptedGarlic[:garlicSessionTagSize])
 	}
 	return incomingTag
 }
 
 // getOneTimeTagDiagnostics retrieves diagnostic information about a one-time tag.
-func (sm *GarlicSessionManager) getOneTimeTagDiagnostics(incomingTag [8]byte) (bool, int) {
+func (sm *GarlicSessionManager) getOneTimeTagDiagnostics(incomingTag [garlicSessionTagSize]byte) (bool, int) {
 	sm.oneTimeDiagMu.Lock()
 	defer sm.oneTimeDiagMu.Unlock()
 	_, oneTimeTagRegistered := sm.oneTimeDiag[incomingTag]
@@ -162,7 +288,7 @@ func (sm *GarlicSessionManager) getOneTimeTagDiagnostics(incomingTag [8]byte) (b
 }
 
 // cleanupOneTimeTag removes a one-time tag if it was registered and returns the current map size.
-func (sm *GarlicSessionManager) cleanupOneTimeTag(incomingTag [8]byte, oneTimeTagRegistered bool) int {
+func (sm *GarlicSessionManager) cleanupOneTimeTag(incomingTag [garlicSessionTagSize]byte, oneTimeTagRegistered bool) int {
 	sm.oneTimeDiagMu.Lock()
 	defer sm.oneTimeDiagMu.Unlock()
 	if oneTimeTagRegistered {
@@ -172,10 +298,10 @@ func (sm *GarlicSessionManager) cleanupOneTimeTag(incomingTag [8]byte, oneTimeTa
 }
 
 // logDecryptStart logs diagnostics at the start of decryption.
-func (sm *GarlicSessionManager) logDecryptStart(incomingTag [8]byte, oneTimeTagRegistered bool, mapSize, encryptedSize int) {
-	if encryptedSize >= 8 {
+func (sm *GarlicSessionManager) logDecryptStart(incomingTag [garlicSessionTagSize]byte, oneTimeTagRegistered bool, mapSize, encryptedSize int) {
+	if encryptedSize >= garlicSessionTagSize {
 		ourPubKey := sm.GetPublicKey()
-		ourPubKeyHex := fmt.Sprintf("%x", ourPubKey[:8])
+		ourPubKeyHex := fmt.Sprintf("%x", ourPubKey[:garlicSessionTagLogPrefix])
 
 		log.WithFields(logger.Fields{
 			"at":                           "DecryptGarlicMessage",
@@ -331,6 +457,13 @@ func (sm *GarlicSessionManager) GetSessionCount() int {
 	return sm.inner.GetSessionCount()
 }
 
+// OneTimeKeyCount returns the number of registered one-time garlic reply keys
+// currently held by the underlying ratchet session manager. Used to assert the
+// count stays bounded under sustained inbound-build load (GN-009).
+func (sm *GarlicSessionManager) OneTimeKeyCount() int {
+	return sm.inner.OneTimeKeyCount()
+}
+
 // CleanupExpiredSessions removes sessions that haven't been used recently.
 // Without periodic cleanup, ratchet key material for inactive peers would
 // accumulate in memory indefinitely. Returns the number of sessions removed.
@@ -408,11 +541,11 @@ func WrapInGarlicMessage(encryptedGarlic []byte) (*BaseI2NPMessage, error) {
 	}
 
 	// Validate payload size against the 4-byte length field limit
-	if len(encryptedGarlic) > 65535 {
-		return nil, oops.Errorf("encrypted garlic exceeds maximum size: %d > 65535", len(encryptedGarlic))
+	if len(encryptedGarlic) > MaxI2NPStandardPayload {
+		return nil, oops.Errorf("encrypted garlic exceeds maximum size: %d > %d", len(encryptedGarlic), MaxI2NPStandardPayload)
 	}
 
-	msgIDBytes := make([]byte, 4)
+	msgIDBytes := make([]byte, I2NPMessageIDSize)
 	if _, err := rand.Read(msgIDBytes); err != nil {
 		return nil, oops.Wrapf(err, "failed to generate message ID")
 	}
@@ -420,10 +553,10 @@ func WrapInGarlicMessage(encryptedGarlic []byte) (*BaseI2NPMessage, error) {
 
 	msg := NewBaseI2NPMessage(I2NPMessageTypeGarlic)
 	msg.SetMessageID(messageID)
-	msg.SetExpiration(time.Now().Add(10 * time.Second))
+	msg.SetExpiration(time.Now().Add(garlicMessageTTL))
 
 	// F459/F461: Prepend the 4-byte length prefix (spec-required)
-	lengthPrefix := make([]byte, 4)
+	lengthPrefix := make([]byte, I2NPMessageIDSize)
 	binary.BigEndian.PutUint32(lengthPrefix, uint32(len(encryptedGarlic)))
 	msg.data = append(lengthPrefix, encryptedGarlic...)
 
@@ -507,12 +640,12 @@ func extractDataClovePayload(clove GarlicClove) ([]byte, bool) {
 		return nil, false
 	}
 	data := carrier.GetData()
-	if len(data) < 4 {
+	if len(data) < dataPayloadLengthFieldSize {
 		return nil, false
 	}
 
-	declaredLen := int(binary.BigEndian.Uint32(data[0:4]))
-	body := data[4:]
+	declaredLen := int(binary.BigEndian.Uint32(data[0:dataPayloadLengthFieldSize]))
+	body := data[dataPayloadLengthFieldSize:]
 	if declaredLen != len(body) {
 		// Framing mismatch: fall back to the raw data body so a length-field
 		// discrepancy does not silently drop an otherwise-valid payload.

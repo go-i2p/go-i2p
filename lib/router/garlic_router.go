@@ -114,7 +114,19 @@ type GarlicMessageRouter struct {
 	// Channel draining worker pool
 	drainRequests      chan drainRequest // Bounded channel for drain requests
 	fallbackDrainCount atomic.Int64      // Counts fallback drain activations for observability
+
+	// workerPoolSize / queueBuffer record the effective pool sizing (from
+	// performance.worker_pool_size / performance.message_queue_size) so it can be
+	// observed and tested. They are set once at construction.
+	workerPoolSize int
+	queueBuffer    int
 }
+
+// WorkerPoolSize returns the number of drain workers this router started.
+// GetQueueBuffer returns the drain-request channel capacity. Both are primarily
+// for testing and observability.
+func (gr *GarlicMessageRouter) WorkerPoolSize() int { return gr.workerPoolSize }
+func (gr *GarlicMessageRouter) QueueBuffer() int    { return gr.queueBuffer }
 
 // NewGarlicMessageRouter creates a new garlic message router with required dependencies.
 // All parameters are required for full functionality:
@@ -128,7 +140,32 @@ func NewGarlicMessageRouter(
 	tunnelPool *tunnel.Pool,
 	routerIdentity common.Hash,
 ) *GarlicMessageRouter {
+	return NewGarlicMessageRouterWithLimits(netdb, transportMgr, tunnelPool, routerIdentity, 0, 0)
+}
+
+// NewGarlicMessageRouterWithLimits is NewGarlicMessageRouter with operator-tuned
+// pool sizing. workerPoolSize sets the number of concurrent drain workers and
+// queueBuffer sets the drain-request channel depth; a non-positive value for
+// either selects the built-in default (maxDrainWorkers / drainRequestBuffer).
+// These back performance.worker_pool_size and performance.message_queue_size
+// (C1: the knobs previously never reached behavior). The limits must be supplied
+// at construction because the worker pool and channel are created once here.
+func NewGarlicMessageRouterWithLimits(
+	netdb GarlicNetDB,
+	transportMgr *transport.TransportMuxer,
+	tunnelPool *tunnel.Pool,
+	routerIdentity common.Hash,
+	workerPoolSize int,
+	queueBuffer int,
+) *GarlicMessageRouter {
 	ctx, cancel := context.WithCancel(context.Background())
+
+	if workerPoolSize <= 0 {
+		workerPoolSize = maxDrainWorkers
+	}
+	if queueBuffer <= 0 {
+		queueBuffer = drainRequestBuffer
+	}
 
 	gr := &GarlicMessageRouter{
 		netdb:          netdb,
@@ -138,11 +175,13 @@ func NewGarlicMessageRouter(
 		pendingMsgs:    make(map[common.Hash][]pendingMessage),
 		ctx:            ctx,
 		cancel:         cancel,
-		drainRequests:  make(chan drainRequest, drainRequestBuffer),
+		drainRequests:  make(chan drainRequest, queueBuffer),
+		workerPoolSize: workerPoolSize,
+		queueBuffer:    queueBuffer,
 	}
 
 	// Start bounded pool of drain workers
-	for i := 0; i < maxDrainWorkers; i++ {
+	for i := 0; i < workerPoolSize; i++ {
 		gr.wg.Add(1)
 		go func() {
 			defer gr.wg.Done()
@@ -174,13 +213,21 @@ func (gr *GarlicMessageRouter) drainWorker() {
 	for {
 		select {
 		case req := <-gr.drainRequests:
-			if !gr.processDrainRequest(req) {
+			if !gr.processDrainRequestSafe(req) {
 				return
 			}
 		case <-gr.ctx.Done():
 			return
 		}
 	}
+}
+
+// processDrainRequestSafe runs processDrainRequest with panic recovery so a
+// panic while draining a lookup channel cannot crash the router or kill the
+// drain worker; the worker simply continues to the next request.
+func (gr *GarlicMessageRouter) processDrainRequestSafe(req drainRequest) bool {
+	defer recoverGoroutine("GarlicMessageRouter.drainWorker")
+	return gr.processDrainRequest(req)
 }
 
 // processDrainRequest drains the appropriate channel based on which is non-nil.
@@ -790,9 +837,18 @@ func (gr *GarlicMessageRouter) processPendingMessages() {
 			log.WithField("at", "processPendingMessages").Debug("Stopping pending message processor")
 			return
 		case <-ticker.C:
-			gr.retryPendingLookups()
+			gr.retryPendingLookupsSafe()
 		}
 	}
+}
+
+// retryPendingLookupsSafe runs retryPendingLookups with panic recovery. The
+// forwarding path it drives parses and decrypts remote-supplied LeaseSets and
+// messages; a panic there must not crash the router or stop the pending-message
+// processor, so the loop recovers and retries on the next tick.
+func (gr *GarlicMessageRouter) retryPendingLookupsSafe() {
+	defer recoverGoroutine("GarlicMessageRouter.processPendingMessages")
+	gr.retryPendingLookups()
 }
 
 // forwardWork represents resolved forwarding work to be executed outside the lock.
@@ -807,19 +863,7 @@ type forwardWork struct {
 // It collects resolved work under the lock, then forwards messages after releasing the lock
 // to avoid holding pendingMutex during potentially blocking network I/O.
 func (gr *GarlicMessageRouter) retryPendingLookups() {
-	var work []forwardWork
-
-	// Phase 1: Resolve LeaseSets and collect work under lock
-	gr.pendingMutex.Lock()
-	now := time.Now()
-
-	for destHash, messages := range gr.pendingMsgs {
-		fw := gr.tryResolvePendingDest(destHash, messages, now)
-		if fw != nil {
-			work = append(work, *fw)
-		}
-	}
-	gr.pendingMutex.Unlock()
+	work := gr.collectResolvedPendingWork()
 
 	// Phase 2: Forward messages outside the lock (may block on network I/O)
 	for _, fw := range work {
@@ -829,6 +873,30 @@ func (gr *GarlicMessageRouter) retryPendingLookups() {
 		}).Debug("LeaseSet found, processing pending messages")
 		gr.forwardPendingMessages(fw.destHash, fw.gatewayHash, fw.tunnelID, fw.messages)
 	}
+}
+
+// collectResolvedPendingWork runs Phase 1 of retryPendingLookups: it resolves
+// LeaseSets and collects forwarding work while holding pendingMutex. The unlock
+// is deferred so that a panic inside tryResolvePendingDest — which parses and
+// decrypts a remote-supplied LeaseSet via buildForwardWork — releases the mutex
+// before the panic reaches the caller's recover seam. Without the deferred
+// unlock, one recovered panic would leave pendingMutex permanently held and
+// wedge the pending-message processor (and every queuePendingMessage caller)
+// forever (I2P-B-2).
+func (gr *GarlicMessageRouter) collectResolvedPendingWork() []forwardWork {
+	var work []forwardWork
+
+	gr.pendingMutex.Lock()
+	defer gr.pendingMutex.Unlock()
+	now := time.Now()
+
+	for destHash, messages := range gr.pendingMsgs {
+		fw := gr.tryResolvePendingDest(destHash, messages, now)
+		if fw != nil {
+			work = append(work, *fw)
+		}
+	}
+	return work
 }
 
 // tryResolvePendingDest attempts to resolve a pending destination's LeaseSet.

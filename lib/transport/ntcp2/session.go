@@ -160,7 +160,10 @@ func (s *NTCP2Session) CloseWithReason(reason byte) error {
 			s.connMu.Unlock()
 			if conn != nil {
 				raw := extractRawConn(conn)
-				applyProbingResistance(raw)
+				// context.Background(): this is a deliberate AEAD-failure close,
+				// so the full anti-probing delay should apply (the session ctx is
+				// already cancelled here and would skip it).
+				applyProbingResistance(context.Background(), raw)
 			}
 		} else {
 			// On an error-driven teardown the send worker may be parked writing
@@ -365,16 +368,38 @@ func (s *NTCP2Session) sendWorker() {
 	nextMetaAt := time.Now().Add(ntcp2NextMetaInterval())
 
 	for {
-		select {
-		case msg := <-s.SendQueue():
-			if !s.processSendQueueMessage(msg, &nextMetaAt) {
-				s.discardRemainingMessages()
-				return
-			}
-		case <-s.GetContext().Done():
-			s.discardRemainingMessages()
+		if s.processSendWorkerEventsSafe(&nextMetaAt) {
 			return
 		}
+	}
+}
+
+// processSendWorkerEventsSafe runs one send-worker iteration with panic
+// recovery. I2P-004: the send worker runs on its own goroutine with no
+// upstream recover seam, and it serializes/fragments outbound messages whose
+// contents can be influenced by remote input, so a panic would otherwise kill
+// the whole router process. On panic the iteration is abandoned and the worker
+// survives (returns false to keep looping). Returns true only when the worker
+// should exit.
+func (s *NTCP2Session) processSendWorkerEventsSafe(nextMetaAt *time.Time) (exit bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.Logger().WithField("panic", r).
+				Error("recovered from panic in NTCP2 send worker; continuing")
+			exit = false
+		}
+	}()
+
+	select {
+	case msg := <-s.SendQueue():
+		if !s.processSendQueueMessage(msg, nextMetaAt) {
+			s.discardRemainingMessages()
+			return true
+		}
+		return false
+	case <-s.GetContext().Done():
+		s.discardRemainingMessages()
+		return true
 	}
 }
 
@@ -388,7 +413,7 @@ func ntcp2NextMetaInterval() time.Duration {
 }
 
 func nextMetaIntervalWithRand(randInt63n func(int64) int64) time.Duration {
-	half := ntcp2MetaFrequency / 2
+	half := ntcp2MetaFrequency / metaJitterDivisor
 	return half + time.Duration(randInt63n(int64(half)))
 }
 
@@ -603,10 +628,28 @@ func (s *NTCP2Session) receiveWorker() {
 			return
 		}
 
-		if !s.processNextInboundMessageFromBlocks(unframer) {
+		if !s.receiveNextMessageWithRecovery(unframer) {
 			return
 		}
 	}
+}
+
+// receiveNextMessageWithRecovery runs one receive iteration with panic
+// recovery. I2P-004: the block unframer parses untrusted remote input, and the
+// receive worker runs on its own goroutine with no upstream recover seam, so a
+// panic in the framing path would otherwise kill the router process. On panic
+// the message is dropped and the worker survives (returns true to continue);
+// this is a last-resort seam — the packet is lost, but the session and process
+// stay alive.
+func (s *NTCP2Session) receiveNextMessageWithRecovery(unframer *BlockUnframer) (keepGoing bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.Logger().WithField("panic", r).
+				Error("recovered from panic in NTCP2 receive worker; dropping message")
+			keepGoing = true
+		}
+	}()
+	return s.processNextInboundMessageFromBlocks(unframer)
 }
 
 // processNextInboundMessageFromBlocks sets a read deadline, reads the next message, and queues it.
@@ -713,7 +756,7 @@ func (s *NTCP2Session) handleNonI2NPBlock(block Block) {
 		}).Warn("Received Termination block from peer, closing session")
 		// Close in a goroutine to avoid deadlock: Close() calls wg.Wait(),
 		// and this callback runs inside the receive worker goroutine.
-		go func() { _ = s.Close() }()
+		safeGo("NTCP2Session.receivedTermination", func() { _ = s.Close() })
 	default:
 		s.Logger().WithField("block_type", block.Type).Debug("Received unknown block type")
 	}
@@ -794,13 +837,13 @@ func (s *NTCP2Session) SetRouterInfoCallback(cb func(riBytes []byte, floodReques
 // router is a floodfill. Those steps need the transport's peer identity and netdb
 // wiring, so they live in the transport callback rather than here.
 func (s *NTCP2Session) handleRouterInfoBlock(data []byte) {
-	if len(data) < 2 {
+	if len(data) < minRouterInfoBlockDataSize {
 		s.Logger().Warn("RouterInfo block too short")
 		return
 	}
 	flag := data[0]
-	riData := data[1:]
-	floodRequested := flag&0x01 != 0
+	riData := data[routerInfoFlagSize:]
+	floodRequested := flag&routerInfoFloodRequestedMask != 0
 
 	s.routerInfoMu.Lock()
 	cb := s.routerInfoCallback
@@ -896,7 +939,7 @@ func (s *NTCP2Session) queueReceivedMessage(msg i2np.Message) bool {
 // the message to avoid stalling the receive worker. Returns true even on drop so
 // the receiveWorker continues processing subsequent messages.
 func (s *NTCP2Session) queueWithBackpressure(msg i2np.Message) bool {
-	timer := time.NewTimer(500 * time.Millisecond)
+	timer := time.NewTimer(recvBackpressureTimeout)
 	defer timer.Stop()
 
 	select {
@@ -948,7 +991,7 @@ func (s *NTCP2Session) checkRekey(totalMessages uint64) {
 	}).Info("Rekey threshold reached, replacing NTCP2 session with a fresh handshake")
 	// Normal close sends a termination block so the peer can re-dial; the
 	// cleanup callback removes this session from the transport map.
-	go func() { _ = s.CloseWithReason(TerminationNormalClose) }()
+	safeGo("NTCP2Session.rekeyNormalClose", func() { _ = s.CloseWithReason(TerminationNormalClose) })
 }
 
 // GetTrafficStats returns per-session traffic statistics:
@@ -1031,12 +1074,12 @@ func (s *NTCP2Session) setError(err error) {
 	s.errorMu.Unlock()
 
 	reason := terminationReasonForReadError(err)
-	go func() {
+	safeGo("NTCP2Session.closeAfterReadError", func() {
 		if closeErr := s.CloseWithReason(reason); closeErr != nil {
 			s.Logger().WithError(closeErr).WithField("reason", TerminationReasonString(reason)).
 				Debug("NTCP2 session close after error returned an error")
 		}
-	}()
+	})
 }
 
 // terminationReasonForReadError maps a fatal read/write error to the NTCP2

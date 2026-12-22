@@ -229,7 +229,7 @@ func (db *StdNetDB) addLeaseSetToCache(key common.Hash, ls lease_set.LeaseSet) b
 // a transient I/O error does not remove valid cached data.
 func (db *StdNetDB) persistLeaseSetEntryToFile(key common.Hash, entry *Entry, typeName string) (err error) {
 	fpath := db.SkiplistFileForLeaseSet(key)
-	f, ferr := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, ferr := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, netDBFileMode)
 	if ferr != nil {
 		log.WithError(ferr).Warn(fmt.Sprintf("Failed to open file for saving %s (in-memory entry preserved)", typeName))
 		return oops.Errorf("failed to open %s file: %w", typeName, ferr)
@@ -368,6 +368,14 @@ func (db *StdNetDB) getLeaseSetFromCache(hash common.Hash) chan lease_set.LeaseS
 	if entry.LeaseSet == nil {
 		log.WithField("hash", hash).Debug("Entry found but is not a classic LeaseSet")
 		return emptyLeaseSetChannel()
+	}
+
+	// Refresh-ahead (netdb.lease_set_refresh_threshold): if this cached LeaseSet
+	// is within the configured threshold of expiring, schedule a background
+	// network refresh so it is renewed before it goes stale. The still-valid
+	// entry is served immediately; the refresh only benefits later lookups.
+	if expiry, ok := db.lsCache.getExpiry(hash); ok {
+		db.maybeScheduleLeaseSetRefresh(hash, expiry)
 	}
 
 	log.WithFields(logger.Fields{"at": "getLeaseSetFromCache"}).Debug("LeaseSet found in memory cache")
@@ -1197,7 +1205,7 @@ func (db *StdNetDB) trackLeaseSetExpirationLocked(key common.Hash, ls lease_set.
 	if err != nil {
 		log.WithError(err).WithField("hash", key).Warn("Failed to get LeaseSet expiration, using default 10 minutes")
 		// Default to 10 minutes from now if we can't determine expiration
-		expiryTime := time.Now().Add(10 * time.Minute)
+		expiryTime := time.Now().Add(defaultLeaseSetExpiryFallback)
 		if lockHeld {
 			db.lsCache._setExpiryLocked(key, expiryTime)
 		} else {
@@ -1265,13 +1273,17 @@ func (db *StdNetDB) trackMetaLeaseSetExpiration(key common.Hash, mls meta_leases
 // This method should be called once during NetDB initialization.
 // Use Stop() to gracefully shut down the cleanup goroutine.
 func (db *StdNetDB) StartExpirationCleaner() {
-	log.WithFields(logger.Fields{"at": "StartExpirationCleaner"}).Info("Starting expiration cleaner (LeaseSets every 1 min, RouterInfos every 10 min)")
+	interval := db.expirationCheckInterval
+	if interval <= 0 {
+		interval = leaseSetCleanupInterval
+	}
+	log.WithFields(logger.Fields{"at": "StartExpirationCleaner", "lease_set_interval": interval}).Info("Starting expiration cleaner")
 
 	db.cleanupWg.Add(1)
 	go func() {
 		defer db.cleanupWg.Done()
 
-		ticker := time.NewTicker(1 * time.Minute)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		tickCount := 0
@@ -1279,9 +1291,7 @@ func (db *StdNetDB) StartExpirationCleaner() {
 		for {
 			select {
 			case <-ticker.C:
-				db.cleanExpiredLeaseSets()
-				tickCount++
-				db.runPeriodicMaintenance(tickCount)
+				db.runExpirationTickSafe(&tickCount)
 			case <-db.ctx.Done():
 				log.WithFields(logger.Fields{"at": "StartExpirationCleaner"}).Info("Stopping expiration cleaner")
 				return
@@ -1290,12 +1300,27 @@ func (db *StdNetDB) StartExpirationCleaner() {
 	}()
 }
 
+// runExpirationTickSafe performs one expiration-cleaner tick with panic
+// recovery so a panic in cleanup cannot permanently stop the background
+// LeaseSet/RouterInfo expiration loop.
+func (db *StdNetDB) runExpirationTickSafe(tickCount *int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logAt("StartExpirationCleaner").WithField("panic", r).
+				Error("recovered from panic in expiration cleaner tick; continuing loop")
+		}
+	}()
+	db.cleanExpiredLeaseSets()
+	*tickCount++
+	db.runPeriodicMaintenance(*tickCount)
+}
+
 // runPeriodicMaintenance performs less-frequent cleanup tasks every 10 ticks.
 // This includes RouterInfo expiration, peer tracker pruning, and refresh cooldown sweeping.
 func (db *StdNetDB) runPeriodicMaintenance(tickCount int) {
 	db.retryPendingRouterInfoPersists()
 
-	if tickCount%10 != 0 {
+	if tickCount%routerInfoCleanupTickDivisor != 0 {
 		return
 	}
 

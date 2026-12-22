@@ -103,17 +103,22 @@ func setRouterDefaults(defaults ConfigDefaults) {
 		{"base_dir", defaults.Router.BaseDir},
 		{"working_dir", defaults.Router.WorkingDir},
 		{"router.info_refresh_interval", defaults.Router.RouterInfoRefreshInterval},
+		{"router.router_info_file", defaults.Router.RouterInfoFile},
 		{"router.message_expiration_time", defaults.Router.MessageExpirationTime},
 		{"router.max_concurrent_sessions", defaults.Router.MaxConcurrentSessions},
-		{"router.max_bandwidth", uint64(1024 * 1024)},
+		{"router.max_bandwidth", uint64(DefaultMaxBandwidthBytesPerSec)},
 		{"router.max_bandwidth_in", uint64(0)},
 		{"router.max_bandwidth_out", uint64(0)},
 		{"router.bandwidth_tier", defaults.Router.BandwidthTier},
 		{"router.share_percentage", 0},
-		{"router.max_connections", 200},
+		{"router.max_connections", DefaultRouterMaxConnections},
 		{"router.accept_tunnels", true},
+		{"router.testnet", false},
 		{"router.hidden", false},
+		{"router.always_zero_hop_inbound", false},
 		{"router.always_one_hop_outbound", false},
+		{"router.upnp_enabled", defaults.Router.UpnpEnabled},
+		{"router.external_address", defaults.Router.ExternalAddress},
 	})
 }
 
@@ -128,6 +133,7 @@ func setNetDBDefaults(defaults ConfigDefaults) {
 		{"netdb.exploration_interval", defaults.NetDB.ExplorationInterval},
 		{"netdb.floodfill_enabled", defaults.NetDB.FloodfillEnabled},
 		{"netdb.strict_routerinfo_network_validation", defaults.NetDB.StrictRouterInfoNetworkValidation},
+		{"netdb.net_id", defaults.NetDB.NetID},
 		{"netdb.routerinfo_admission_pressure_threshold_pct", defaults.NetDB.RouterInfoAdmissionPressureThresholdPct},
 	})
 }
@@ -136,6 +142,7 @@ func setNetDBDefaults(defaults ConfigDefaults) {
 func setBootstrapDefaults(defaults ConfigDefaults) {
 	applyViperDefaults([]viperDefault{
 		{"bootstrap.low_peer_threshold", defaults.Bootstrap.LowPeerThreshold},
+		{"bootstrap.emergency_reseed_floor", defaults.Bootstrap.EmergencyReseedFloor},
 		{"bootstrap.bootstrap_type", defaults.Bootstrap.BootstrapType},
 		{"bootstrap.reseed_timeout", defaults.Bootstrap.ReseedTimeout},
 		{"bootstrap.minimum_reseed_peers", defaults.Bootstrap.MinimumReseedPeers},
@@ -262,25 +269,33 @@ func NewRouterConfigFromViper() (*RouterConfig, error) {
 	}
 
 	return &RouterConfig{
-		BaseDir:              viper.GetString("base_dir"),
-		WorkingDir:           viper.GetString("working_dir"),
-		NetDB:                buildNetDBConfig(),
-		Bootstrap:            bootstrap,
-		I2CP:                 buildI2CPConfig(),
-		I2PControl:           buildI2PControlConfig(),
-		MaxBandwidth:         viper.GetUint64("router.max_bandwidth"),
-		MaxBandwidthIn:       viper.GetUint64("router.max_bandwidth_in"),
-		MaxBandwidthOut:      viper.GetUint64("router.max_bandwidth_out"),
-		BandwidthTier:        viper.GetString("router.bandwidth_tier"),
-		SharePercentage:      viper.GetInt("router.share_percentage"),
-		MaxConnections:       viper.GetInt("router.max_connections"),
-		AcceptTunnels:        viper.GetBool("router.accept_tunnels"),
-		Hidden:               viper.GetBool("router.hidden"),
-		AlwaysOneHopOutbound: viper.GetBool("router.always_one_hop_outbound"),
-		Tunnel:               buildTunnelConfig(),
-		Transport:            buildTransportConfig(),
-		Performance:          buildPerformanceConfig(),
-		Congestion:           buildCongestionConfig(),
+		BaseDir:                   viper.GetString("base_dir"),
+		WorkingDir:                viper.GetString("working_dir"),
+		RouterInfoFile:            viper.GetString("router.router_info_file"),
+		RouterInfoRefreshInterval: viper.GetDuration("router.info_refresh_interval"),
+		MessageExpirationTime:     viper.GetDuration("router.message_expiration_time"),
+		NetDB:                     buildNetDBConfig(),
+		Bootstrap:                 bootstrap,
+		I2CP:                      buildI2CPConfig(),
+		I2PControl:                buildI2PControlConfig(),
+		MaxBandwidth:              viper.GetUint64("router.max_bandwidth"),
+		MaxBandwidthIn:            viper.GetUint64("router.max_bandwidth_in"),
+		MaxBandwidthOut:           viper.GetUint64("router.max_bandwidth_out"),
+		BandwidthTier:             viper.GetString("router.bandwidth_tier"),
+		SharePercentage:           viper.GetInt("router.share_percentage"),
+		MaxConnections:            viper.GetInt("router.max_connections"),
+		MaxConcurrentSessions:     viper.GetInt("router.max_concurrent_sessions"),
+		AcceptTunnels:             viper.GetBool("router.accept_tunnels"),
+		Testnet:                   viper.GetBool("router.testnet"),
+		Hidden:                    viper.GetBool("router.hidden"),
+		AlwaysZeroHopInbound:      viper.GetBool("router.always_zero_hop_inbound"),
+		AlwaysOneHopOutbound:      viper.GetBool("router.always_one_hop_outbound"),
+		UpnpEnabled:               viper.GetBool("router.upnp_enabled"),
+		ExternalAddress:           viper.GetString("router.external_address"),
+		Tunnel:                    buildTunnelConfig(),
+		Transport:                 buildTransportConfig(),
+		Performance:               buildPerformanceConfig(),
+		Congestion:                buildCongestionConfig(),
 	}, nil
 }
 
@@ -307,9 +322,12 @@ func currentRouterConfig() RouterDefaults {
 		BaseDir:                   viper.GetString("base_dir"),
 		WorkingDir:                viper.GetString("working_dir"),
 		RouterInfoRefreshInterval: viper.GetDuration("router.info_refresh_interval"),
+		RouterInfoFile:            viper.GetString("router.router_info_file"),
 		MessageExpirationTime:     viper.GetDuration("router.message_expiration_time"),
 		MaxConcurrentSessions:     viper.GetInt("router.max_concurrent_sessions"),
 		BandwidthTier:             viper.GetString("router.bandwidth_tier"),
+		UpnpEnabled:               viper.GetBool("router.upnp_enabled"),
+		ExternalAddress:           viper.GetString("router.external_address"),
 	}
 }
 
@@ -323,18 +341,20 @@ func currentNetDBConfig() NetDBDefaults {
 		ExplorationInterval:                     viper.GetDuration("netdb.exploration_interval"),
 		FloodfillEnabled:                        viper.GetBool("netdb.floodfill_enabled"),
 		StrictRouterInfoNetworkValidation:       viper.GetBool("netdb.strict_routerinfo_network_validation"),
+		NetID:                                   viper.GetString("netdb.net_id"),
 		RouterInfoAdmissionPressureThresholdPct: viper.GetInt("netdb.routerinfo_admission_pressure_threshold_pct"),
 	}
 }
 
 func currentBootstrapConfig() BootstrapDefaults {
 	return BootstrapDefaults{
-		LowPeerThreshold:    viper.GetInt("bootstrap.low_peer_threshold"),
-		BootstrapType:       viper.GetString("bootstrap.bootstrap_type"),
-		ReseedTimeout:       viper.GetDuration("bootstrap.reseed_timeout"),
-		MinimumReseedPeers:  viper.GetInt("bootstrap.minimum_reseed_peers"),
-		ReseedRetryInterval: viper.GetDuration("bootstrap.reseed_retry_interval"),
-		ReseedStrategy:      viper.GetString("bootstrap.reseed_strategy"),
+		LowPeerThreshold:     viper.GetInt("bootstrap.low_peer_threshold"),
+		EmergencyReseedFloor: viper.GetInt("bootstrap.emergency_reseed_floor"),
+		BootstrapType:        viper.GetString("bootstrap.bootstrap_type"),
+		ReseedTimeout:        viper.GetDuration("bootstrap.reseed_timeout"),
+		MinimumReseedPeers:   viper.GetInt("bootstrap.minimum_reseed_peers"),
+		ReseedRetryInterval:  viper.GetDuration("bootstrap.reseed_retry_interval"),
+		ReseedStrategy:       viper.GetString("bootstrap.reseed_strategy"),
 	}
 }
 
@@ -377,6 +397,7 @@ func buildNetDBConfig() *NetDBConfig {
 		ExplorationInterval:                     viper.GetDuration("netdb.exploration_interval"),
 		FloodfillEnabled:                        viper.GetBool("netdb.floodfill_enabled"),
 		StrictRouterInfoNetworkValidation:       viper.GetBool("netdb.strict_routerinfo_network_validation"),
+		NetID:                                   viper.GetString("netdb.net_id"),
 		RouterInfoAdmissionPressureThresholdPct: viper.GetInt("netdb.routerinfo_admission_pressure_threshold_pct"),
 	}
 }
@@ -393,19 +414,20 @@ func buildBootstrapConfig(caller string) (*BootstrapConfig, error) {
 	localNetDBPaths := parseLocalNetDBPaths(caller)
 
 	return &BootstrapConfig{
-		LowPeerThreshold:    viper.GetInt("bootstrap.low_peer_threshold"),
-		ReseedTimeout:       viper.GetDuration("bootstrap.reseed_timeout"),
-		MinimumReseedPeers:  viper.GetInt("bootstrap.minimum_reseed_peers"),
-		ReseedRetryInterval: viper.GetDuration("bootstrap.reseed_retry_interval"),
-		BootstrapType:       viper.GetString("bootstrap.bootstrap_type"),
-		ReseedFilePath:      viper.GetString("bootstrap.reseed_file_path"),
-		ReseedServers:       reseedServers,
-		LocalNetDBPaths:     localNetDBPaths,
-		MinReseedServers:    viper.GetInt("bootstrap.min_reseed_servers"),
-		ReseedStrategy:      viper.GetString("bootstrap.reseed_strategy"),
-		PeerCacheEnabled:    viper.GetBool("bootstrap.peer_cache_enabled"),
-		PeerCachePath:       viper.GetString("bootstrap.peer_cache_path"),
-		PeerCacheMaxSize:    viper.GetInt("bootstrap.peer_cache_max_size"),
+		LowPeerThreshold:     viper.GetInt("bootstrap.low_peer_threshold"),
+		EmergencyReseedFloor: viper.GetInt("bootstrap.emergency_reseed_floor"),
+		ReseedTimeout:        viper.GetDuration("bootstrap.reseed_timeout"),
+		MinimumReseedPeers:   viper.GetInt("bootstrap.minimum_reseed_peers"),
+		ReseedRetryInterval:  viper.GetDuration("bootstrap.reseed_retry_interval"),
+		BootstrapType:        viper.GetString("bootstrap.bootstrap_type"),
+		ReseedFilePath:       viper.GetString("bootstrap.reseed_file_path"),
+		ReseedServers:        reseedServers,
+		LocalNetDBPaths:      localNetDBPaths,
+		MinReseedServers:     viper.GetInt("bootstrap.min_reseed_servers"),
+		ReseedStrategy:       viper.GetString("bootstrap.reseed_strategy"),
+		PeerCacheEnabled:     viper.GetBool("bootstrap.peer_cache_enabled"),
+		PeerCachePath:        viper.GetString("bootstrap.peer_cache_path"),
+		PeerCacheMaxSize:     viper.GetInt("bootstrap.peer_cache_max_size"),
 	}, nil
 }
 

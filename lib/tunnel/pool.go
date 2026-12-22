@@ -2,7 +2,9 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_info"
+	"github.com/go-i2p/go-i2p/lib/config"
 	"github.com/go-i2p/go-i2p/lib/tunnel/replycodes"
 	"github.com/go-i2p/go-i2p/lib/util/logutil"
 	"github.com/go-i2p/logger"
@@ -30,6 +33,110 @@ type TunnelState struct {
 	ResponseCount   int              // Number of responses received
 	Responses       []BuildResponse  // Responses from each hop
 	IsInbound       bool             // True if this is an inbound tunnel
+
+	// Layers holds each hop's tunnel layer and IV key plus the tunnel IDs that
+	// hop reads, in tunnel PATH order: index 0 is hop 0 (the gateway) and the
+	// last index is the endpoint. The tunnel creator must apply every hop's
+	// layer to an outbound message, because each hop removes exactly one layer
+	// and forwards the rest; without all of them the endpoint can never decrypt.
+	//
+	// These keys are the ones the builder derived and installed on the build
+	// records (see i2np.TunnelManager.updateLayerKeys), so they are byte-for-byte
+	// the keys each remote hop installs on itself when it accepts the build.
+	// Populating them here is what makes the creator-side gateway path usable at
+	// runtime: before this, the per-hop layer keys were discarded as soon as the
+	// build reply arrived and the pending build was deleted, so nothing in the
+	// process could build a correctly layered tunnel message.
+	Layers []TunnelLayer
+
+	// GatewayHash is the hop-0 router's identity hash, i.e. the peer the
+	// layered TunnelData records must be addressed to. It is the first entry of
+	// Hops, stored separately so callers do not have to index into a slice they
+	// may mutate.
+	GatewayHash common.Hash
+
+	// gatewayMemo caches the creator-side gateway built from Layers so sends do
+	// not rebuild one AES encryptor per hop per message. Guarded by mu.
+	gatewayMemo *Gateway
+}
+
+// CreatorGateway returns the gateway for sending as this tunnel's creator,
+// building it once from the retained layers and caching the result.
+//
+// Returns ErrNoLayerKeys / ErrLayerKeyIncomplete if the build did not retain a
+// complete key set; callers must treat that as "this tunnel cannot carry
+// outbound traffic" rather than falling back to sending unencapsulated data.
+func (t *TunnelState) CreatorGateway() (*Gateway, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.gatewayMemo != nil {
+		return t.gatewayMemo, nil
+	}
+	gw, err := newGatewayFromStateLocked(t)
+	if err != nil {
+		return nil, err
+	}
+	t.gatewayMemo = gw
+	return gw, nil
+}
+
+// TunnelLayer is one hop's encryption layer and the routing identifiers that
+// hop reads, captured by the tunnel creator at build time.
+type TunnelLayer struct {
+	// LayerKey and IVKey are the AES keys this hop uses for its tunnel layer.
+	LayerKey [32]byte
+	IVKey    [32]byte
+
+	// ReceiveTunnel is the tunnel ID this hop looks incoming records up by. For
+	// hop 0 it is the ID written in the clear at the front of every record we
+	// send into the tunnel.
+	ReceiveTunnel TunnelID
+
+	// NextTunnel is the tunnel ID this hop forwards to. For the endpoint hop it
+	// is the reply tunnel rather than a forward target.
+	NextTunnel TunnelID
+}
+
+// LayerCount returns the number of retained hop layers.
+func (t *TunnelState) LayerCount() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.Layers)
+}
+
+// SetLayers records the per-hop layers retained from a build. Replaces any
+// previously retained set.
+func (t *TunnelState) SetLayers(layers []TunnelLayer) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(layers) == 0 {
+		t.Layers = nil
+		return
+	}
+	cp := make([]TunnelLayer, len(layers))
+	copy(cp, layers)
+	t.Layers = cp
+	// New keys mean the cached creator-side gateway is stale.
+	t.gatewayMemo = nil
+}
+
+// GetLayers returns a copy of the retained per-hop layers in path order, or nil
+// if the tunnel's build did not retain them.
+func (t *TunnelState) GetLayers() []TunnelLayer {
+	return t.snapshotLayers()
+}
+
+// snapshotLayers copies the retained layers so callers can build encryptors
+// without holding the state lock or racing a tunnel reset.
+func (t *TunnelState) snapshotLayers() []TunnelLayer {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if len(t.Layers) == 0 {
+		return nil
+	}
+	out := make([]TunnelLayer, len(t.Layers))
+	copy(out, t.Layers)
+	return out
 }
 
 // SetState updates the tunnel build state with proper synchronization.
@@ -85,7 +192,43 @@ const (
 	hardFailureCooldown   = 10 * time.Minute
 	minAdaptiveCooldown   = 30 * time.Second
 	maxAdaptiveCooldown   = 15 * time.Minute
+
+	// softRejectBaseCooldown is the starting penalty for a SOFT build rejection
+	// (reply code 10 probabilistic, 30 bandwidth). Unlike a critical rejection
+	// (code 50) or a transport failure, a soft rejection does not mean the peer
+	// is unusable - it means the peer is momentarily full or load-balancing and
+	// will likely accept us shortly. A flat 10-minute hard cooldown on these
+	// decimates the candidate pool when a cold router is rate-limited network-wide
+	// (L-02), so the base is short and grows exponentially per consecutive soft
+	// rejection from that peer (see softRejectCooldown).
+	softRejectBaseCooldown = 60 * time.Second
+
+	// softRejectStreakCap bounds the exponential exponent. 60s doubled 7 times
+	// (streak 8) already exceeds maxAdaptiveCooldown, so higher streaks add
+	// nothing; capping keeps the multiplier bounded and the math cheap.
+	softRejectStreakCap = 8
+
+	// softRejectStreakDecay is how long a peer may go without another soft
+	// rejection before its backoff streak resets to a fresh start. A peer that
+	// was full an hour ago and has since been quiet should not still be at the
+	// top of its backoff curve.
+	softRejectStreakDecay = 30 * time.Minute
 )
+
+// reasonSoftReject is the failure-reason string for a recoverable build
+// rejection (reply code 10 or 30). It is kept distinct from
+// "tunnel_build_failed_permanent" so the cooldown path can apply exponential
+// backoff instead of the flat hard penalty.
+const reasonSoftReject = "tunnel_build_failed_soft_reject"
+
+// softRejectStreak tracks how many consecutive soft rejections (reply code 10
+// or 30) a peer has issued, and when the most recent one was seen. The count
+// drives an exponential backoff; the timestamp lets the streak decay so a peer
+// that has been quiet since is not penalized as if it were still full.
+type softRejectStreak struct {
+	count int
+	last  time.Time
+}
 
 // BuildResponse represents a response from a tunnel hop.
 // Each hop in the build chain replies with its own success or rejection
@@ -143,6 +286,9 @@ type PoolConfig struct {
 	MaxBuildRetries int
 	// HopCount is the number of hops for tunnels in this pool
 	HopCount int
+	// MaintenanceInterval is how often the pool runs its maintenance cycle
+	// (build/expiry/replacement checks). Zero means poolMaintenanceInterval.
+	MaintenanceInterval time.Duration
 	// IsInbound indicates if this pool manages inbound tunnels
 	IsInbound bool
 	// IsClientPool indicates this pool belongs to an I2CP client session (vs exploratory router pools).
@@ -155,15 +301,55 @@ type PoolConfig struct {
 // values match the I2P spec's recommended tunnel lifetime and hop count.
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
-		MinTunnels:       4,
-		MaxTunnels:       6,
-		TunnelLifetime:   11 * time.Minute,
-		RebuildThreshold: 90 * time.Second,
-		BuildRetryDelay:  2 * time.Second, // FIX #4: Reduced initial delay (exponential backoff will increase)
-		MaxBuildRetries:  3,
-		HopCount:         3,
-		IsInbound:        false,
+		MinTunnels:          defaultPoolMinTunnels,
+		MaxTunnels:          defaultPoolMaxTunnels,
+		TunnelLifetime:      poolTunnelLifetime,
+		RebuildThreshold:    poolRebuildThreshold,
+		BuildRetryDelay:     defaultPoolBuildRetryDelay, // exponential backoff increases this from the first retry
+		MaxBuildRetries:     defaultPoolMaxBuildRetries,
+		HopCount:            defaultPoolHopCount,
+		MaintenanceInterval: poolMaintenanceInterval,
+		IsInbound:           false,
 	}
+}
+
+// PoolConfigFromTunnelDefaults builds a PoolConfig from the operator's tunnel
+// configuration so the documented tunnel.* knobs (min/max_pool_size, length,
+// lifetime, build_retries, replace_before_expiration, maintenance_interval)
+// actually reach the pools that enforce them. Without this, NewTunnelManager
+// built every pool from DefaultPoolConfig() and silently ignored every one of
+// those settings.
+//
+// Each knob falls back to the built-in pool default when the operator left it
+// at zero, so a partially-populated config never disables a bound. Lifetime is
+// mapped with the same headroom DefaultPoolConfig uses (poolTunnelLifetime sits
+// one minute above defaultParticipantLifetime so a tunnel is replaced ahead of
+// the wire expiry, not at the boundary): the pool's internal replacement age is
+// cfg.lifetime + that headroom.
+func PoolConfigFromTunnelDefaults(cfg config.TunnelDefaults) PoolConfig {
+	pc := DefaultPoolConfig()
+	if cfg.MinPoolSize > 0 {
+		pc.MinTunnels = cfg.MinPoolSize
+	}
+	if cfg.MaxPoolSize > 0 {
+		pc.MaxTunnels = cfg.MaxPoolSize
+	}
+	if cfg.TunnelLength > 0 {
+		pc.HopCount = cfg.TunnelLength
+	}
+	if cfg.TunnelLifetime > 0 {
+		pc.TunnelLifetime = cfg.TunnelLifetime + (poolTunnelLifetime - defaultParticipantLifetime)
+	}
+	if cfg.ReplaceBeforeExpiration > 0 {
+		pc.RebuildThreshold = cfg.ReplaceBeforeExpiration
+	}
+	if cfg.BuildRetries > 0 {
+		pc.MaxBuildRetries = cfg.BuildRetries
+	}
+	if cfg.MaintenanceInterval > 0 {
+		pc.MaintenanceInterval = cfg.MaintenanceInterval
+	}
+	return pc
 }
 
 // Pool manages a collection of tunnels with automatic maintenance.
@@ -177,15 +363,15 @@ type Pool struct {
 	peerSelector         PeerSelector
 	tunnelBuilder        BuilderInterface
 	config               PoolConfig
-	clientSessionID      uint16        // Session ID for I2CP client pools; 0 for exploratory pools
-	selectionIndex       atomic.Uint32 // Lock-free round-robin counter
-	lastBuildTime        time.Time     // Track last build attempt for backoff
-	buildFailures        int           // Consecutive build failures
+	clientSessionID      uint16    // Session ID for I2CP client pools; 0 for exploratory pools
+	lastBuildTime        time.Time // Track last build attempt for backoff
+	buildFailures        int       // Consecutive build failures
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	maintWg              sync.WaitGroup                       // Track maintenance goroutine
 	failedPeers          map[common.Hash]time.Time            // FIX #5: Track failed peer connection attempts
 	failedPeerCooldown   map[common.Hash]time.Duration        // Adaptive cooldown per failed peer
+	softRejectStreaks    map[common.Hash]softRejectStreak     // L-02: consecutive soft rejections (code 10/30) per peer, drives exponential backoff
 	failedPeersMu        sync.RWMutex                         // FIX #5: Protect failed peers map
 	peerTracker          PeerTracker                          // Optional peer reputation tracking (netdb integration)
 	cachedActive         atomic.Value                         // []*TunnelState - lock-free cached sorted active tunnels
@@ -195,6 +381,7 @@ type Pool struct {
 	routerHash           common.Hash                          // Our router's identity hash, used as ReplyGateway in build requests
 	startupGate          <-chan struct{}                      // BUG-1: closed when pre-conditions for first build are met
 	replyTunnelProvider  func() (TunnelID, common.Hash, bool) // Returns reply tunnel ID + gateway hash for reply routing (nil = direct delivery)
+	counters             buildCounters                        // Build/penalty counters, atomic; see BuildStats
 }
 
 // SetStartupGate sets a channel that maintenanceLoop waits on before
@@ -263,6 +450,7 @@ func NewTunnelPoolWithConfig(selector PeerSelector, config PoolConfig) *Pool {
 		lastBuildTime:      time.Time{},                     // Zero time
 		failedPeers:        make(map[common.Hash]time.Time), // FIX #5: Track failed connection attempts
 		failedPeerCooldown: make(map[common.Hash]time.Duration),
+		softRejectStreaks:  make(map[common.Hash]softRejectStreak), // L-02: per-peer soft-rejection backoff streaks
 		ctx:                ctx,
 		cancel:             cancel,
 		peerTracker:        nil, // Will be set via SetPeerTracker if NetDB integration is enabled
@@ -423,12 +611,12 @@ func (p *Pool) ResetBuildFailures() {
 func (p *Pool) SetHopCount(hopCount int) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	minHops := 1
+	minHops := minOutboundHops
 	if p.config.IsInbound {
-		minHops = 0
+		minHops = minInboundHops
 	}
-	if hopCount < minHops || hopCount > 8 {
-		return oops.Errorf("hop count must be between %d and 8, got %d", minHops, hopCount)
+	if hopCount < minHops || hopCount > maxHops {
+		return oops.Errorf("hop count must be between %d and %d, got %d", minHops, maxHops, hopCount)
 	}
 	p.config.HopCount = hopCount
 	log.WithFields(logger.Fields{
@@ -577,6 +765,47 @@ func (p *Pool) GetActiveTunnels() []*TunnelState {
 	return active
 }
 
+// activeTunnelHops returns the router hashes of every hop currently committed
+// to a tunnel in this pool, across both ready and still-building tunnels.
+//
+// I2P-010: the spec says a router is "generally not used across two tunnels
+// within a pool". Pool builds previously excluded only recently-failed peers,
+// so a freshly built sibling's hops were invisible to the next build and two
+// tunnels in one pool could share a hop, correlating their traffic for that
+// shared router. Feeding these hashes into ExcludePeers makes each new build
+// avoid hops already in use.
+//
+// Building tunnels are included because the builder registers a tunnel with
+// its hops populated (TunnelState.Hops) before the build reply arrives, so a
+// sibling launched in the same maintenance pass is already visible here. Zero
+// hashes (from hops whose identity could not be extracted) are skipped so they
+// neither pollute the exclusion set nor accidentally exclude a real peer.
+func (p *Pool) activeTunnelHops() []common.Hash {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+
+	seen := make(map[common.Hash]struct{})
+	var hops []common.Hash
+	for _, tunnel := range p.tunnels {
+		// p.tunnels only ever holds tunnels in the building or ready state
+		// (failed/expired tunnels are removed), so iterating it covers exactly
+		// the "ready + in-flight" set the fix targets.
+		tunnel.mu.RLock()
+		for _, h := range tunnel.Hops {
+			if h == (common.Hash{}) {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			hops = append(hops, h)
+		}
+		tunnel.mu.RUnlock()
+	}
+	return hops
+}
+
 // Stop gracefully stops the pool maintenance goroutine.
 // Call this during router shutdown so the pool stops building tunnels and
 // releases its background goroutine.
@@ -680,7 +909,7 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 		return false
 	}
 
-	excludePeers := p.getAndLogFailedPeers()
+	excludeFailed := p.getAndLogFailedPeers()
 
 	var successCount int
 	for i := 0; i < count; i++ {
@@ -688,8 +917,7 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 			return successCount > 0
 		}
 
-		req := p.prepareBuildRequest(excludePeers)
-		tunnelID, err := p.executeBuildWithRetry(&req)
+		tunnelID, req, err := p.buildSiblingTunnel(excludeFailed)
 		if err != nil {
 			continue
 		}
@@ -699,6 +927,87 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 	}
 
 	return successCount > 0
+}
+
+// buildSiblingTunnel builds one tunnel in a pool, avoiding hops already used by
+// the pool's other tunnels (I2P-010).
+//
+// It excludes both recently-failed peers and the hops of every currently
+// committed tunnel (ready or in-flight), so a new sibling does not reuse a peer
+// another tunnel in the same pool already relies on. The active-hop set is
+// recomputed here — once per sibling — because the builder registers each
+// tunnel with its hops before returning, so siblings built earlier in the same
+// maintenance pass are already visible to this one.
+//
+// The exclusion is soft, matching the spec's "generally not used across two
+// tunnels": if excluding active hops starves selection (the pool is large
+// relative to the reachable peer set), the build is retried with only the
+// failed-peer exclusion, allowing hop reuse rather than failing outright.
+//
+// Returns the built tunnel's ID and the request it was built with (for logging),
+// or an error if both the strict and relaxed attempts failed.
+func (p *Pool) buildSiblingTunnel(excludeFailed []common.Hash) (TunnelID, BuildTunnelRequest, error) {
+	activeHops := p.activeTunnelHops()
+
+	// Strict attempt: exclude failed peers AND active sibling hops.
+	req := p.prepareBuildRequest(mergeExclusions(excludeFailed, activeHops))
+	tunnelID, err := p.executeBuildWithRetry(&req)
+	if err == nil {
+		return tunnelID, req, nil
+	}
+
+	// Soft fallback: only the strict attempt starved selection (not enough
+	// candidates once active hops are excluded) is it correct to relax. Any
+	// other failure (gateway unreachable, build refused) is a real problem and
+	// must not be papered over by reusing a hop.
+	if !errors.Is(err, ErrInsufficientPeers) || len(activeHops) == 0 {
+		return 0, req, err
+	}
+
+	p.logSiblingHopFallback(len(activeHops))
+	relaxed := p.prepareBuildRequest(excludeFailed)
+	tunnelID, err = p.executeBuildWithRetry(&relaxed)
+	if err != nil {
+		return 0, relaxed, err
+	}
+	return tunnelID, relaxed, nil
+}
+
+// mergeExclusions concatenates two exclusion lists, dropping duplicates and
+// zero hashes so the combined set neither double-counts a peer nor accidentally
+// excludes on a zero value.
+func mergeExclusions(a, b []common.Hash) []common.Hash {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[common.Hash]struct{}, len(a)+len(b))
+	out := make([]common.Hash, 0, len(a)+len(b))
+	for _, list := range [][]common.Hash{a, b} {
+		for _, h := range list {
+			if h == (common.Hash{}) {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// logSiblingHopFallback records that sibling-hop avoidance had to be relaxed
+// because excluding active hops left too few candidates.
+func (p *Pool) logSiblingHopFallback(activeHopCount int) {
+	log.WithFields(logger.Fields{
+		"at":            "Pool.buildSiblingTunnel",
+		"phase":         "tunnel_build",
+		"reason":        "sibling_hop_avoidance_starved",
+		"excluded_hops": activeHopCount,
+		"is_inbound":    p.config.IsInbound,
+		"impact":        "relaxing sibling-hop exclusion; new tunnel may share a hop",
+	}).Debug("pool too small to avoid sibling hops; allowing hop reuse")
 }
 
 // isContextCancelled checks if the pool context has been cancelled.
@@ -806,6 +1115,7 @@ func (p *Pool) prepareBuildRequest(excludePeers []common.Hash) BuildTunnelReques
 		IsInbound:                 p.config.IsInbound,
 		IsClientTunnel:            p.config.IsClientPool,
 		ClientSessionID:           sessionID,
+		OwnerPool:                 p,
 		UseShortBuild:             true, // Use modern STBM by default
 		ExcludePeers:              progressiveExclude,
 		RequireDirectConnectivity: true,          // FIX: Only select directly-contactable peers
@@ -818,9 +1128,23 @@ func (p *Pool) prepareBuildRequest(excludePeers []common.Hash) BuildTunnelReques
 // executeBuildWithRetry attempts to build a tunnel with progressive peer exclusion on retries.
 // Each retry excludes peers from previous failed attempts to improve diversity.
 // Returns the tunnel ID on success or an error after all retries exhausted.
+//
+// The terminal error names the failure mode, because issue #55 was debuggable
+// only from 290 MB of debug log: "no dialable candidates exist for the selected
+// hop set" (every attempt failed locally, before reaching a peer) and "builds
+// were attempted and refused" (we reached peers and were rejected) are different
+// diagnoses, and collapsing both into `tunnel build failed after 3 retries`
+// hid which one a fix should address. The returned error wraps
+// [ErrNoDialableCandidates] or [ErrBuildsRefused] so callers classify it with
+// errors.Is rather than by reading prose.
 func (p *Pool) executeBuildWithRetry(req *BuildTunnelRequest) (TunnelID, error) {
-	const maxRetries = 3
+	maxRetries := p.maxBuildRetries()
 	var lastBuildPeers []common.Hash
+
+	// Per-loop tally, reported on exhaustion. localFailures counts attempts that
+	// never reached a peer; refused counts attempts that did and were rejected.
+	var localFailures, refused int
+	var lastErr error
 
 	for retry := 0; retry < maxRetries; retry++ {
 		if err := p.checkRetryContext(); err != nil {
@@ -833,8 +1157,18 @@ func (p *Pool) executeBuildWithRetry(req *BuildTunnelRequest) (TunnelID, error) 
 		if builder == nil {
 			return 0, oops.Errorf("tunnel builder not set")
 		}
+
+		p.recordBuildAttempt()
 		result, err := builder.BuildTunnel(*req)
 		if err != nil {
+			lastErr = err
+			if IsGatewayUnreachable(err) {
+				localFailures++
+				p.recordBuildNoDialableCandidate()
+			} else {
+				refused++
+				p.recordBuildRefused()
+			}
 			p.logBuildFailure(err, retry, maxRetries, req)
 			lastBuildPeers = p.extractAndMarkFailedPeersForError(result, err)
 			continue
@@ -845,7 +1179,51 @@ func (p *Pool) executeBuildWithRetry(req *BuildTunnelRequest) (TunnelID, error) 
 		return result.TunnelID, nil
 	}
 
-	return 0, oops.Errorf("tunnel build failed after %d retries", maxRetries)
+	return 0, p.exhaustedBuildError(maxRetries, localFailures, refused, lastErr)
+}
+
+// maxBuildRetries resolves the attempt cap for this pool. The cap was
+// previously a hardcoded constant in executeBuildWithRetry, so
+// PoolConfig.MaxBuildRetries -- which every caller already sets, including the
+// I2CP session pools -- had no effect on the inner retry loop. Requirement 4 of
+// issue #55 asks for a real bound, and a bound nobody can configure is not one.
+// Falls back to the package default when the config leaves it unset.
+func (p *Pool) maxBuildRetries() int {
+	p.mutex.RLock()
+	capped := p.config.MaxBuildRetries
+	p.mutex.RUnlock()
+
+	if capped <= 0 {
+		return defaultPoolMaxBuildRetries
+	}
+	return capped
+}
+
+// exhaustedBuildError builds the terminal error for an exhausted retry loop,
+// distinguishing the two failure modes and carrying the counts that make the
+// failure attributable without a debug-level log.
+func (p *Pool) exhaustedBuildError(maxRetries, localFailures, refused int, lastErr error) error {
+	attempts := fmt.Sprintf("%d attempts, %d could not reach a gateway, %d refused",
+		maxRetries, localFailures, refused)
+
+	if localFailures > 0 && refused == 0 {
+		return oops.Wrapf(
+			fmt.Errorf("%w: %s: %w", ErrNoDialableCandidates, attempts, lastErr),
+			"tunnel build failed after %d retries", maxRetries,
+		)
+	}
+	if refused > 0 && localFailures == 0 {
+		return oops.Wrapf(
+			fmt.Errorf("%w: %s: %w", ErrBuildsRefused, attempts, lastErr),
+			"tunnel build failed after %d retries", maxRetries,
+		)
+	}
+	// Mixed, or nothing classifiable: report the dominant mode but keep both
+	// counts so the mix is still visible.
+	return oops.Wrapf(
+		fmt.Errorf("tunnel build exhausted retries: %s: %w", attempts, lastErr),
+		"tunnel build failed after %d retries", maxRetries,
+	)
 }
 
 // checkRetryContext verifies the pool context is still active before a retry attempt.
@@ -891,10 +1269,21 @@ func (p *Pool) logBuildFailure(err error, retry, maxRetries int, req *BuildTunne
 	}).Warn("failed to build tunnel")
 }
 
-// SelectTunnel selects a tunnel from the pool using round-robin strategy.
-// It returns an active tunnel using lock-free round-robin selection, and
-// returns nil if no active tunnels are available. This is a hot-path
-// function called on every message send, so it avoids taking the pool lock.
+// SelectTunnel selects a tunnel from the pool using cryptographically secure
+// random selection. It returns an active tunnel chosen uniformly at random from
+// the cached active set, and returns nil if no active tunnels are available.
+//
+// Selection must be unpredictable: the I2P tunnel-implementation spec requires
+// random tunnel selection, and i2pd weights its choice randomly. A deterministic
+// scheme (the previous round-robin counter) lets a gateway or other observer
+// predict which tunnel carries the next message and correlate flows across it,
+// weakening anonymity. We draw the index from math/rand/v2's global source, a
+// per-P ChaCha8 CSPRNG: it is unpredictable to an observer while staying
+// lock-free and syscall-free, which matters because this is a hot path called
+// on every message send. (go-i2p/crypto/rand would also be secure but performs
+// an OS getrandom syscall under a global lock per call, which is too costly
+// here.) Uniform selection also avoids the traffic-analysis bias of always
+// preferring the first or last tunnel.
 func (p *Pool) SelectTunnel() *TunnelState {
 	// Lock-free read of cached active tunnels
 	active := p.getActiveTunnels()
@@ -910,10 +1299,10 @@ func (p *Pool) SelectTunnel() *TunnelState {
 		return nil
 	}
 
-	// Lock-free round-robin selection using atomic increment
-	index := p.selectionIndex.Add(1) - 1
-	selected := active[index%uint32(len(active))]
-	return selected
+	// Lock-free CSPRNG selection. UintN never returns >= len(active) and never
+	// panics for n >= 1, which the len check above guarantees.
+	index := rand.UintN(uint(len(active)))
+	return active[index]
 }
 
 // getActiveTunnels returns the cached active tunnel slice with lock-free read.
@@ -1028,6 +1417,10 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 		"hop_count":  hopCount,
 	}).Debug("retrying tunnel build after timeout")
 
+	if err := p.checkRetryContext(); err != nil {
+		return err
+	}
+
 	builder := p.getTunnelBuilder()
 	if builder == nil {
 		return oops.Errorf("tunnel builder not set; cannot retry tunnel build for tunnel %d", tunnelID)
@@ -1036,6 +1429,7 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 	p.mutex.RLock()
 	routerHash := p.routerHash
 	provider := p.replyTunnelProvider
+	sessionID := p.clientSessionID
 	p.mutex.RUnlock()
 
 	replyTunnelID := TunnelID(0)
@@ -1052,6 +1446,8 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 	req := BuildTunnelRequest{
 		IsInbound:                 isInbound,
 		IsClientTunnel:            p.config.IsClientPool,
+		ClientSessionID:           sessionID,
+		OwnerPool:                 p,
 		HopCount:                  hopCount,
 		UseShortBuild:             true, // Modern STBM (type 25); legacy VTB (type 21) is rejected by current peers
 		ExcludePeers:              p.GetFailedPeers(),
@@ -1086,8 +1482,8 @@ func (p *Pool) logRetryFailure(tunnelID TunnelID, isInbound bool, hopCount int, 
 		"is_inbound":  isInbound,
 		"hop_count":   hopCount,
 	}
-	if strings.Contains(err.Error(), "no transports available") {
-		log.WithError(err).WithFields(fields).Warn("tunnel build retry failed (no transports available)")
+	if IsGatewayUnreachable(err) {
+		log.WithError(err).WithFields(fields).Warn("tunnel build retry failed (gateway unreachable)")
 	} else {
 		log.WithError(err).WithFields(fields).Error("failed to retry tunnel build after timeout")
 	}
@@ -1183,28 +1579,18 @@ func (p *Pool) extractAndMarkFailedPeersForError(result *BuildTunnelResult, err 
 	return result.PeerHashes
 }
 
-// isGatewayOnlyfailure reports whether a tunnel build error occurred at the
+// isGatewayOnlyFailure reports whether a tunnel build error occurred at the
 // step of sending the build request to the gateway (first hop) — before any
 // hop-to-hop forwarding could occur. For these failures only the gateway is
 // implicated; the remaining hops never received the build record and must not
 // be penalized.
+//
+// Classification is by sentinel (errors.Is) with a prose fallback; see
+// [IsGatewayUnreachable]. Issue #55: a dial failure says something about our
+// reachability to an address, not about a peer's suitability as a hop, so it
+// must be told apart from a downstream refusal.
 func isGatewayOnlyFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	errText := strings.ToLower(err.Error())
-	return containsAnySubstring(
-		errText,
-		"no transports available",
-		"transport unavailable",
-		"failed to establish outbound session",
-		"failed to get session for gateway",
-		"failed to send build request",
-		"failed to send tunnel build message",
-		"failed to dial",
-		"connection refused",
-		"no route to host",
-	)
+	return IsGatewayUnreachable(err)
 }
 
 // MarkFailedHopsFromReply applies penalties based on per-hop reply codes from a
@@ -1279,6 +1665,16 @@ func classifyReplyCodeToReason(reply []byte) string {
 	if code == replycodes.TunnelBuildReplyTransientOverload {
 		return "tunnel_build_failed_transient"
 	}
+	// L-02: a probabilistic reject (10) or a bandwidth reject (30) is a SOFT
+	// rejection - the peer is momentarily full or load-balancing, not unusable.
+	// Treating these as permanent (a flat 10-minute hard cooldown) decimated the
+	// candidate pool when a cold router was rate-limited network-wide, so they
+	// now draw an exponential backoff that starts short and grows only while the
+	// peer keeps refusing us. A critical reject (50) stays permanent.
+	if code == replycodes.TunnelBuildReplyProbabilisticReject ||
+		code == replycodes.TunnelBuildReplyBandwidth {
+		return reasonSoftReject
+	}
 	return "tunnel_build_failed_permanent"
 }
 
@@ -1294,6 +1690,7 @@ func (p *Pool) MarkPeerFailed(peerHash common.Hash) {
 // If a PeerTracker is configured, the failure is also reported for reputation tracking.
 func (p *Pool) MarkPeerFailedWithReason(peerHash common.Hash, reason string) {
 	cooldown := p.computePeerCooldown(peerHash, reason)
+	p.recordPeerPenalized(reason)
 
 	p.failedPeersMu.Lock()
 	p.failedPeers[peerHash] = time.Now()
@@ -1324,6 +1721,14 @@ func (p *Pool) MarkPeerFailedWithReason(peerHash common.Hash, reason string) {
 }
 
 func (p *Pool) computePeerCooldown(peerHash common.Hash, reason string) time.Duration {
+	// L-02: a soft rejection (reply code 10/30) gets an exponential backoff keyed
+	// to how many consecutive soft rejections this peer has issued, rather than
+	// the flat base the other reasons use. The streak is recorded here because
+	// this is the single point every failure marking flows through.
+	if reason == reasonSoftReject {
+		return p.softRejectCooldown(peerHash)
+	}
+
 	base := baseCooldownForFailureReason(reason)
 
 	p.mutex.RLock()
@@ -1337,10 +1742,10 @@ func (p *Pool) computePeerCooldown(peerHash common.Hash, reason string) time.Dur
 
 	score := scorer.ScorePeer(peerHash)
 	cooldown := base
-	if score >= 0.75 {
-		cooldown = time.Duration(float64(base) * 0.6)
-	} else if score <= 0.25 {
-		cooldown = time.Duration(float64(base) * 1.4)
+	if score >= highPeerScoreThreshold {
+		cooldown = time.Duration(float64(base) * highScoreCooldownFactor)
+	} else if score <= lowPeerScoreThreshold {
+		cooldown = time.Duration(float64(base) * lowScoreCooldownFactor)
 	}
 
 	if cooldown < minAdaptiveCooldown {
@@ -1353,8 +1758,87 @@ func (p *Pool) computePeerCooldown(peerHash common.Hash, reason string) time.Dur
 	return cooldown
 }
 
+// softRejectCooldown records one more consecutive soft rejection from peerHash
+// and returns the resulting exponential backoff: softRejectBaseCooldown doubled
+// once per consecutive rejection, capped at softRejectStreakCap doublings and
+// bounded by the adaptive cooldown floor/ceiling. A peer that has been quiet
+// longer than softRejectStreakDecay starts a fresh streak, so a peer that was
+// full an hour ago is not still held at the top of its backoff curve.
+func (p *Pool) softRejectCooldown(peerHash common.Hash) time.Duration {
+	now := time.Now()
+
+	p.failedPeersMu.Lock()
+	streak := p.softRejectStreaks[peerHash]
+	if streak.count == 0 || now.Sub(streak.last) > softRejectStreakDecay {
+		streak.count = 0
+	}
+	streak.count++
+	streak.last = now
+	p.softRejectStreaks[peerHash] = streak
+	count := streak.count
+	p.failedPeersMu.Unlock()
+
+	exp := count
+	if exp > softRejectStreakCap {
+		exp = softRejectStreakCap
+	}
+	cooldown := softRejectBaseCooldown
+	for i := 1; i < exp; i++ {
+		cooldown *= 2
+	}
+
+	if cooldown < minAdaptiveCooldown {
+		cooldown = minAdaptiveCooldown
+	}
+	if cooldown > maxAdaptiveCooldown {
+		cooldown = maxAdaptiveCooldown
+	}
+
+	log.WithFields(logger.Fields{
+		"at":             "Pool.softRejectCooldown",
+		"phase":          "tunnel_build",
+		"peer_hash":      logutil.HashPrefix(peerHash),
+		"streak":         count,
+		"cooldown":       cooldown,
+		"failure_reason": reasonSoftReject,
+	}).Debug("applying exponential backoff for soft build rejection")
+
+	return cooldown
+}
+
+// ResetSoftRejectStreaks clears the L-02 soft-rejection backoff streak for each
+// peer that just accepted a tunnel build. A peer that accepted is demonstrably
+// not full, so its escalating backoff must not carry over from earlier refusals;
+// without this, a peer that soft-rejected a few times before eventually
+// accepting would stay penalized even after proving healthy.
+func (p *Pool) ResetSoftRejectStreaks(hops []common.Hash) {
+	if len(hops) == 0 {
+		return
+	}
+	p.failedPeersMu.Lock()
+	for _, h := range hops {
+		delete(p.softRejectStreaks, h)
+	}
+	p.failedPeersMu.Unlock()
+}
+
 func baseCooldownForFailureReason(reason string) time.Duration {
 	r := strings.ToLower(reason)
+
+	// A gateway we could not dial says something about our reachability to one
+	// address, not about that peer's suitability as a hop. Blaming it hard
+	// burns a usable peer because of a transient path problem, which is
+	// precisely the non-convergence loop issue #55 reported. Short cooldown,
+	// so the peer is eligible again quickly.
+	if containsAnySubstring(r, "gateway_unreachable") {
+		return localFailureCooldown
+	}
+
+	// A build that reached the gateway and was refused downstream implicates
+	// the hop set, so it draws the full penalty.
+	if containsAnySubstring(r, "build_failed_refused", "tunnel_build_failed_permanent") {
+		return hardFailureCooldown
+	}
 
 	// Transport establishment failures are peer-attributable
 	if containsAnySubstring(
@@ -1398,9 +1882,23 @@ func baseCooldownForFailureReason(reason string) time.Duration {
 	return ambiguousFailureDecay
 }
 
+// classifyTunnelBuildFailureReason maps a build error onto the reason string
+// the pool and the NetDB peer tracker use to pick a penalty and a cooldown.
+//
+// Sentinel-first: a wrapped tunnel.ErrGatewayUnreachable or
+// tunnel.ErrBuildRefused classifies deterministically, and prose matching
+// remains only as the fallback for builders that carry no sentinel. Issue #55
+// required this because the two failure modes must not draw the same penalty.
 func classifyTunnelBuildFailureReason(err error) string {
 	if err == nil {
 		return "tunnel_build_failed"
+	}
+
+	if errors.Is(err, ErrGatewayUnreachable) {
+		return "tunnel_build_failed_gateway_unreachable"
+	}
+	if errors.Is(err, ErrBuildRefused) {
+		return "tunnel_build_failed_refused"
 	}
 
 	errText := strings.ToLower(err.Error())
@@ -1489,14 +1987,27 @@ func (p *Pool) CleanupFailedPeers() {
 		}
 	}
 
-	if len(cleaned) > 0 {
+	// L-02: evict soft-rejection backoff streaks that have decayed (no rejection
+	// for softRejectStreakDecay). A peer that has been quiet is no longer
+	// considered full, so its escalating backoff must not linger indefinitely.
+	var streaksCleaned int
+	for hash, streak := range p.softRejectStreaks {
+		if now.Sub(streak.last) > softRejectStreakDecay {
+			delete(p.softRejectStreaks, hash)
+			streaksCleaned++
+		}
+	}
+
+	if len(cleaned) > 0 || streaksCleaned > 0 {
 		log.WithFields(logger.Fields{
-			"at":            "Pool.CleanupFailedPeers",
-			"phase":         "tunnel_build",
-			"cleaned_count": len(cleaned),
-			"remaining":     len(p.failedPeers),
-			"cooldown":      "adaptive",
-		}).Debug("cleaned up expired failed peer entries")
+			"at":                "Pool.CleanupFailedPeers",
+			"phase":             "tunnel_build",
+			"cleaned_count":     len(cleaned),
+			"remaining":         len(p.failedPeers),
+			"streaks_cleaned":   streaksCleaned,
+			"streaks_remaining": len(p.softRejectStreaks),
+			"cooldown":          "adaptive",
+		}).Debug("cleaned up expired failed peer entries and soft-reject streaks")
 	}
 }
 

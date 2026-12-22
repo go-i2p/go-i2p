@@ -11,7 +11,9 @@
 package i2cp
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -147,11 +149,15 @@ const (
 	MessageStatusNoLeaseSet uint8 = 21
 )
 
-// Protocol limits as per I2CP specification
+// Protocol limits. Not every constant here is spec-mandated; each one states
+// its own source. See the "Read timeouts" section of this package's README for
+// which knob bounds the idle gap between messages and which bounds the bytes of
+// one message.
 const (
 	// MaxPayloadSize is the maximum size for I2CP message payloads.
 	// i2pd authoritative behavior limits I2CP message payloads to 65535 bytes
-	// (I2CP_MAX_MESSAGE_LENGTH in i2pd/libi2pd_client/I2CP.h).
+	// (I2CP_MAX_MESSAGE_LENGTH in i2pd/libi2pd_client/I2CP.h). This is an
+	// interop limit taken from i2pd, not a value stated by the I2CP spec.
 	MaxPayloadSize = 65535
 
 	// MaxMessageSize is the maximum total I2CP message size including header.
@@ -162,11 +168,30 @@ const (
 	// Payloads exceeding this threshold trigger warning logs.
 	DefaultPayloadSize = 8192 // 8 KB
 
-	// MessageReadTimeout is the maximum time allowed to read a complete message.
-	// This prevents slow-send attacks where attackers claim large payloads
-	// but drip-feed data slowly to exhaust connection resources.
+	// MessageReadTimeout is the maximum time allowed to read the bytes of a
+	// single I2CP message once its header has been read. This prevents
+	// slow-send attacks where attackers claim large payloads but drip-feed
+	// data slowly to exhaust connection resources.
+	//
+	// This is a local default, not a spec-mandated value: the I2CP spec fixes
+	// the header framing (length(4) + type(1)) but prescribes no read
+	// deadline. See the "Read timeouts" section of this package's
+	// documentation.
+	//
+	// This bounds only the per-message byte read (header + payload), not the
+	// idle gap between messages. The idle gap is bounded separately by
+	// ServerConfig.ReadTimeout (see readClientMessage). A timeout while
+	// waiting for a header is not an error — the connection stays open and
+	// the deadline is re-armed. A timeout during body/flag/payload
+	// continuation IS fatal.
 	MessageReadTimeout = 30 // seconds
 )
+
+// errIdleTimeout is returned when the idle gap between messages exceeds the
+// configured ReadTimeout. It is not a terminal error: the caller re-arms the
+// deadline and continues reading rather than closing the connection.
+// Distinguish from slow-send timeouts using errors.Is — never string comparison.
+var errIdleTimeout = errors.New("i2cp idle read timeout")
 
 // Message represents a generic I2CP message.
 // Wire format per I2CP spec: length(4) + type(1) + payload(variable)
@@ -194,19 +219,19 @@ func (m *Message) MarshalBinary() ([]byte, error) {
 
 	// Per I2CP spec: wire format is length(4) + type(1) + payload
 	// Session ID is NOT in the wire format - it's handled at the message layer
-	totalLen := 5 + payloadLen
+	totalLen := messageHeaderSize + payloadLen
 
 	result := make([]byte, totalLen)
 
 	// Payload length (4 bytes, big endian)
-	binary.BigEndian.PutUint32(result[0:4], uint32(payloadLen))
+	binary.BigEndian.PutUint32(result[0:messageLengthFieldSize], uint32(payloadLen))
 
 	// Type (1 byte)
-	result[4] = m.Type
+	result[messageLengthFieldSize] = m.Type
 
 	// Payload
 	if payloadLen > 0 {
-		copy(result[5:], m.Payload)
+		copy(result[messageHeaderSize:], m.Payload)
 	}
 
 	return result, nil
@@ -221,7 +246,7 @@ func (m *Message) UnmarshalBinary(data []byte) error {
 	}
 
 	// Parse type (1 byte)
-	m.Type = data[4]
+	m.Type = data[messageLengthFieldSize]
 
 	// Session ID is NOT in wire format - it must be set by the caller from context
 	m.SessionID = 0
@@ -229,7 +254,7 @@ func (m *Message) UnmarshalBinary(data []byte) error {
 	// Extract payload
 	if payloadLen > 0 {
 		m.Payload = make([]byte, payloadLen)
-		copy(m.Payload, data[5:5+payloadLen])
+		copy(m.Payload, data[messageHeaderSize:messageHeaderSize+payloadLen])
 	} else {
 		m.Payload = []byte{}
 	}
@@ -242,16 +267,16 @@ func (m *Message) UnmarshalBinary(data []byte) error {
 // (unbounded allocation), and truncated buffers, using 64-bit arithmetic to avoid
 // uint32 wraparound on the total-length check.
 func validateUnmarshalHeader(data []byte) (uint32, error) {
-	if len(data) < 5 {
-		return 0, oops.Errorf("i2cp message too short: need at least 5 bytes for header, got %d", len(data))
+	if len(data) < messageHeaderSize {
+		return 0, oops.Errorf("i2cp message too short: need at least %d bytes for header, got %d", messageHeaderSize, len(data))
 	}
 
-	payloadLen := binary.BigEndian.Uint32(data[0:4])
+	payloadLen := binary.BigEndian.Uint32(data[0:messageLengthFieldSize])
 	if err := validatePayloadSize(payloadLen); err != nil {
 		return 0, err
 	}
 
-	expectedTotal := uint64(payloadLen) + 5
+	expectedTotal := uint64(payloadLen) + messageHeaderSize
 	if uint64(len(data)) < expectedTotal {
 		return 0, oops.Errorf("i2cp message truncated: expected %d bytes, got %d", expectedTotal, len(data))
 	}
@@ -260,16 +285,31 @@ func validateUnmarshalHeader(data []byte) (uint32, error) {
 }
 
 // ReadMessage reads a complete I2CP message from a reader.
-// The read deadline is applied only to the payload read, not the header read,
-// to avoid treating idle time between messages as a timeout.
-// The idle timeout (time between messages) is controlled by the caller via
-// ServerConfig.ReadTimeout, while MessageReadTimeout bounds the payload read.
-func ReadMessage(r io.Reader, payloadReadTimeout time.Duration) (*Message, error) {
+//
+// Deadline semantics:
+//   - The header read is NOT deadline-bounded: the idle gap between messages
+//     is controlled by the caller via ServerConfig.ReadTimeout (applied in
+//     readClientMessage). A timeout while waiting for a header is not an
+//     error — the caller re-arms and continues.
+//   - Once the header has been read, a per-message deadline of
+//     payloadReadTimeout bounds the payload read. It is refreshed on each
+//     body read so a client drip-feeding bytes is still cut off (the stated
+//     anti-slow-send purpose), while the gap between messages is not bounded
+//     by it.
+//   - ctx, when non-nil, cancels a blocked header read so shutdown does not
+//     have to wait out a deadline.
+//
+// A timeout while waiting for a header is NOT an error: re-arm and continue,
+// do not close the connection, do not log at warn level per occurrence. A
+// timeout during body/flag/payload continuation IS fatal.
+func ReadMessage(ctx context.Context, r io.Reader, payloadReadTimeout time.Duration) (*Message, error) {
 	connInfo := identifyConnection(r)
 
-	// Read header WITHOUT deadline - this bounds the idle gap between messages
-	// The caller (readClientMessage) sets the idle timeout via ServerConfig.ReadTimeout
-	header, err := readMessageHeader(r)
+	// Read header WITHOUT per-message deadline - this bounds the idle gap
+	// between messages. The caller (readClientMessage) sets the idle timeout
+	// via ServerConfig.ReadTimeout. ctx cancellation aborts a blocked header
+	// read so shutdown does not wait out a deadline.
+	header, err := readMessageHeaderWithContext(ctx, r)
 	if err != nil {
 		logHeaderReadFailure(connInfo, err)
 		return nil, err
@@ -284,12 +324,9 @@ func ReadMessage(r io.Reader, payloadReadTimeout time.Duration) (*Message, error
 
 	logLargePayload(payloadLen, msgType, sessionID)
 
-	// NOW set deadline for payload read only
-	if payloadReadTimeout > 0 {
-		setPayloadReadDeadline(r, payloadReadTimeout)
-	}
-
-	payload, err := readMessagePayload(r, payloadLen)
+	// Set per-message deadline for payload read only, refreshing on each
+	// body read so a drip-feeding client is still cut off.
+	payload, err := readMessagePayload(r, payloadLen, payloadReadTimeout)
 	if err != nil {
 		logPayloadReadFailure(connInfo, msgType, sessionID, payloadLen, err)
 		return nil, err
@@ -312,20 +349,61 @@ func ReadMessage(r io.Reader, payloadReadTimeout time.Duration) (*Message, error
 	}, nil
 }
 
-// setPayloadReadDeadline sets a read deadline on the connection for payload reads only.
-// This prevents slow-send attacks where attackers claim large payloads
-// but drip-feed data slowly to exhaust connection resources.
-func setPayloadReadDeadline(r io.Reader, timeout time.Duration) {
-	conn, ok := r.(net.Conn)
-	if !ok {
-		return
+// readMessageHeaderWithContext reads the I2CP message header from the reader.
+// Per I2CP spec: header is length(4) + type(1) = 5 bytes total.
+//
+// The header read is NOT deadline-bounded by MessageReadTimeout: the idle gap
+// between messages is controlled separately by ServerConfig.ReadTimeout. ctx
+// cancellation aborts a blocked header read so shutdown does not wait out a
+// deadline. A timeout while waiting for a header is not an error — the caller
+// re-arms and continues.
+func readMessageHeaderWithContext(ctx context.Context, r io.Reader) ([]byte, error) {
+	header := make([]byte, messageHeaderSize)
+
+	// If ctx is already cancelled, fail fast without blocking.
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return nil, oops.Errorf("failed to read I2CP header: %w", ctx.Err())
+		default:
+		}
 	}
 
-	deadline := time.Now().Add(timeout)
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		// Log but don't fail - deadline setting is defensive, not critical
-		log.WithError(err).Debug("failed_to_set_payload_read_deadline")
+	// Watch ctx in a goroutine that sets a past read deadline to unblock a
+	// blocked header read when shutdown cancels the context. The goroutine
+	// exits as soon as the read completes (done channel closes), so it does
+	// not leak during normal operation.
+	done := make(chan struct{})
+	var readErr error
+	var n int
+
+	go func() {
+		n, readErr = io.ReadFull(r, header)
+		close(done)
+	}()
+
+	if ctx != nil {
+		select {
+		case <-done:
+			// Read completed before ctx cancellation.
+		case <-ctx.Done():
+			// Unblock the blocked read by setting a past deadline.
+			if conn, ok := r.(net.Conn); ok {
+				_ = conn.SetReadDeadline(time.Now())
+			}
+			<-done // wait for the read goroutine to observe the deadline and exit
+		}
+	} else {
+		<-done
 	}
+
+	if readErr != nil {
+		return nil, oops.Errorf("failed to read I2CP header: %w", readErr)
+	}
+	if n != messageHeaderSize {
+		return nil, oops.Errorf("i2cp message too short: need at least %d bytes for header, got %d", messageHeaderSize, n)
+	}
+	return header, nil
 }
 
 // identifyConnection returns a human-readable identifier for the reader's remote address.
@@ -404,40 +482,33 @@ func extractSessionIDFromPayload(msgType uint8, payload []byte) uint16 {
 		MessageTypeSendMessageExpires,
 		MessageTypeBlindingInfo,
 		MessageTypeHostLookup:
-		if len(payload) >= 2 {
-			return binary.BigEndian.Uint16(payload[0:2])
+		if len(payload) >= sessionIDFieldSize {
+			return binary.BigEndian.Uint16(payload[0:sessionIDFieldSize])
 		}
 	}
 	// Messages without SessionID in payload (e.g., CreateSession, GetDate)
 	return 0
 }
 
-// readMessageHeader reads the I2CP message header from the reader.
-// Per I2CP spec: header is length(4) + type(1) = 5 bytes total.
-func readMessageHeader(r io.Reader) ([]byte, error) {
-	header := make([]byte, 5)
-	if _, err := io.ReadFull(r, header); err != nil {
-		return nil, oops.Errorf("failed to read I2CP header: %w", err)
-	}
-	return header, nil
-}
-
 // parseMessageHeader extracts the payload length and message type from the header bytes.
 // Per I2CP spec: header is length(4) + type(1). Session ID is NOT in the header.
 func parseMessageHeader(header []byte) (msgType uint8, sessionID uint16, payloadLen uint32) {
 	// Correct I2CP wire format: length(4 bytes big-endian) + type(1 byte)
-	payloadLen = binary.BigEndian.Uint32(header[0:4])
-	msgType = header[4]
+	payloadLen = binary.BigEndian.Uint32(header[0:messageLengthFieldSize])
+	msgType = header[messageLengthFieldSize]
 	sessionID = 0 // Session ID is NOT in the header
 
 	// i2psnark compatibility: Log message type and category at debug level.
 	// Excludes exact payloadLen and header hex to avoid traffic-correlation fingerprints
 	// in debug logs. See anonymity-safe-logging policy.
+	//
+	// Two categories only: MaxPayloadSize is the spec ceiling, so a payload above
+	// it is oversized and one at or below it is within the protocol. The previous
+	// "large" tier tested `payloadLen > 65535 && payloadLen <= MaxPayloadSize`,
+	// which is empty because MaxPayloadSize is 65535.
 	sizeCategory := "small"
-	if payloadLen > DefaultPayloadSize && payloadLen <= 65535 {
+	if payloadLen > DefaultPayloadSize && payloadLen <= MaxPayloadSize {
 		sizeCategory = "medium"
-	} else if payloadLen > 65535 && payloadLen <= MaxPayloadSize {
-		sizeCategory = "large"
 	} else if payloadLen > MaxPayloadSize {
 		sizeCategory = "oversized"
 	}
@@ -481,7 +552,11 @@ func logLargePayload(payloadLen uint32, msgType uint8, sessionID uint16) {
 
 // readMessagePayload reads the message payload from the reader based on the specified length.
 // Defense-in-depth: Validates payload size before allocation to prevent memory exhaustion attacks.
-func readMessagePayload(r io.Reader, payloadLen uint32) ([]byte, error) {
+//
+// The per-message deadline is refreshed on each body read so a client
+// drip-feeding bytes is still cut off (the stated anti-slow-send purpose),
+// while the gap between messages is not bounded by it.
+func readMessagePayload(r io.Reader, payloadLen uint32, payloadReadTimeout time.Duration) ([]byte, error) {
 	// Validate payload size before allocation (defense-in-depth)
 	// Even though caller should validate, we check here to prevent misuse
 	if err := validatePayloadSize(payloadLen); err != nil {
@@ -491,11 +566,38 @@ func readMessagePayload(r io.Reader, payloadLen uint32) ([]byte, error) {
 	// Safe to allocate after validation
 	payload := make([]byte, payloadLen)
 	if payloadLen > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
+		if err := readFullWithDeadlineRefresh(r, payload, payloadReadTimeout); err != nil {
 			return nil, oops.Errorf("failed to read I2CP payload: %w", err)
 		}
 	}
 	return payload, nil
+}
+
+// readFullWithDeadlineRefresh reads exactly len(buf) bytes from r, refreshing
+// the read deadline on each underlying read so a drip-feeding client is still
+// cut off by the per-message deadline. Returns io.ErrUnexpectedEOF or the
+// underlying read error if the stream ends early or errors.
+func readFullWithDeadlineRefresh(r io.Reader, buf []byte, payloadReadTimeout time.Duration) error {
+	conn, hasDeadline := r.(net.Conn)
+	total := 0
+	for total < len(buf) {
+		if hasDeadline && payloadReadTimeout > 0 {
+			// Refresh the per-message deadline on each body read so a
+			// drip-feeding client is still cut off.
+			if err := conn.SetReadDeadline(time.Now().Add(payloadReadTimeout)); err != nil {
+				log.WithError(err).Debug("failed_to_refresh_payload_read_deadline")
+			}
+		}
+		n, err := r.Read(buf[total:])
+		total += n
+		if err != nil {
+			if err == io.EOF && total < len(buf) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // WriteMessage writes a complete I2CP message to a writer

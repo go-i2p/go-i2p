@@ -237,11 +237,59 @@ func ConvertToRouterAddress(transport *SSU2Transport) (*router_address.RouterAdd
 	}
 
 	host = resolvePublishedHost(host, transport)
+
+	// Operator override: when router.external_address is set to a valid IP,
+	// advertise it verbatim (with the bound port unless the override carries
+	// its own port) and publish host=/port= regardless of the bound
+	// interface's routability, bypassing the introducer-only branch.
+	var override string
+	if cfg := transport.config.Load(); cfg != nil {
+		override = cfg.ExternalAddress
+	}
+	host, portStr, forced := applyExternalOverride(override, host, portStr)
+
 	introducers := transport.GetIntroducers()
-	options := buildSSU2Options(host, portStr, transport, introducers)
+	options := buildSSU2Options(host, portStr, transport, introducers, forced)
 	cost := calculateSSU2AddressCost(options)
 
 	return createSSU2RouterAddress(cost, options)
+}
+
+// applyExternalOverride applies the operator's router.external_address override.
+// When override is a valid IP literal (optionally host:port), it replaces host
+// (and port, when the override carries one) and returns forced=true so the
+// caller publishes host=/port= even though the bound interface is not publicly
+// routable. An empty or invalid override leaves host/port untouched and returns
+// forced=false, preserving auto-detection. Mirrors ntcp2.applyExternalOverride.
+func applyExternalOverride(override, host, port string) (string, string, bool) {
+	if override == "" {
+		return host, port, false
+	}
+	oh, op, ok := parseExternalOverride(override)
+	if !ok {
+		log.WithField("external_address", override).
+			Warn("router.external_address is not a valid IP or host:port; ignoring override")
+		return host, port, false
+	}
+	if op != "" {
+		port = op
+	}
+	return oh, port, true
+}
+
+// parseExternalOverride parses an operator external-address override into a host
+// IP literal and an optional port. Accepts "ip" or "ip:port" (bracketed IPv6
+// "[ip]:port" too). Returns ok=false when the host component is not a valid IP.
+func parseExternalOverride(override string) (host, port string, ok bool) {
+	h := override
+	if h2, p, err := net.SplitHostPort(override); err == nil {
+		h, port = h2, p
+	}
+	ip := net.ParseIP(strings.TrimSpace(h))
+	if ip == nil {
+		return "", "", false
+	}
+	return ip.String(), port, true
 }
 
 // validateAndExtractAddress validates the transport and extracts host/port from its address.
@@ -262,14 +310,14 @@ func validateAndExtractAddress(transport *SSU2Transport) (host, portStr string, 
 // Returns 8 for published/introducer-reachable addresses, 15 for caps-only unpublished.
 func calculateSSU2AddressCost(options map[string]string) uint8 {
 	if _, hasHost := options["host"]; hasHost {
-		return 8
+		return costSSU2Published
 	}
 	if caps, hasCaps := options["caps"]; hasCaps && strings.Contains(caps, "B") {
 		// Introducer-reachable: peers can reach us via the listed
 		// introducers, so this is "directly reachable" in cost terms.
-		return 8
+		return costSSU2Published
 	}
-	return 15
+	return costSSU2NonPublished
 }
 
 // createSSU2RouterAddress creates a RouterAddress with the given cost and options.
@@ -302,11 +350,11 @@ func createSSU2RouterAddress(cost uint8, options map[string]string) (*router_add
 // introducer hints here satisfies the MUST without making us harder to reach.
 // Dropping host/port instead would have been the literal alternative and would
 // have cost a directly-reachable router its inbound connectivity.
-func buildSSU2Options(host, portStr string, transport *SSU2Transport, introducers []*ssu2noise.RegisteredIntroducer) map[string]string {
-	if !isPublicHost(host) && hasUsableIntroducer(introducers) {
+func buildSSU2Options(host, portStr string, transport *SSU2Transport, introducers []*ssu2noise.RegisteredIntroducer, forced bool) map[string]string {
+	if !forced && !isPublicHost(host) && hasUsableIntroducer(introducers) {
 		familyCaps := ssu2AddressFamilyCaps(host)
 		options := map[string]string{
-			router_address.PROTOCOL_VERSION_OPTION_KEY: "2",
+			router_address.PROTOCOL_VERSION_OPTION_KEY: ssu2VersionString,
 			router_address.CAPS_OPTION_KEY:             familyCaps + "B",
 		}
 		addStaticKeyOption(options, transport)
@@ -314,14 +362,14 @@ func buildSSU2Options(host, portStr string, transport *SSU2Transport, introducer
 		addIntroducerOptions(options, introducers)
 		return options
 	}
-	if !isPublicHost(host) {
+	if !forced && !isPublicHost(host) {
 		// Hidden / firewalled with no introducer: publish caps-only so the
 		// RouterInfo is still spec-conformant (no private hosts leaked) while
 		// still advertising SSU2 capability. Peers cannot dial us directly,
 		// which is correct: outbound sessions we initiated remain usable for
 		// reply traffic (build replies, etc.).
 		options := map[string]string{
-			router_address.PROTOCOL_VERSION_OPTION_KEY: "2",
+			router_address.PROTOCOL_VERSION_OPTION_KEY: ssu2VersionString,
 			router_address.CAPS_OPTION_KEY:             ssu2AddressFamilyCaps(host),
 		}
 		addStaticKeyOption(options, transport)
@@ -354,7 +402,7 @@ func hasUsableIntroducer(introducers []*ssu2noise.RegisteredIntroducer) bool {
 		if len(intro.RouterHash) == 0 || intro.RelayTag == 0 || intro.AddedAt.IsZero() {
 			continue
 		}
-		if intro.AddedAt.Add(4 * time.Hour).After(now) {
+		if intro.AddedAt.Add(introducerLifetime).After(now) {
 			return true
 		}
 	}
@@ -415,7 +463,7 @@ func splitNATHostPort(addr string) (host, port string, err error) {
 		return host, port, err
 	}
 	// Detect unbracketed IPv6: more than one colon means IPv6, not IPv4.
-	if strings.Count(addr, ":") < 2 {
+	if strings.Count(addr, ":") < minIPv6Colons {
 		return "", "", oops.Wrapf(err, "failed to parse NATAddr external address %q", addr)
 	}
 	lastColon := strings.LastIndex(addr, ":")
@@ -516,7 +564,7 @@ func buildBaseSSU2Options(host, port string) map[string]string {
 	return map[string]string{
 		router_address.HOST_OPTION_KEY:             host,
 		router_address.PORT_OPTION_KEY:             port,
-		router_address.PROTOCOL_VERSION_OPTION_KEY: "2",
+		router_address.PROTOCOL_VERSION_OPTION_KEY: ssu2VersionString,
 	}
 }
 
@@ -524,7 +572,7 @@ func buildBaseSSU2Options(host, port string) map[string]string {
 // The intro key is required by remote routers to obfuscate SSU2 packet headers.
 func addIntroKeyOption(options map[string]string, transport *SSU2Transport) {
 	ik := transport.GetIntroKey()
-	if len(ik) == 32 {
+	if len(ik) == introKeySize {
 		options[router_address.INITIALIZATION_VECTOR_OPTION_KEY] = encodeBase64(ik)
 	}
 }
@@ -536,7 +584,7 @@ func addIntroKeyOption(options map[string]string, transport *SSU2Transport) {
 func addStaticKeyOption(options map[string]string, transport *SSU2Transport) {
 	// Atomic config snapshot
 	cfg := transport.config.Load()
-	if cfg != nil && cfg.SSU2Config != nil && len(cfg.SSU2Config.StaticKey) == 32 {
+	if cfg != nil && cfg.SSU2Config != nil && len(cfg.SSU2Config.StaticKey) == staticKeySize {
 		pub, err := curve25519.X25519(cfg.SSU2Config.StaticKey, curve25519.Basepoint)
 		if err != nil {
 			return
@@ -568,7 +616,7 @@ func addSingleIntroducerOptions(options map[string]string, intro *ssu2noise.Regi
 		options[router_address.INTRODUCER_TAG_PREFIX+prefix] = fmt.Sprintf("%d", intro.RelayTag)
 	}
 	if !intro.AddedAt.IsZero() {
-		expTime := intro.AddedAt.Add(4 * time.Hour).Unix()
+		expTime := intro.AddedAt.Add(introducerLifetime).Unix()
 		options[router_address.INTRODUCER_EXPIRATION_PREFIX+prefix] = fmt.Sprintf("%d", expTime)
 	}
 }
@@ -616,7 +664,7 @@ func parseIntroducerHash(addr *router_address.RouterAddress, slot int) (data.Has
 		return data.Hash{}, false
 	}
 	hashBytes, err := i2pbase64.DecodeString(hashStr)
-	if err != nil || len(hashBytes) != 32 {
+	if err != nil || len(hashBytes) != routerHashSize {
 		return data.Hash{}, false
 	}
 	var h data.Hash

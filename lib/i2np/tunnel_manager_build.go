@@ -113,7 +113,7 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 
 	peerHashes := tm.extractPeerHashes(result)
 	tunnelState := tm.createTunnelStateFromResult(result)
-	pool := tm.getPoolForTunnel(req.IsInbound)
+	pool := tm.resolvePool(req.OwnerPool, req.IsInbound)
 	pool.AddTunnel(tunnelState)
 	tm.trackPendingBuild(result, messageID, req)
 
@@ -126,9 +126,15 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 	// (up to 30s) plus the outbound NTCP2/SSU2 dial and Noise handshake.
 	err = tm.sendBuildMessage(result, messageID)
 	if err != nil {
-		tm.cleanupFailedBuild(result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(pool, result, messageID)
 		return nil, 0, peerHashes, oops.Wrapf(err, "failed to send build request")
 	}
+
+	// sendBuildMessage is where STBM derives the per-hop layer/IV keys and
+	// installs them on result.Records. Capture them onto the pool state now,
+	// while they still exist, so creator-side sends can layer a tunnel message
+	// after the build reply arrives and the pending build entry is deleted.
+	tm.retainLayerKeys(tunnelState, result)
 
 	// W-1 fix: Register inbound exploratory tunnel endpoint at build-request time
 	// so that the build reply (which arrives immediately after send) can be routed
@@ -142,7 +148,7 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 	// again as a fallback (e.g., if the registration service was not yet ready).
 	// Duplicate registrations are caught and silently ignored as expected failures.
 	if req.IsInbound && !req.IsClientTunnel && tm.inboundHandler != nil {
-		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.TunnelID); err != nil {
+		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.EndpointTunnelID, recordLayers(result.Records)); err != nil {
 			log.WithError(err).WithFields(logger.Fields{
 				"at":        "prepareAndSendBuild",
 				"tunnel_id": result.TunnelID,
@@ -172,7 +178,8 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 	// sendBuildMessage step above. Without this, the pre-send delay is subtracted
 	// from the reply window and the pool can expire the tunnel while its build
 	// reply is still legitimately in flight.
-	if pool := tm.getPoolForTunnel(req.IsInbound); pool != nil {
+	pool := tm.resolvePool(req.OwnerPool, req.IsInbound)
+	if pool != nil {
 		pool.ReanchorBuildStart(result.TunnelID)
 	}
 	time.AfterFunc(90*time.Second+buildExpireGrace, func() {
@@ -188,8 +195,14 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 		req.IsInbound,
 		len(result.Hops),
 	); regErr != nil {
-		tm.cleanupFailedBuild(result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(pool, result, messageID)
 		return oops.Wrapf(regErr, "failed to register pending build")
+	}
+
+	if req.OwnerPool != nil {
+		if setErr := tm.replyProcessor.SetPendingBuildRetry(result.TunnelID, req.OwnerPool.RetryTunnelBuild); setErr != nil {
+			log.WithError(setErr).WithField("tunnel_id", result.TunnelID).Warn("Failed to set build retry target")
+		}
 	}
 
 	// Store Noise transcript hashes for STBM reply AEAD decryption.
@@ -221,7 +234,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 	if req.IsInbound && tm.inboundHandler != nil {
 		if req.IsClientTunnel {
 			// Client tunnel: register with session context for I2CP message delivery
-			if err := tm.inboundHandler.RegisterClientTunnel(result.TunnelID, req.ClientSessionID); err != nil {
+			if err := tm.inboundHandler.RegisterClientTunnel(result.EndpointTunnelID, req.ClientSessionID, recordLayers(result.Records)); err != nil {
 				log.WithError(err).WithFields(logger.Fields{
 					"at":         "finalizePendingBuild",
 					"tunnel_id":  result.TunnelID,
@@ -232,7 +245,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 			// Exploratory tunnel: fallback registration (primary registration was in prepareAndSendBuild).
 			// If already registered, this silently fails with "tunnel already registered" —
 			// that's OK and expected if the early registration succeeded.
-			if err := tm.inboundHandler.RegisterExploratoryTunnel(result.TunnelID); err != nil {
+			if err := tm.inboundHandler.RegisterExploratoryTunnel(result.EndpointTunnelID, recordLayers(result.Records)); err != nil {
 				// Log at Debug level for expected "already registered" errors,
 				// Warn level for unexpected errors
 				errorMsg := err.Error()
@@ -256,7 +269,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 }
 
 // buildZeroHopInbound registers a zero-hop inbound tunnel directly into the
-// inbound pool as Active. No peer is selected, no STBM is emitted, and no
+// requesting inbound pool as Active. No peer is selected, no STBM is emitted, and no
 // pending build is tracked: we are simultaneously the inbound gateway and
 // inbound endpoint, so the tunnel is operational the moment its ID is
 // allocated. Returns the tunnel ID and a nil peer-hash slice.
@@ -278,7 +291,7 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 		Responses:       nil,
 		IsInbound:       true,
 	}
-	tm.inboundPool.AddTunnel(state)
+	tm.resolvePool(req.OwnerPool, true).AddTunnel(state)
 	log.WithFields(logger.Fields{
 		"at":               "BuildTunnelFromRequest",
 		"tunnel_id":        result.TunnelID,
@@ -287,6 +300,11 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 		"is_client_tunnel": req.IsClientTunnel,
 		"reason":           "zero-hop inbound tunnel registered as active without build message",
 	}).Info("Zero-hop inbound tunnel built")
+
+	if req.IsClientTunnel {
+		tm.registerZeroHopClientEndpoint(result.TunnelID, req.ClientSessionID)
+		return result.TunnelID, nil, nil
+	}
 
 	// After creating a zero-hop inbound tunnel (which can serve as a reply tunnel),
 	// immediately trigger outbound tunnel maintenance so that outbound tunnels can be built
@@ -302,8 +320,8 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 
 	// W-1 fix: Also register exploratory zero-hop inbound tunnels as
 	// control-plane endpoints so they can receive messages via TunnelData.
-	if !req.IsClientTunnel && tm.inboundHandler != nil {
-		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.TunnelID); err != nil {
+	if tm.inboundHandler != nil {
+		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.EndpointTunnelID, recordLayers(result.Records)); err != nil {
 			log.WithError(err).WithFields(logger.Fields{
 				"at":        "buildZeroHopInbound",
 				"tunnel_id": result.TunnelID,
@@ -312,6 +330,19 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 	}
 
 	return result.TunnelID, nil, nil
+}
+
+func (tm *TunnelManager) registerZeroHopClientEndpoint(tunnelID tunnel.TunnelID, sessionID uint16) {
+	if tm.inboundHandler == nil {
+		return
+	}
+	if err := tm.inboundHandler.RegisterClientTunnel(tunnelID, sessionID, nil); err != nil {
+		log.WithError(err).WithFields(logger.Fields{
+			"at":         "registerZeroHopClientEndpoint",
+			"tunnel_id":  tunnelID,
+			"session_id": sessionID,
+		}).Warn("failed to register zero-hop client tunnel endpoint")
+	}
 }
 
 // createBuildRequestAndID validates prerequisites and creates the build request with message ID
@@ -387,7 +418,72 @@ func (tm *TunnelManager) createTunnelStateFromResult(result *tunnel.TunnelBuildR
 		Responses:       make([]tunnel.BuildResponse, 0, len(result.Hops)),
 		IsInbound:       result.IsInbound,
 	}
+	if len(tunnelState.Hops) > 0 {
+		tunnelState.GatewayHash = tunnelState.Hops[0]
+	}
 	return tunnelState
+}
+
+// retainLayerKeys copies the per-hop layer/IV keys and routing IDs that message
+// creation derived onto the pool's TunnelState, so they outlive the build.
+//
+// This is the creator-side counterpart of updateLayerKeys. For STBM the layer
+// keys are not in the build cleartext — each hop derives them from its Noise
+// chaining key, and updateLayerKeys installs the same derived values on our
+// records so the two sides agree. Until now those values only existed on
+// result.Records, which is dropped once the reply is processed, so no runtime
+// component could assemble a correctly layered outbound tunnel message: an
+// N-hop tunnel needs all N layers applied by the creator, since every hop removes
+// exactly one and forwards the rest.
+//
+// It must run AFTER sendBuildMessage, which is where the keys are derived, and
+// it deliberately does not depend on the pending-build entry, which is deleted
+// as soon as the reply arrives.
+func (tm *TunnelManager) retainLayerKeys(state *tunnel.TunnelState, result *tunnel.TunnelBuildResult) {
+	if state == nil || result == nil {
+		return
+	}
+	if len(result.Records) != len(result.Hops) {
+		log.WithFields(logger.Fields{
+			"at":         "retainLayerKeys",
+			"tunnel_id":  state.ID,
+			"record_cnt": len(result.Records),
+			"hop_cnt":    len(result.Hops),
+			"is_inbound": state.IsInbound,
+		}).Warn("build record count does not match hop count, layer keys not retained")
+		return
+	}
+
+	layers := recordLayers(result.Records)
+	state.SetLayers(layers)
+
+	// A zero layer key means the STBM derivation was skipped, which would make
+	// every message we send through this tunnel undecryptable by its hops. Say
+	// so rather than let it look like a working tunnel.
+	for i := range layers {
+		if layers[i].LayerKey == ([32]byte{}) || layers[i].IVKey == ([32]byte{}) {
+			log.WithFields(logger.Fields{
+				"at":        "retainLayerKeys",
+				"tunnel_id": state.ID,
+				"hop_index": i,
+			}).Warn("retained layer key is zero; tunnel cannot carry creator-side traffic")
+		}
+	}
+}
+
+// recordLayers returns the hops' layer keys and tunnel IDs in path order.
+func recordLayers(records []BuildRequestRecord) []tunnel.TunnelLayer {
+	layers := make([]tunnel.TunnelLayer, len(records))
+	for i := range records {
+		rec := &records[i]
+		layers[i] = tunnel.TunnelLayer{
+			LayerKey:      [32]byte(rec.LayerKey),
+			IVKey:         [32]byte(rec.IVKey),
+			ReceiveTunnel: rec.ReceiveTunnel,
+			NextTunnel:    rec.NextTunnel,
+		}
+	}
+	return layers
 }
 
 // trackPendingBuild records the pending build request for reply correlation.
@@ -414,8 +510,10 @@ func (tm *TunnelManager) trackPendingBuild(result *tunnel.TunnelBuildResult, mes
 		retryCount:      0,
 		useShortBuild:   result.UseShortBuild,
 		isInbound:       result.IsInbound,
+		endpointID:      result.EndpointTunnelID,
 		isClientTunnel:  req.IsClientTunnel,
 		clientSessionID: req.ClientSessionID,
+		ownerPool:       req.OwnerPool,
 	}
 }
 
@@ -453,17 +551,16 @@ func (tm *TunnelManager) resetPendingBuildCreatedAt(messageID int) {
 }
 
 // cleanupFailedBuild removes tunnel and pending build request on send failure
-func (tm *TunnelManager) cleanupFailedBuild(tunnelID tunnel.TunnelID, messageID int, isInbound bool) {
-	pool := tm.getPoolForTunnel(isInbound)
-	pool.RemoveTunnel(tunnelID)
+func (tm *TunnelManager) cleanupFailedBuild(pool *tunnel.Pool, result *tunnel.TunnelBuildResult, messageID int) {
+	pool.RemoveTunnel(result.TunnelID)
 	tm.buildMutex.Lock()
 	delete(tm.pendingBuilds, messageID)
 	tm.buildMutex.Unlock()
 
 	// W-1 fix: unregister inbound exploratory endpoints on send failure so that
 	// a later-reused tunnel ID doesn't receive stale messages for this failed build
-	if isInbound && tm.inboundHandler != nil {
-		tm.inboundHandler.UnregisterTunnel(tunnelID)
+	if result.IsInbound && tm.inboundHandler != nil {
+		tm.inboundHandler.UnregisterTunnel(result.EndpointTunnelID)
 	}
 }
 
@@ -573,11 +670,17 @@ func (tm *TunnelManager) createSerializedShortTunnelBuildMessage(result *tunnel.
 		return nil, err
 	}
 
-	if err := tm.registerGarlicReplyKeys(preReplyCKs, messageID, result.TunnelID); err != nil {
+	// An outbound build's last hop is an OBEP that wraps its reply in garlic
+	// addressed to us. An inbound build's last hop also wraps its reply in
+	// garlic when its nextIdent is not itself - which is always true for our
+	// inbound builds, because the last record names our own hash as the reply
+	// gateway. Both therefore need the one-time garlic reply key registered.
+	lastIsOBEP := len(i2npRecords) > 0 && i2npRecords[len(i2npRecords)-1].Flag&tunnel.FlagOBEP != 0
+	if err := tm.registerGarlicReplyKeys(preReplyCKs, lastIsOBEP, result.IsInbound, messageID, result.TunnelID); err != nil {
 		return nil, err
 	}
 
-	replyKeys := make([][32]byte, len(hopKeys))
+	replyKeys := make([][x25519KeySize]byte, len(hopKeys))
 	for i, keys := range hopKeys {
 		replyKeys[i] = keys.ReplyKey
 	}
@@ -699,14 +802,14 @@ func (tm *TunnelManager) convertAndOverrideMessageID(records []tunnel.BuildReque
 func (tm *TunnelManager) encryptRecordsAndDeriveKeys(i2npRecords []BuildRequestRecord, hops []router_info.RouterInfo) (
 	encryptedRecords [][ShortBuildRecordSize]byte,
 	hopKeys []i2ptunnel.BuildReplyKeys,
-	noiseHashes [][32]byte,
-	preReplyCKs [][32]byte,
+	noiseHashes [][x25519KeySize]byte,
+	preReplyCKs [][x25519KeySize]byte,
 	err error,
 ) {
 	encryptedRecords = make([][ShortBuildRecordSize]byte, len(i2npRecords))
 	hopKeys = make([]i2ptunnel.BuildReplyKeys, len(i2npRecords))
-	noiseHashes = make([][32]byte, len(i2npRecords))
-	preReplyCKs = make([][32]byte, len(i2npRecords))
+	noiseHashes = make([][x25519KeySize]byte, len(i2npRecords))
+	preReplyCKs = make([][x25519KeySize]byte, len(i2npRecords))
 
 	for i, record := range i2npRecords {
 		if i >= len(hops) {
@@ -734,7 +837,7 @@ func (tm *TunnelManager) encryptRecordsAndDeriveKeys(i2npRecords []BuildRequestR
 // updateReplyKeys stores each hop's HKDF-derived reply key and Noise transcript
 // hash on the build result. Per STBM spec (proposal 152) the ReplyKey field is
 // absent from the 154-byte cleartext; each hop derives it via the shared KDF.
-func (tm *TunnelManager) updateReplyKeys(result *tunnel.TunnelBuildResult, hopKeys []i2ptunnel.BuildReplyKeys, noiseHashes [][32]byte) {
+func (tm *TunnelManager) updateReplyKeys(result *tunnel.TunnelBuildResult, hopKeys []i2ptunnel.BuildReplyKeys, noiseHashes [][x25519KeySize]byte) {
 	result.ReplyKeys = make([]session_key.SessionKey, len(hopKeys))
 	for i, keys := range hopKeys {
 		result.ReplyKeys[i] = session_key.SessionKey(keys.ReplyKey)
@@ -758,24 +861,41 @@ func (tm *TunnelManager) updateLayerKeys(result *tunnel.TunnelBuildResult, hopKe
 	return nil
 }
 
-// registerGarlicReplyKeys derives and registers the one-time garlic key for OBEP
-// reply decryption. The OBEP branch of the shared KDF produces the garlic reply
-// key/tag (SMTunnelLayerKey -> TunnelLayerIVKey -> RGarlicKeyAndTag).
-func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][32]byte, messageID int, tunnelID tunnel.TunnelID) error {
-	if tm.garlicKeyRegistrar == nil || len(preReplyCKs) == 0 {
+// registerGarlicReplyKeys derives and registers the one-time garlic key used to
+// receive a build reply wrapped in ECIESX25519 garlic. The OBEP branch of the
+// shared KDF produces the garlic reply key/tag (SMTunnelLayerKey ->
+// TunnelLayerIVKey -> RGarlicKeyAndTag).
+//
+// Registration is required in two cases:
+//
+//   - Outbound builds, whose last hop is an OBEP that wraps its
+//     OutboundTunnelBuildReply in garlic addressed to the creator.
+//   - Inbound builds, whose reply arrives as a TunnelData message addressed to
+//     tunnelID 0 carrying garlic keyed by a one-time tag. The reference creator
+//     registers exactly this key for short inbound builds (i2pd Tunnel::Build:
+//     "add garlic key/tag for reply" -> SubmitECIESx25519Key(key, tag)).
+//
+// The earlier I2P-B-2 rationale - that an inbound build's last hop is a plain
+// participant that never sends a garlic-wrapped reply - holds only for the
+// plain type-25 dialect. The garlic dialect is what the reference implementation
+// speaks, and registering nothing for it left every inbound reply undecryptable.
+//
+// Registration is skipped when no registrar is wired or there are no hops, so a
+// build that can never receive a garlic reply does not leave a dead entry.
+func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][x25519KeySize]byte, lastIsOBEP, isInbound bool, messageID int, tunnelID tunnel.TunnelID) error {
+	if tm.garlicKeyRegistrar == nil || len(preReplyCKs) == 0 || (!lastIsOBEP && !isInbound) {
 		return nil
 	}
 
-	// The OBEP always wraps its OutboundTunnelBuildReply in garlic addressed to the
-	// creator, so the creator derives the one-time garlic key/tag from the last
-	// hop's pre-reply chaining key using the OBEP branch of the KDF, regardless
-	// of the flag bits carried in the record.
+	// The hop wrapping its reply in garlic derives the one-time key/tag from its
+	// pre-reply chaining key with the OBEP branch of the KDF, so the creator must
+	// run the same branch to learn the key and tag.
 	lastHop := len(preReplyCKs) - 1
 	obepKeys, obepErr := deriveSTBMHopKeys(preReplyCKs[lastHop], true)
 	if obepErr != nil {
 		return oops.Wrapf(obepErr, "failed to derive OBEP garlic reply key")
 	}
-	var obepKey [32]byte
+	var obepKey [x25519KeySize]byte
 	var obepTag [8]byte
 	copy(obepKey[:], obepKeys.GarlicReplyKey[:])
 	copy(obepTag[:], obepKeys.GarlicReplyTag[:])
@@ -786,6 +906,7 @@ func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][32]byte, message
 		"tag":        fmt.Sprintf("%x", obepTag),
 		"last_hop":   lastHop,
 		"tag_source": "obep_rgarlickey",
+		"is_inbound": isInbound,
 		"message_id": messageID,
 		"tunnel_id":  tunnelID,
 	}).Debug("Registered one-time garlic reply key for STBM build")
@@ -800,12 +921,12 @@ func (tm *TunnelManager) registerGarlicReplyKeys(preReplyCKs [][32]byte, message
 //
 // Records are in tunnel PATH order here; the wire permutation is applied by
 // the caller afterwards (see shuffleRecordSlots).
-func (tm *TunnelManager) applyChaCha20LayerObfuscation(encryptedRecords [][ShortBuildRecordSize]byte, replyKeys [][32]byte, recordSlots []int) error {
-	if len(encryptedRecords) < 2 {
+func (tm *TunnelManager) applyChaCha20LayerObfuscation(encryptedRecords [][ShortBuildRecordSize]byte, replyKeys [][x25519KeySize]byte, recordSlots []int) error {
+	if len(encryptedRecords) < secondToLastOffset {
 		return nil
 	}
 
-	for i := len(encryptedRecords) - 2; i >= 0; i-- {
+	for i := len(encryptedRecords) - secondToLastOffset; i >= 0; i-- {
 		for j := i + 1; j < len(encryptedRecords); j++ {
 			// The nonce is the record's WIRE slot, not its path index: hops
 			// address slots positionally, so the layer the creator pre-applies

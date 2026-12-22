@@ -6,16 +6,16 @@ require (
 	github.com/beevik/ntp v1.5.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/go-i2p/common v0.1.70002-0.20261013062227-da2d25f84cdb
-	github.com/go-i2p/crypto v0.1.70002-0.20261013135807-86425eac6c59
+	github.com/go-i2p/common v0.1.70002-0.20261119215643-04ce16da67a0
+	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
 	github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928
-	github.com/go-i2p/go-noise v0.1.70002-0.20261015134300-27d1af57427a
+	github.com/go-i2p/go-noise v0.1.70002-0.20261221235522-46f83c9d8403
 	github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07
-	github.com/go-i2p/i2p-control v0.1.70001
+	github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991
 	github.com/go-i2p/i2ptui v0.1.70001
 	github.com/go-i2p/logger v0.1.70001
-	github.com/go-i2p/noise v1.1.70001-0.20261013005149-88e8cbb61acc
-	github.com/go-i2p/su3 v0.1.70001
+	github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e
+	github.com/go-i2p/su3 v0.1.70002-0.20261118212449-87c810d364df
 	github.com/samber/oops v1.23.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
@@ -43,9 +43,8 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-i2p/elgamal v0.1.70001 // indirect
 	github.com/go-i2p/go-i2pcontrol v0.1.9-0.20260607233455-950087a3858f // indirect
-	github.com/go-i2p/path v0.1.70002-0.20261013140514-a9f6ce13721d // indirect
-	github.com/go-i2p/pool v0.1.70002-0.20260908223948-09bd42c580c8 // indirect
-	github.com/go-i2p/red25519 v0.0.0-20260908204607-9444de34c638 // indirect
+	github.com/go-i2p/path v0.1.70002-0.20261221235522-54ef939f5a12 // indirect
+	github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/huin/goupnp v1.3.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
@@ -86,18 +85,23 @@ retract (
 	v0.1.599
 )
 
-replace github.com/go-i2p/go-noise => ../go-noise
+// github.com/go-i2p/go-noise is developed alongside this repo. The require line
+// above records the published version. The local ../go-noise replace is kept
+// commented for local co-development; CI and published builds resolve the
+// require line (the replace directory does not exist in CI, so an active
+// replace there fails the build — Phase-0 hygiene).
+//replace github.com/go-i2p/go-noise => ../go-noise
 
 // github.com/go-i2p/noise is developed alongside this repo, like the sibling
 // modules replaced below. The require line above records the published version
 // to use once the SSU2 data-phase key fix (see docs/ssu2-experimental.md) is
 // tagged; until then the checkout supplies it.
-replace github.com/go-i2p/noise => ../noise
+//replace github.com/go-i2p/noise => ../noise
 
-replace github.com/go-i2p/common => ../common
+//replace github.com/go-i2p/common => ../common
 
-replace github.com/go-i2p/crypto => ../crypto
+//replace github.com/go-i2p/crypto => ../crypto
 
-replace github.com/go-i2p/path => ../path
+//replace github.com/go-i2p/path => ../path
 
-replace github.com/go-i2p/pool => ../pool
+//replace github.com/go-i2p/pool => ../pool

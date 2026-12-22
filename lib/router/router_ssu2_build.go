@@ -45,10 +45,11 @@ func buildSSU2Transport(r *Router, ri *router_info.RouterInfo) (*ssu2.SSU2Transp
 // cannot import the transport package without a cycle, so restating the numbers
 // here is exactly what would let the two drift.
 //
-// RequireRetry is a plain opt-in copied straight through. It defaults to false in
-// both lib/config and the transport, because the pinned go-noise rejects every
-// inbound SessionRequest when it is enabled (see ssu2.DefaultRequireRetry); an
-// operator who opts in is deliberately overriding that.
+// RequireRetry is a plain pass-through copied straight through. It defaults to
+// true in both lib/config and the transport (source-address validation is
+// spec-default per ssu2.rst; see ssu2.DefaultRequireRetry); an operator who sets
+// it false is deliberately opting out. A zero-valued TransportDefaults still
+// passes its zero through, which the transport resolves elsewhere.
 func applySSU2SessionLimits(dst *ssu2.Config, src *config.TransportDefaults) {
 	if dst == nil || src == nil {
 		return
@@ -68,8 +69,20 @@ func createSSU2TransportInstance(r *Router, ri *router_info.RouterInfo, addr str
 	}
 	ssu2Config.WorkingDir = r.cfg.WorkingDir
 	applySSU2SessionLimits(ssu2Config, r.cfg.Transport)
+	// router.upnp_enabled=false suppresses the UPnP/NAT-PMP port mapping the
+	// transport would otherwise open on a public bind.
+	ssu2Config.DisablePortMapping = !r.cfg.UpnpEnabled
+	// router.external_address forces the advertised host[:port] in our
+	// RouterInfo, overriding auto-detection (for NAT/Docker with port
+	// forwarding and no gateway/public interface).
+	ssu2Config.ExternalAddress = r.cfg.ExternalAddress
 	ssu2Config.RouterLookupFunc = func(hash common.Hash) (router_info.RouterInfo, error) {
 		ch := r.netdb.GetRouterInfo(hash)
+		if ch == nil {
+			// Definitive not-found: fast-fail rather than waiting out the
+			// lookup timeout on a nil channel.
+			return router_info.RouterInfo{}, oops.Errorf("router %x not found in netdb", hash[:4])
+		}
 		var ri router_info.RouterInfo
 		var ok bool
 		select {
@@ -121,5 +134,14 @@ func publishSSU2Address(r *Router, ri *router_info.RouterInfo, ssu2Transport *ss
 		log.WithError(err).Error("Failed to re-sign RouterInfo after adding SSU2 address")
 		return err
 	}
+	// Push the re-signed RouterInfo back into the SSU2 transport, exactly as
+	// publishNTCP2Address does for NTCP2. The transport holds the copy it was
+	// constructed with, which predates this address, and it embeds that copy in
+	// every outbound SessionConfirmed. i2pd reads the expected static key from
+	// the SSU2 address of the RouterInfo in that message, so a RouterInfo still
+	// holding only the NTCP2 address makes i2pd log "Wrong static key in
+	// SessionConfirmed" and drop the session.
+	ssu2Transport.UpdateLocalRouterInfo(*ri)
+	log.WithField("at", "buildSSU2Transport").Debug("RouterInfo re-signed with SSU2 address and pushed to transport")
 	return nil
 }

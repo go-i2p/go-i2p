@@ -66,10 +66,9 @@ func NewServer(cfg *config.I2PControlConfig, stats RouterStatsProvider) (*Server
 
 // validateServerConfig checks that required server configuration parameters are valid.
 // Returns an error if config is nil, stats is nil, or password is empty.
-// It additionally refuses to start when (a) the password is the well-known
-// default, or (b) the bind address resolves to a non-loopback interface while
-// the insecure defaults (default password or plaintext HTTP) are in effect and
-// no explicit opt-in has been granted.
+// The well-known default password is acceptable on a loopback bind; the
+// insecure-defaults refusals (default password or plaintext HTTP) are scoped to
+// non-loopback binds by validateBindPolicy, which this function delegates to.
 func validateServerConfig(cfg *config.I2PControlConfig, stats RouterStatsProvider) error {
 	if cfg == nil {
 		return oops.Errorf("i2pcontrol: config cannot be nil")
@@ -80,9 +79,9 @@ func validateServerConfig(cfg *config.I2PControlConfig, stats RouterStatsProvide
 	if cfg.Password == "" {
 		return oops.Errorf("i2pcontrol: password cannot be empty")
 	}
-	if cfg.Password == defaultI2PControlPassword {
-		return oops.Errorf("i2pcontrol: password is the well-known default; set a non-default password")
-	}
+	// The default password is only refused on non-loopback binds (handled by
+	// validateBindPolicy). On a loopback bind it is the safe, documented default
+	// and the router should start.
 	return validateBindPolicy(cfg)
 }
 
@@ -107,8 +106,8 @@ func validateBindPolicy(cfg *config.I2PControlConfig) error {
 	if !cfg.UseHTTPS && !cfg.AllowPlaintextNonLoopback {
 		return oops.Errorf("i2pcontrol: non-loopback bind %q requires use_https=true or allow_plaintext_non_loopback=true", cfg.Address)
 	}
-	if cfg.Password == defaultI2PControlPassword {
-		return oops.Errorf("i2pcontrol: non-loopback bind %q refuses the default password; set a non-default password", cfg.Address)
+	if cfg.Password == defaultI2PControlPassword && !cfg.AllowDefaultPasswordNonLoopback {
+		return oops.Errorf("i2pcontrol: non-loopback bind %q refuses the default password; set a non-default password or set allow_default_password_non_loopback=true", cfg.Address)
 	}
 	return nil
 }
@@ -237,9 +236,9 @@ func createHTTPServer(cfg *config.I2PControlConfig, server *Server) *http.Server
 	return &http.Server{
 		Addr:         cfg.Address,
 		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		ReadTimeout:  serverReadTimeout,
+		WriteTimeout: serverWriteTimeout,
+		IdleTimeout:  serverIdleTimeout,
 	}
 }
 
@@ -291,6 +290,23 @@ func (s *Server) startHTTPServer() error {
 	go func() {
 		defer s.wg.Done()
 		close(ready)
+
+		// A panic in the serve loop must surface as a startup failure through
+		// errCh (the barrier below selects on it), not silently kill the
+		// goroutine and report success. Recover, report, and end.
+		defer func() {
+			if r := recover(); r != nil {
+				err := fmt.Errorf("panic in I2PControl serve loop: %v", r)
+				select {
+				case errCh <- err:
+				default:
+				}
+				log.WithFields(logger.Fields{
+					"at":     "(Server).startHTTPServer",
+					"reason": "panic",
+				}).WithField("panic", r).Error("recovered from panic in I2PControl serve loop")
+			}
+		}()
 
 		err := s.serveOnListener(listener)
 
@@ -433,13 +449,43 @@ func (s *Server) startTokenCleanup() {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				s.authManager.CleanupExpiredTokens()
+				s.cleanupExpiredTokensSafe()
 			}
 		}
 	}()
 }
 
-// Stop gracefully shuts down the server, waiting for active requests to complete.
+// cleanupExpiredTokensSafe runs one expired-token sweep with panic recovery so
+// a panic in the sweep cannot permanently stop the background token cleanup.
+func (s *Server) cleanupExpiredTokensSafe() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.WithFields(logger.Fields{"at": "(Server).startTokenCleanup"}).WithField("panic", r).
+				Error("recovered from panic in token cleanup; continuing loop")
+		}
+	}()
+	s.authManager.CleanupExpiredTokens()
+}
+
+// httpShutdownTimeout bounds the graceful drain of in-flight HTTP requests.
+const httpShutdownTimeout = 5 * time.Second
+
+// goroutineDrainTimeout bounds how long stopServer waits for tracked goroutines
+// after the HTTP server has been shut down and the server context cancelled.
+//
+// Every goroutine registered on s.wg observes s.ctx, so this is only a
+// backstop against a handler that ignores cancellation (a stuck reseed, for
+// example). Without it, a single non-cooperative goroutine would turn
+// Server.Stop() — and therefore Router.Stop(), which calls it while holding
+// the router's shutdown sequence — into an unbounded hang that only SIGKILL
+// can resolve.
+//
+// A var rather than a const so tests can shrink the bound.
+var goroutineDrainTimeout = 10 * time.Second
+
+// Stop gracefully shuts down the server, waiting for active requests to
+// complete. The wait is bounded: Stop is called from Router.stopAllSubsystems,
+// so blocking forever here would block the whole router's shutdown.
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
 		s.stopServer()
@@ -455,7 +501,7 @@ func (s *Server) stopServer() {
 	s.cancel()
 
 	// Shutdown HTTP server with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer cancel()
 
 	if err := s.httpServer.Shutdown(ctx); err != nil {
@@ -465,12 +511,37 @@ func (s *Server) stopServer() {
 		}).Error("Error during server shutdown")
 	}
 
-	// Wait for all goroutines to finish
-	s.wg.Wait()
+	// Wait for all goroutines to finish, bounded by goroutineDrainTimeout.
+	if !s.waitGoroutines(goroutineDrainTimeout) {
+		log.WithFields(logger.Fields{
+			"at":      "(Server).Stop",
+			"timeout": goroutineDrainTimeout.String(),
+		}).Warn("Timed out waiting for I2PControl goroutines; proceeding with router shutdown")
+		return
+	}
 
 	log.WithFields(logger.Fields{
 		"at": "(Server).Stop",
 	}).Info("I2PControl server stopped")
+}
+
+// waitGoroutines joins s.wg, returning true if it drained within timeout and
+// false if the wait had to be abandoned. Abandoning the join leaks at most the
+// non-cooperative goroutine; it never re-enters the router's shutdown path, so
+// a goroutine that is itself waiting on Router.Stop() cannot deadlock here.
+func (s *Server) waitGoroutines(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // handleRPC processes JSON-RPC requests on the /jsonrpc endpoint.

@@ -18,7 +18,6 @@ import (
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/transport"
-	ntcp "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -71,6 +70,13 @@ type Router struct {
 	// sessionMutex protects concurrent access to activeSessions map (Lock 2: acquired after runMux if needed)
 	sessionMutex sync.RWMutex
 
+	// connecting tracks peers whose outbound transport dial is in flight, i.e.
+	// started but not yet handshaked. activeSessions only receives a peer after
+	// its handshake completes, so without this the "already connecting" tier of
+	// tunnel gateway selection would be empty by construction (issue #55).
+	// Bounded and self-expiring; see connectingTracker.
+	connecting *connectingTracker
+
 	// I2CP server for client applications
 	i2cpServer *i2cp.Server
 
@@ -88,6 +94,24 @@ type Router struct {
 
 	// closeOnce ensures finalizeCloseChannel is safe to call concurrently
 	closeOnce sync.Once
+
+	// stoppedCh is closed by Stop/StopWithContext once the router's subsystems
+	// are down, signalling supervisors (e.g. lib/embedded) that the router
+	// stopped even when the stop was initiated from outside them — such as the
+	// I2PControl RPC shutdown path, which calls Router.Stop() directly instead
+	// of going through the embedded façade. Re-armed by Start(); see
+	// Router.Stopped for why it fires before the goroutine join.
+	// stoppedOnce guards the close so concurrent or repeated stops cannot
+	// double-close. Both are protected by runMux (Lock 1).
+	stoppedCh   chan struct{}
+	stoppedOnce sync.Once
+
+	// garlicSessionManagers holds every GarlicSessionManager the router creates
+	// for itself; I2CP sessions own theirs. Each wraps a go-noise
+	// ratchet SessionManager that owns a background NS-replay-cache cleanup
+	// goroutine; the router must Close() them on shutdown or that goroutine
+	// leaks once per router lifecycle (I2P-A-1).
+	garlicSessionManagers []*i2np.GarlicSessionManager
 
 	// congestionMonitor tracks local congestion state and determines D/E/G flags
 	// for RouterInfo advertisement per PROP_162
@@ -218,6 +242,22 @@ func initializeNetDBAndTransports(r *Router, ri *router_info.RouterInfo, cfg *co
 	// pools never reach a ready state and no LeaseSet is ever published.
 	if r.netdb != nil {
 		r.netdb.SetConnectedPeerProvider(r.connectedPeerHashes)
+		// Second reachability tier: peers whose dial is already in flight.
+		// activeSessions only receives a peer after its handshake completes, so
+		// without this the tier is empty and selection jumps straight from
+		// "established" to "dial whoever advertises an address".
+		r.netdb.SetConnectingPeerProvider(r.connectingPeerHashes)
+		// Per-pool XOR-distance weighting (I2P-017): hop selection favors peers
+		// closer to us in the Kademlia keyspace. Our identity hash is fixed for
+		// the process lifetime, so derive it once here from the RouterInfo we
+		// already constructed and hand selection a constant provider. If the hash
+		// can't be derived, leave the provider unset and weighting falls back to
+		// reliability score alone.
+		if ourHash, herr := ri.IdentHash(); herr == nil {
+			r.netdb.SetOurHashProvider(func() (common.Hash, bool) { return ourHash, true })
+		} else {
+			log.WithError(herr).Warn("I2P-017: could not derive our router hash; hop selection will skip XOR-distance weighting")
+		}
 	}
 	r.transports.Store(tmux)
 	return nil
@@ -246,34 +286,57 @@ func logError(reason string, err error) {
 }
 
 // initializeTransports creates and returns all configured transports.
+//
+// transport.ntcp2_enabled and transport.ssu2_enabled are both honored here:
+// a transport is built only when its enable flag is set. A nil Transport
+// config keeps the historical default (NTCP2 on, SSU2 off). At least one
+// transport must be enabled, otherwise the router has no way to reach the
+// network and startup fails fast with a clear message rather than silently
+// running a headless router.
 func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.RouterConfig) ([]transport.Transport, error) {
-	log.WithField("at", "initializeTransports").Debug("building NTCP2 transport")
-	ntcp2Transport, err := buildNTCP2Transport(r, ri)
-	if err != nil {
-		return nil, err
+	ntcp2Enabled := cfg.Transport == nil || cfg.Transport.NTCP2Enabled
+	ssu2Enabled := cfg.Transport != nil && cfg.Transport.SSU2Enabled
+
+	var transports []transport.Transport
+
+	if ntcp2Enabled {
+		log.WithField("at", "initializeTransports").Debug("building NTCP2 transport")
+		t, err := buildNTCP2Transport(r, ri)
+		if err != nil {
+			return nil, err
+		}
+		transports = append(transports, t)
+		log.WithField("at", "initializeTransports").Debug("NTCP2 transport built successfully")
+	} else {
+		log.WithField("at", "initializeTransports").Info("NTCP2 transport disabled by config (transport.ntcp2_enabled=false)")
 	}
-	log.WithField("at", "initializeTransports").Debug("NTCP2 transport built successfully")
 
-	transports := []transport.Transport{ntcp2Transport}
-
-	if cfg.Transport != nil && cfg.Transport.SSU2Enabled {
+	if ssu2Enabled {
 		log.WithField("at", "initializeTransports").Debug("building SSU2 transport")
 		if ssu2Transport, err := buildSSU2Transport(r, ri); err != nil {
 			log.WithError(err).Warn("SSU2 transport setup failed; continuing without SSU2")
 		} else {
 			transports = append(transports, ssu2Transport)
-			// Propagate the final dual-transport RI to NTCP2 so msg3 sends
-			// ri_addr_count=2 instead of the stale 1-address RI stored during
-			// buildNTCP2Transport.
-			ntcp2Transport.UpdateLocalRouterInfo(*ri)
+			// Propagate the final dual-transport RI to both transports so NTCP2
+			// msg3 and SSU2 SessionConfirmed send ri_addr_count=2 instead of the
+			// stale 1-address RI each transport stored during its own build step.
+			updateLocalRouterInfoOnTransports(transports, *ri)
 		}
+	}
+
+	// A router with no enabled transport cannot dial or accept, so it would
+	// never bootstrap, publish, or serve traffic. Fail fast instead of
+	// starting a headless router.
+	if len(transports) == 0 {
+		return nil, oops.Errorf("no transports enabled: enable at least one of transport.ntcp2_enabled or transport.ssu2_enabled")
 	}
 
 	// Now that all transport addresses have been added, recompute the
 	// 'R' / 'U' capability flag based on whether any of those addresses
 	// carries a publishable host. If we end up upgrading caps to 'R',
-	// re-publish the corrected RI to NTCP2 so msg3 reflects it.
-	if err := recomputeReachabilityCaps(r, ri, ntcp2Transport); err != nil {
+	// re-publish the corrected RI to the transports so their handshakes
+	// reflect it.
+	if err := recomputeReachabilityCaps(r, ri, transports); err != nil {
 		log.WithError(err).Warn("failed to recompute reachability caps after transport setup")
 	}
 
@@ -287,7 +350,7 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 // have only caps-only / private-host transport addresses, which causes
 // peers to silently reject our RI and close the NTCP2 session right after
 // msg3 (manifests as 100% tunnel build expiry).
-func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, ntcp2Transport *ntcp.NTCP2Transport) error {
+func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, transports []transport.Transport) error {
 	addrs := ri.RouterAddresses()
 	wantReachable := hasReachableAddress(addrs)
 	currentCaps := ri.RouterCapabilities()
@@ -305,9 +368,7 @@ func recomputeReachabilityCaps(r *Router, ri *router_info.RouterInfo, ntcp2Trans
 		return oops.Wrapf(err, "rebuilding RouterInfo with Reachable=%v", wantReachable)
 	}
 	*ri = *rebuilt
-	if ntcp2Transport != nil {
-		ntcp2Transport.UpdateLocalRouterInfo(*ri)
-	}
+	updateLocalRouterInfoOnTransports(transports, *ri)
 	logAt("recomputeReachabilityCaps").WithFields(logger.Fields{
 		"old_caps":      string(currentCaps),
 		"new_caps":      string(ri.RouterCapabilities()),
@@ -398,6 +459,12 @@ func routerInfoOptionsFromConfig(cfg *config.RouterConfig) keys.RouterInfoOption
 	opts.Hidden = cfg.Hidden
 	if cfg.NetDB != nil {
 		opts.Floodfill = cfg.NetDB.FloodfillEnabled
+		// Advertise the configured network ID (default "2" production; "3" for
+		// testnet). This is the RouterInfo the transports send in NTCP2 msg3 /
+		// SSU2 handshakes, so it must carry the same netId the NetDB expects on
+		// inbound RouterInfos (netdb.SetNetID) — otherwise peers on the test
+		// network reject our RI right after the handshake.
+		opts.NetID = cfg.NetDB.NetID
 	}
 	return opts
 }
@@ -424,6 +491,7 @@ func FromConfig(c *config.RouterConfig) (r *Router, err error) {
 	r = new(Router)
 	r.cfg = c
 	r.closeChnl = make(chan bool)
+	r.connecting = newConnectingTracker()
 	logAt("(Router) FromConfig").WithFields(logger.Fields{
 		"phase":  "startup",
 		"reason": "router struct initialized",

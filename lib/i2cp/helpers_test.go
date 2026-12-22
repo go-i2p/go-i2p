@@ -2,6 +2,7 @@ package i2cp
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,12 +37,33 @@ func assertDestinationMethodsWork(t *testing.T, dest *destination.Destination, l
 }
 
 // buildGetDateOptionsData constructs a length-prefixed options byte slice
-// for parseGetDateOptions tests.
+// for parseGetDateOptions tests. The "content" argument is given in the
+// human-readable "key=value;key=value;" form and is converted to the real
+// I2P [Mapping]_ wire encoding a conformant client sends:
+//
+//	[totalSize:2]([keyLen:1][key][=][valueLen:1][value][;])...
 func buildGetDateOptionsData(content string) []byte {
-	d := make([]byte, 2+len(content))
-	d[0] = byte(len(content) >> 8)
-	d[1] = byte(len(content))
-	copy(d[2:], content)
+	var body []byte
+	for _, entry := range strings.Split(content, ";") {
+		if entry == "" {
+			continue
+		}
+		key, value := entry, ""
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key, value = entry[:i], entry[i+1:]
+		}
+		body = append(body, byte(len(key)))
+		body = append(body, key...)
+		body = append(body, '=')
+		body = append(body, byte(len(value)))
+		body = append(body, value...)
+		body = append(body, ';')
+	}
+
+	d := make([]byte, 2+len(body))
+	d[0] = byte(len(body) >> 8)
+	d[1] = byte(len(body))
+	copy(d[2:], body)
 	return d
 }
 
@@ -58,7 +80,7 @@ func newBaseTestSession() *Session {
 
 // addTestTunnelsToPool adds count tunnel states to pool with the given base
 // tunnel ID and gateway prefix string.
-func addTestTunnelsToPool(pool *tunnel.Pool, baseID int, gatewayPrefix string, count int) {
+func addTestTunnelsToPool(t *testing.T, pool *tunnel.Pool, baseID int, gatewayPrefix string, count int) {
 	for i := 0; i < count; i++ {
 		tunnelID := tunnel.TunnelID(baseID + i)
 		var gateway common.Hash
@@ -71,6 +93,9 @@ func addTestTunnelsToPool(pool *tunnel.Pool, baseID int, gatewayPrefix string, c
 			State:     tunnel.TunnelReady,
 			CreatedAt: time.Now(),
 		}
+		// Outbound sends encapsulate as the tunnel's creator, which needs the
+		// per-hop layer keys a real build would have retained.
+		addRetainedLayers(t, state, tunnelID*10)
 		pool.AddTunnel(state)
 	}
 }

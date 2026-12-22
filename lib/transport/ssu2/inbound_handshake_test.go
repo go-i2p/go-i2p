@@ -45,10 +45,12 @@ import (
 // failed, so no inbound SSU2 session ever completed.
 func TestAcceptDeliversEstablishedConnection(t *testing.T) {
 	tr, _ := newBoundSSU2TransportWith(t, func(c *Config) {
-		// The listener's source-address gate is exercised by its own test below;
-		// here the point is the transport's handshake path. RequireRetry is off by
-		// default anyway (enabling it makes the pinned go-noise drop every
-		// SessionRequest), so this is just spelling the precondition out.
+		// RequireRetry is ON by default (ssu2.rst ships Address Validation /
+		// Retry enabled since 0.9.56, and the pinned go-noise now answers a
+		// tokenless SessionRequest from header values alone). This test is about
+		// the transport's own handshake path, not the listener's token gate, so it
+		// is turned off here to hand the SessionRequest straight to the transport
+		// rather than terminating it with a Retry inside go-noise.
 		c.RequireRetry = false
 	})
 	defer func() { _ = tr.Close() }()
@@ -140,6 +142,11 @@ func TestSessionRequestWithoutHandshakeDoesNotStallAccept(t *testing.T) {
 	tr, _ := newBoundSSU2TransportWith(t, func(c *Config) {
 		c.InboundHandshakeTimeout = 500 * time.Millisecond
 		c.MaxHandshakesPerSource = -1
+		// The transport's pre-auth admission controls only see connections that
+		// reach Accept(). With RequireRetry on (the default) go-noise answers a
+		// tokenless SessionRequest with a Retry and never hands it up, so the gate
+		// is turned off to exercise the path this test is about.
+		c.RequireRetry = false
 	})
 	defer func() { _ = tr.Close() }()
 
@@ -192,6 +199,10 @@ func TestGlobalHandshakeBudgetShedsFloodWithoutStalling(t *testing.T) {
 		c.MaxInflightHandshakes = 2
 		c.MaxHandshakesPerSource = -1 // one source is the point of the test
 		c.InboundHandshakeTimeout = 300 * time.Millisecond
+		// Same reason as the stall test: the global handshake budget is a
+		// transport-level control, so the listener's token gate must be off for the
+		// flood to reach the transport's admission path.
+		c.RequireRetry = false
 	})
 	defer func() { _ = tr.Close() }()
 
@@ -249,12 +260,14 @@ func TestApplyListenerLimitsPublishedAtConstruction(t *testing.T) {
 	assert.Equal(t, 42, noiseCfg.MaxSessions, "the session cap must be passed down")
 	assert.True(t, noiseCfg.RequireRetry, "source-address validation must be passed down")
 
-	// The transport's own default keeps the gate off, because the pinned go-noise
-	// rejects every SessionRequest when it is on. See DefaultRequireRetry.
+	// The transport's own default keeps the gate ON: source-address validation is
+	// enabled by default per ssu2.rst (Address Validation / Retry ships enabled
+	// since 0.9.56), and the pinned go-noise answers a tokenless SessionRequest
+	// from header values alone. See DefaultRequireRetry.
 	defaultCfg, err := NewConfig("127.0.0.1:0")
 	require.NoError(t, err)
-	assert.False(t, defaultCfg.RequireRetry,
-		"RequireRetry must default off: the pinned go-noise drops every inbound SessionRequest when it is on")
+	assert.True(t, defaultCfg.RequireRetry,
+		"RequireRetry must default on: source-address validation is spec-default and the pinned go-noise handles the Retry path")
 
 	// A nil argument must not panic: construction and SetIdentity both call this.
 	applyListenerLimits(nil, transportCfg)
@@ -271,8 +284,8 @@ func TestBoundTransportPublishesLimitsIntoListener(t *testing.T) {
 	require.NotNil(t, cfg.SSU2Config)
 	assert.Equal(t, cfg.GetMaxSessions(), cfg.SSU2Config.MaxSessions,
 		"a constructed transport must have published its session cap onto the noise config")
-	assert.False(t, cfg.SSU2Config.RequireRetry,
-		"a constructed transport must have source-address validation off by default (see DefaultRequireRetry)")
+	assert.True(t, cfg.SSU2Config.RequireRetry,
+		"a constructed transport must have source-address validation on by default (see DefaultRequireRetry)")
 
 	// The intro key must be on the noise config BEFORE the listener was built, so
 	// the listener's inbound header protector is live. This is the ordering fix

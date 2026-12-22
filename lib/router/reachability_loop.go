@@ -2,12 +2,13 @@ package router
 
 import (
 	"fmt"
+	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-i2p/common/router_address"
 	"github.com/go-i2p/common/router_info"
-	ntcp2 "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
 	"github.com/go-i2p/logger"
 )
 
@@ -117,7 +118,7 @@ func (r *Router) handleAddressLoss(ext, prev string, lastPublished *atomic.Value
 	if r.publisher != nil {
 		r.publisher.PublishOurRouterInfo()
 	}
-	r.refreshNTCP2LocalRouterInfo()
+	r.refreshTransportLocalRouterInfo()
 	lastPublished.Store(ext)
 	*lastResignAt = time.Now()
 	return true
@@ -158,43 +159,47 @@ func (r *Router) republishWithNewAddress(ext, prev string, lastPublished *atomic
 	// this, the NTCP2 transport keeps shipping the stale handshake-time
 	// RouterInfo to peers and they will not learn we became reachable until
 	// our floodfill publication propagates back to them.
-	r.refreshNTCP2LocalRouterInfo()
+	r.refreshTransportLocalRouterInfo()
 
 	lastPublished.Store(ext)
 	*lastResignAt = time.Now()
 }
 
-// refreshNTCP2LocalRouterInfo asks the routerInfoProvider for a fresh
+// refreshTransportLocalRouterInfo asks the routerInfoProvider for a fresh
 // RouterInfo (with caps recomputed from current transport addresses) and
-// pushes it into the NTCP2 transport for use as the msg3 payload.
+// pushes it into every transport for use as its handshake RouterInfo payload
+// (NTCP2 msg3, SSU2 SessionConfirmed).
 // Best-effort: silently no-ops when any required component is unavailable.
-func (r *Router) refreshNTCP2LocalRouterInfo() {
+func (r *Router) refreshTransportLocalRouterInfo() {
 	if r.routerInfoProv == nil {
 		return
 	}
 	ri, err := r.routerInfoProv.GetRouterInfo()
 	if err != nil || ri == nil {
-		log.WithError(err).Debug("could not refresh NTCP2 local RouterInfo")
+		log.WithError(err).Debug("could not refresh transport local RouterInfo")
 		return
 	}
 	muxer := r.transports.Load()
 	if muxer == nil {
 		return
 	}
-	for _, t := range muxer.GetTransports() {
-		if nt, ok := t.(*ntcp2.NTCP2Transport); ok {
-			nt.UpdateLocalRouterInfo(*ri)
-			log.WithFields(logger.Fields{
-				"at":   "refreshNTCP2LocalRouterInfo",
-				"caps": ri.RouterCapabilities(),
-			}).Info("NTCP2 local RouterInfo refreshed for msg3")
-			return
-		}
-	}
+	transports := muxer.GetTransports()
+	updateLocalRouterInfoOnTransports(transports, *ri)
+	log.WithFields(logger.Fields{
+		"at":   "refreshTransportLocalRouterInfo",
+		"caps": ri.RouterCapabilities(),
+	}).Info("transport local RouterInfo refreshed for handshake payloads")
 }
 
 // collectBestExternalAddr returns the best confirmed external address from
 // available evidence sources, in priority order:
+// 0. Operator-configured router.external_address. When set, the operator is
+// asserting they know the reachable address (e.g. a Docker container with a
+// published port on a public host), so it is authoritative and bypasses the
+// public-routability gate. Without this, a router whose published transport
+// host is a private bridge IP would have every auto-detection source below
+// return "", the loop would treat the address as "lost", and it would
+// republish a caps-only RouterInfo (caps 'U') that peers reject for tunnels.
 // 1. SSU2 PeerTest / NAT-PMP confirmed address (cached in natStateCache)
 // 2. NTCP2 published host:port from the current RouterInfo addresses
 // (BUG-2 fix: NTCP2-only routers were always returning "" here)
@@ -205,6 +210,11 @@ func (r *Router) refreshNTCP2LocalRouterInfo() {
 // misclassified as FIREWALLED.
 // Returns "" when no evidence is available.
 func (r *Router) collectBestExternalAddr() string {
+	// 0. Operator override is authoritative when configured and valid.
+	if addr := r.configuredExternalAddr(); addr != "" {
+		return addr
+	}
+
 	// 1. SSU2 PeerTest / NAT-PMP is the highest-quality source.
 	if addr := r.getSSU2ExternalAddr(); addr != "" {
 		return addr
@@ -218,6 +228,44 @@ func (r *Router) collectBestExternalAddr() string {
 
 	// 3. Final fallback: locally-detected public IPv4 (directly reachable).
 	return r.directPublicExternalAddr()
+}
+
+// configuredExternalAddr returns the operator-configured router.external_address
+// normalized to "host" or "host:port", or "" when unset or not a valid IP
+// literal. It mirrors the validation the NTCP2/SSU2 transports apply when
+// publishing the override, so the reachability loop and the published RouterInfo
+// agree on whether the override is usable.
+func (r *Router) configuredExternalAddr() string {
+	if r.cfg == nil {
+		return ""
+	}
+	host, port, ok := parseExternalOverrideHost(r.cfg.ExternalAddress)
+	if !ok {
+		return ""
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+// parseExternalOverrideHost parses an operator external-address override into a
+// host IP literal and an optional port. Accepts "ip", "ip:port", and bracketed
+// IPv6 "[ip]:port". Returns ok=false when the host component is not a valid IP.
+func parseExternalOverrideHost(override string) (host, port string, ok bool) {
+	override = strings.TrimSpace(override)
+	if override == "" {
+		return "", "", false
+	}
+	h := override
+	if h2, p, err := net.SplitHostPort(override); err == nil {
+		h, port = h2, p
+	}
+	ip := net.ParseIP(strings.TrimSpace(h))
+	if ip == nil {
+		return "", "", false
+	}
+	return ip.String(), port, true
 }
 
 // directPublicExternalAddr returns the locally-determined public IPv4

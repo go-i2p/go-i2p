@@ -114,6 +114,23 @@ func newTestRouterForWait(t *testing.T) *Router {
 func createTestRouterConfig(tmpDir string) *config.RouterConfig {
 	return &config.RouterConfig{
 		WorkingDir: tmpDir,
+		// Testnet mode makes the router express no bootstrap peer floor, so
+		// startup is not gated on NetDB size. Without it, an empty on-disk
+		// netDb sits below the default emergency floor (40) and Start() runs
+		// the floor-gated reseed retry loop (5 attempts + exponential backoff)
+		// and fails with "initial reseed failed after 5 attempts" — both the
+		// ~410s wall-clock and the round-0 Start() error seen on CI. Testnet
+		// routes bootstrap through the single best-effort path instead.
+		Testnet: true,
+		// Disable UPnP/NAT-PMP so the transports bind plainly and never touch the
+		// gateway. With upnp_enabled=false the transports skip bind-time NAT
+		// discovery entirely (DisablePortMapping gates the bind, not just the
+		// post-bind port mapper). Otherwise a public/wildcard bind runs NAT-PMP
+		// discovery, whose GetExternalAddress RPC ignores the context and can block
+		// ~128s against an unresponsive gateway — leaking the traversal goroutine
+		// and its cleanup partner across every restart (the leak this guards).
+		// Unit-test routers must not touch the network.
+		UpnpEnabled: false,
 		I2CP: &config.I2CPConfig{
 			Enabled: false,
 		},
@@ -122,6 +139,13 @@ func createTestRouterConfig(tmpDir string) *config.RouterConfig {
 		},
 		Bootstrap: &config.BootstrapConfig{
 			LowPeerThreshold: 0,
+			// "local" bootstraps from the (empty) on-disk netDb only, with no
+			// network round trip. The default "auto" tries a remote reseed,
+			// which on CI's restricted/slow network blocks Start() on reseed
+			// timeouts and leaves lingering network goroutines that do not
+			// settle within the restart-leak test's settle window (flaky
+			// under load). Unit-test routers must not touch the network.
+			BootstrapType: "local",
 		},
 	}
 }

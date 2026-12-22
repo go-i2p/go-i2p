@@ -84,6 +84,57 @@ func TestTransportFlagsReachTheirViperKeys(t *testing.T) {
 	}
 }
 
+// TestRouterTestnetFlagReachesItsViperKey proves --router.testnet is bound to the
+// exact viper key lib/config's NewRouterConfigFromViper reads. The flag name uses
+// a hyphen-free single word while the key does not, and a mismatch would leave the
+// router silently gating startup on the production peer floor.
+func TestRouterTestnetFlagReachesItsViperKey(t *testing.T) {
+	cmd := &cobra.Command{Use: "go-i2p-test"}
+	v := viper.New()
+
+	RegisterAll(cmd)
+	require.NoError(t, BindAll(cmd, v), "every registered flag must bind to its viper key")
+
+	require.NoError(t, cmd.PersistentFlags().Set("router.testnet", "true"),
+		"router.testnet must be registered before it can be set")
+	assert.True(t, v.GetBool("router.testnet"),
+		"--router.testnet=true must resolve to viper key \"router.testnet\"")
+
+	// Left unset, the key must resolve false so the floor stays on. Uses a fresh
+	// command: the one above already had the flag set explicitly.
+	unsetCmd := &cobra.Command{Use: "go-i2p-test-unset"}
+	RegisterAll(unsetCmd)
+	unset := viper.New()
+	require.NoError(t, BindAll(unsetCmd, unset))
+	assert.False(t, unset.GetBool("router.testnet"),
+		"an unset router.testnet must stay false; the bootstrap peer floor is on by default")
+}
+
+// TestRouterAlwaysZeroHopInboundFlagReachesItsViperKey proves --router.always-zero-hop-inbound
+// is bound to the exact viper key lib/config's NewRouterConfigFromViper reads. The
+// flag name uses hyphens while the key uses underscores, which is where a mismatch
+// comes from; a mismatch would leave the operator's zero-hop-inbound setting ignored.
+func TestRouterAlwaysZeroHopInboundFlagReachesItsViperKey(t *testing.T) {
+	cmd := &cobra.Command{Use: "go-i2p-zhi"}
+	v := viper.New()
+
+	RegisterAll(cmd)
+	require.NoError(t, BindAll(cmd, v), "every registered flag must bind to its viper key")
+
+	require.NoError(t, cmd.PersistentFlags().Set("router.always-zero-hop-inbound", "true"),
+		"router.always-zero-hop-inbound must be registered before it can be set")
+	assert.True(t, v.GetBool("router.always_zero_hop_inbound"),
+		"--router.always-zero-hop-inbound=true must resolve to viper key \"router.always_zero_hop_inbound\"")
+
+	// Left unset, the key must resolve false so zero-hop inbound stays opt-in.
+	unsetCmd := &cobra.Command{Use: "go-i2p-zhi-unset"}
+	RegisterAll(unsetCmd)
+	unset := viper.New()
+	require.NoError(t, BindAll(unsetCmd, unset))
+	assert.False(t, unset.GetBool("router.always_zero_hop_inbound"),
+		"an unset router.always_zero_hop_inbound must stay false; zero-hop inbound is opt-in")
+}
+
 // TestTransportHandshakeBoundFlagsDefaultToZero verifies the two handshake flags
 // default to 0 rather than a number, so an operator who sets nothing leaves the
 // transport to resolve its own documented default instead of this package's copy
@@ -106,10 +157,12 @@ func TestTransportHandshakeBoundFlagsDefaultToZero(t *testing.T) {
 			"an unset %s must stay 0 so the transport resolves its own default", key)
 	}
 
-	// RequireRetry must default off via the flag too: enabling it makes the pinned
-	// go-noise reject every inbound SessionRequest.
-	assert.False(t, v.GetBool("transport.ssu2_require_retry"),
-		"an unset transport.ssu2_require_retry must stay false; enabling it breaks all inbound SSU2")
+	// RequireRetry now defaults ON via the flag too: source-address validation is
+	// spec-default (ssu2.rst ships Address Validation / Retry enabled since 0.9.56)
+	// and the pinned go-noise handles the Retry path. The flag default is read from
+	// config.DefaultTransportConfig.SSU2RequireRetry, so it must match.
+	assert.True(t, v.GetBool("transport.ssu2_require_retry"),
+		"an unset transport.ssu2_require_retry must default true (source-address validation is on by default)")
 }
 
 // TestBindAllRejectsUnregisteredFlag pins the one failure mode bind() does catch,

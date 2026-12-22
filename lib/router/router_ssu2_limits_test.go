@@ -82,24 +82,27 @@ func TestApplySSU2SessionLimits_NilInputsAreSafe(t *testing.T) {
 	assert.NotPanics(t, func() { applySSU2SessionLimits(nil, &config.TransportDefaults{}) })
 }
 
-// TestApplySSU2SessionLimits_DefaultTransportKeepsRequireRetryOff is the safety
-// property that matters: the shipped default must NOT enable RequireRetry, because
-// the pinned go-noise rejects every inbound SessionRequest when it is on. A
-// zero-valued TransportDefaults (struct literal, or a config with no transport
-// section) must therefore leave it off.
-func TestApplySSU2SessionLimits_DefaultTransportKeepsRequireRetryOff(t *testing.T) {
-	// The zero value of the operator config leaves RequireRetry off…
+// TestApplySSU2SessionLimits_DefaultTransportShipsRequireRetryOn pins the current
+// shipped default: RequireRetry is now ON by default (config.DefaultTransportConfig
+// and ssu2.DefaultRequireRetry both set it true), so a fully-populated built-in
+// default and the transport's own NewConfig both enable it. A zero-valued
+// TransportDefaults (struct literal, or a config with no transport section) still
+// passes its zero value through, which leaves it off — that pass-through is the
+// separate property TestApplySSU2SessionLimits_UnsetDefersToTransport covers.
+func TestApplySSU2SessionLimits_DefaultTransportShipsRequireRetryOn(t *testing.T) {
+	// A zero-valued operator config passes its zero through, so RequireRetry
+	// stays off on that path (the transport resolves its own default elsewhere).
 	dst := &ssu2.Config{}
 	applySSU2SessionLimits(dst, &config.TransportDefaults{})
 	assert.False(t, dst.RequireRetry,
-		"a default/zero transport config must leave RequireRetry off (enabling it breaks all inbound SSU2)")
+		"a zero-valued transport config must pass RequireRetry through as off")
 
-	// …and so does the fully-populated built-in default.
-	assert.False(t, config.Defaults().Transport.SSU2RequireRetry,
-		"the built-in transport defaults must ship RequireRetry off")
+	// The fully-populated built-in default now ships RequireRetry on.
+	assert.True(t, config.Defaults().Transport.SSU2RequireRetry,
+		"the built-in transport defaults must ship RequireRetry on")
 
-	// The transport's own NewConfig also defaults it off, independently.
+	// The transport's own NewConfig defaults it on, independently.
 	tc, err := ssu2.NewConfig("127.0.0.1:0")
 	require.NoError(t, err)
-	assert.False(t, tc.RequireRetry, "ssu2.NewConfig must default RequireRetry off")
+	assert.True(t, tc.RequireRetry, "ssu2.NewConfig must default RequireRetry on")
 }

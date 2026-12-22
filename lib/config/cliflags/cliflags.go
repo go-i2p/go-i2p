@@ -99,9 +99,20 @@ func registerRouterFlags(cmd *cobra.Command) {
 		"Participate in transit tunnels for the network")
 	cmd.PersistentFlags().Bool("router.hidden", routerCfg.Hidden,
 		"Hidden mode: client-only operation, no transit, no published transport addresses")
+	cmd.PersistentFlags().Bool("router.always-zero-hop-inbound", routerCfg.AlwaysZeroHopInbound,
+		"Force exploratory inbound tunnels to zero hops (us as both gateway and endpoint); for strict NAT without a published address. Implied by --router.hidden")
+	cmd.PersistentFlags().Bool("router.upnp-enabled", routerCfg.UpnpEnabled,
+		"Attempt UPnP/NAT-PMP port mapping on a public transport bind")
+	cmd.PersistentFlags().String("router.external-address", routerCfg.ExternalAddress,
+		"host[:port] to advertise in RouterInfo, overriding auto-detection (for NAT/Docker with port forwarding)")
+	cmd.PersistentFlags().Bool("router.testnet", routerCfg.Testnet,
+		"Testnet mode: no bootstrap peer floor; never waits for or triggers an emergency reseed")
 	cmd.PersistentFlags().Duration("router.info-refresh-interval",
 		defaults.Router.RouterInfoRefreshInterval,
 		"How often to refresh our RouterInfo")
+	cmd.PersistentFlags().String("router.router-info-file",
+		defaults.Router.RouterInfoFile,
+		"Path where this router's own RouterInfo is written (base64) for external tooling; empty disables it")
 	cmd.PersistentFlags().Duration("router.message-expiration-time",
 		defaults.Router.MessageExpirationTime,
 		"How long messages stay valid")
@@ -131,6 +142,8 @@ func registerNetDBFlags(cmd *cobra.Command) {
 		"Operate as a floodfill router")
 	cmd.PersistentFlags().Bool("netdb.strict-routerinfo-network-validation", defaults.NetDB.StrictRouterInfoNetworkValidation,
 		"Require netId and router.version on inbound RouterInfos")
+	cmd.PersistentFlags().String("netdb.net-id", defaults.NetDB.NetID,
+		"I2P network ID this router advertises and accepts (2 = production; set 3 for testnet)")
 	cmd.PersistentFlags().Int("netdb.routerinfo-admission-pressure-threshold-pct", defaults.NetDB.RouterInfoAdmissionPressureThresholdPct,
 		"Cache pressure percentage where RouterInfo source admission limits engage")
 }
@@ -140,6 +153,9 @@ func registerBootstrapFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Int("bootstrap.low-peer-threshold",
 		config.DefaultBootstrapConfig.LowPeerThreshold,
 		"Minimum number of peers before reseeding")
+	cmd.PersistentFlags().Int("bootstrap.emergency-reseed-floor",
+		config.DefaultEmergencyReseedFloor,
+		"RouterInfo count below which startup is gated and the watchdog triggers an emergency reseed (0 uses the default; lower it for small testnets)")
 	cmd.PersistentFlags().String("bootstrap.type",
 		config.DefaultBootstrapConfig.BootstrapType,
 		"Bootstrap type: auto (tries all methods), file (local file only), reseed (remote only), local (netDb only)")
@@ -179,7 +195,7 @@ func registerI2CPFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().String("i2cp.network", config.DefaultI2CPConfig.Network,
 		"I2CP network type (tcp or unix)")
 	cmd.PersistentFlags().Int("i2cp.max-sessions", config.DefaultI2CPConfig.MaxSessions,
-		"Maximum number of concurrent I2CP sessions (range: 1-320)")
+		fmt.Sprintf("Maximum number of concurrent I2CP sessions (range: 1-%d)", config.MaxI2CPSessions))
 	cmd.PersistentFlags().String("i2cp.username", "",
 		"I2CP authentication username (empty = no auth)")
 	cmd.PersistentFlags().String("i2cp.password", "",
@@ -254,7 +270,7 @@ func registerTransportFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Bool("transport.ssu2-require-retry",
 		config.DefaultTransportConfig.SSU2RequireRetry,
 		"Require SSU2 SessionRequests to carry a valid retry token (source-address validation). "+
-			"DANGEROUS: the pinned go-noise rejects every inbound SessionRequest when this is on, so leave it off")
+			"On by default per ssu2.rst; set false to disable the Retry round-trip")
 	cmd.PersistentFlags().Duration("transport.connection-timeout",
 		config.DefaultTransportConfig.ConnectionTimeout,
 		"Maximum time to establish a connection")
@@ -380,7 +396,12 @@ func bindRouterFlags(cmd *cobra.Command, v *viper.Viper) error {
 		{"router.max_connections", "router.max-connections"},
 		{"router.accept_tunnels", "router.accept-tunnels"},
 		{"router.hidden", "router.hidden"},
+		{"router.always_zero_hop_inbound", "router.always-zero-hop-inbound"},
+		{"router.upnp_enabled", "router.upnp-enabled"},
+		{"router.external_address", "router.external-address"},
+		{"router.testnet", "router.testnet"},
 		{"router.info_refresh_interval", "router.info-refresh-interval"},
+		{"router.router_info_file", "router.router-info-file"},
 		{"router.message_expiration_time", "router.message-expiration-time"},
 		{"router.max_concurrent_sessions", "router.max-concurrent-sessions"},
 	})
@@ -396,6 +417,7 @@ func bindNetDBFlags(cmd *cobra.Command, v *viper.Viper) error {
 		{"netdb.exploration_interval", "netdb.exploration-interval"},
 		{"netdb.floodfill_enabled", "netdb.floodfill-enabled"},
 		{"netdb.strict_routerinfo_network_validation", "netdb.strict-routerinfo-network-validation"},
+		{"netdb.net_id", "netdb.net-id"},
 		{"netdb.routerinfo_admission_pressure_threshold_pct", "netdb.routerinfo-admission-pressure-threshold-pct"},
 	})
 }
@@ -403,6 +425,7 @@ func bindNetDBFlags(cmd *cobra.Command, v *viper.Viper) error {
 func bindBootstrapFlags(cmd *cobra.Command, v *viper.Viper) error {
 	return bindPairs(cmd, v, [][2]string{
 		{"bootstrap.low_peer_threshold", "bootstrap.low-peer-threshold"},
+		{"bootstrap.emergency_reseed_floor", "bootstrap.emergency-reseed-floor"},
 		{"bootstrap.bootstrap_type", "bootstrap.type"},
 		{"bootstrap.reseed_file_path", "bootstrap.reseed-file"},
 		{"bootstrap.reseed_timeout", "bootstrap.reseed-timeout"},

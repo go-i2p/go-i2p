@@ -197,7 +197,7 @@ func TestParticipantProcess(t *testing.T) {
 				}
 
 				// Encrypt to get the full 1028-byte wire tunnel message
-				encryptedData, err = aesEncryptor.Encrypt(inner)
+				encryptedData, err = aesEncryptor.Decrypt(inner)
 				if err != nil {
 					t.Fatalf("failed to encrypt: %v", err)
 				}
@@ -259,7 +259,7 @@ func TestParticipantProcessMultiLayer(t *testing.T) {
 	}
 
 	// Encrypt it (produces 1028-byte tunnel message)
-	encryptedMsg, err := aesEncryptor.Encrypt(inner)
+	encryptedMsg, err := aesEncryptor.Decrypt(inner)
 	if err != nil {
 		t.Fatalf("failed to encrypt: %v", err)
 	}
@@ -479,25 +479,15 @@ func TestMultiHopTunnelRoundTrip(t *testing.T) {
 				participants[i] = p
 			}
 
-			// Encrypt payload through all hops (outermost to innermost)
-			// Outbound: Hop(NumHops-1) → ... → Hop(1) → Hop(0) [innermost is applied last]
-			// Each hop takes 1008-byte input and produces 1028-byte output
-			encryptedData := originalPayload
+			// Remove every hop's layer in advance, last hop first, as the creator does
+			encryptedData := make([]byte, 1028)
+			copy(encryptedData[20:], originalPayload)
 			for i := tt.numHops - 1; i >= 0; i-- {
-				// AES encryptor always expects 1008 bytes
-				// Pad or trim to 1008 bytes as needed
-				if len(encryptedData) != 1008 {
-					padded := make([]byte, 1008)
-					copy(padded, encryptedData)
-					encryptedData = padded
-				}
-
-				encrypted, err := encryptors[i].Encrypt(encryptedData)
+				var err error
+				encryptedData, err = encryptors[i].Decrypt(encryptedData)
 				if err != nil {
-					t.Fatalf("failed to encrypt at hop %d: %v", i, err)
+					t.Fatalf("failed to prepare layer for hop %d: %v", i, err)
 				}
-				encryptedData = encrypted
-				// encrypted should now be 1028 bytes
 			}
 
 			// Verify encrypted data is 1028 bytes (tunnel message size)
@@ -505,9 +495,7 @@ func TestMultiHopTunnelRoundTrip(t *testing.T) {
 				t.Errorf("encrypted data should be 1028 bytes, got %d bytes", len(encryptedData))
 			}
 
-			// Decrypt payload through all hops (innermost to outermost)
-			// Inbound (via participant.Process): Hop(0) → Hop(1) → ... → Hop(NumHops-1)
-			// Each participant removes one layer and returns 1028 bytes
+			// Each participant adds its layer and returns 1028 bytes
 			currentData := encryptedData
 			for i := 0; i < tt.numHops; i++ {
 				// Ensure data is exactly 1028 bytes for participant processing
@@ -525,9 +513,8 @@ func TestMultiHopTunnelRoundTrip(t *testing.T) {
 			}
 
 			// Verify round-trip succeeded
-			// After removing all layers, we should have decrypted data
-			if len(currentData) == 0 {
-				t.Error("decrypted data should not be empty")
+			if !bytes.Equal(currentData[20:], originalPayload) {
+				t.Error("payload must survive every hop")
 			}
 
 			t.Logf("Multi-hop round-trip successful: %d hops, encrypted %d → decrypted %d bytes",
@@ -555,7 +542,7 @@ func TestParticipantUsesNextHopFromBuildRecord(t *testing.T) {
 	participant := &Participant{
 		tunnelID:      tunnelID,
 		createdAt:     time.Now(),
-		decryption:    aesEncryptor,
+		encryption:    aesEncryptor,
 		nextHopTunnel: expectedNextHop, // This is what should be returned
 	}
 	participant.lastActivity.Store(time.Now().UnixNano())
@@ -573,7 +560,7 @@ func TestParticipantUsesNextHopFromBuildRecord(t *testing.T) {
 	}
 
 	// Encrypt the record to create the 1028-byte wire tunnel message
-	encryptedMsg, err := aesEncryptor.Encrypt(inner)
+	encryptedMsg, err := aesEncryptor.Decrypt(inner)
 	if err != nil {
 		t.Fatalf("failed to encrypt: %v", err)
 	}
