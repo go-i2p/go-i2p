@@ -38,6 +38,7 @@ type buildRequest struct {
 	endpointID      tunnel.TunnelID          // Our receive tunnel ID; inbound only
 	isClientTunnel  bool                     // True if this tunnel belongs to an I2CP client session
 	clientSessionID uint16                   // Session ID if isClientTunnel=true; 0 otherwise
+	ownerPool       *tunnel.Pool             // Pool that requested the build; nil = exploratory
 }
 
 // expiredBuild tracks a recently expired build request for late-reply accounting.
