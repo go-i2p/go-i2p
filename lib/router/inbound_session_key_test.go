@@ -88,7 +88,7 @@ func TestInboundTunnelUsesKeystoreKey(t *testing.T) {
 	defer endpoint.Stop()
 
 	var destKey [32]byte
-	require.NoError(t, session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+	require.NoError(t, session.WithGarlicDecryptor(func(g *i2np.GarlicSessionManager) error {
 		destKey = g.GetPublicKey()
 		return nil
 	}))
@@ -121,7 +121,7 @@ func TestGarlicSessionContinuesOverAnotherTunnel(t *testing.T) {
 	nsr, err := ratchet.BuildNSReplyPayload([]byte("nsr"))
 	require.NoError(t, err)
 	senderKey := sender.GetPublicKey()
-	require.NoError(t, session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+	require.NoError(t, session.WithGarlicDecryptor(func(g *i2np.GarlicSessionManager) error {
 		reply, err = g.EncryptNewSessionReply(types.SHA256(senderKey[:]), nsr)
 		return err
 	}))
@@ -144,7 +144,7 @@ func TestGarlicDecryptorConcurrentKeyChangeAndStop(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				_ = session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+				_ = session.WithGarlicDecryptor(func(g *i2np.GarlicSessionManager) error {
 					_, _, _, err := g.DecryptGarlicMessage(garbage)
 					return err
 				})
@@ -156,5 +156,5 @@ func TestGarlicDecryptorConcurrentKeyChangeAndStop(t *testing.T) {
 	}
 	session.Stop()
 	wg.Wait()
-	assert.Error(t, session.WithGarlicSessions(func(*i2np.GarlicSessionManager) error { return nil }))
+	assert.Error(t, session.WithGarlicDecryptor(func(*i2np.GarlicSessionManager) error { return nil }))
 }

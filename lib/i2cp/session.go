@@ -255,7 +255,7 @@ type Session struct {
 	// Client-provided encryption keys from CreateLeaseSet2 (for decrypting inbound messages)
 	clientEncryptionKeys map[uint16][]byte // KeyType -> Private key data
 
-	// See WithGarlicSessions.
+	// See WithGarlicDecryptor.
 	garlicMu     sync.RWMutex
 	garlic       *i2np.GarlicSessionManager
 	garlicKey    [32]byte
@@ -1757,7 +1757,7 @@ func (s *Session) Stop() {
 		// Wait for maintenance goroutine to exit
 		s.maintWg.Wait()
 
-		s.closeGarlicSessions()
+		s.closeGarlicDecryptor()
 
 		// Drain incoming message queue. Bound the drain by the channel
 		// capacity so a producer racing with Stop (which observed

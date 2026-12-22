@@ -7,11 +7,10 @@ import (
 	"github.com/samber/oops"
 )
 
-// WithGarlicSessions calls fn with the garlic manager for the session's current
-// key. Everything the session sends and receives uses it: a peer may continue a
-// garlic session over any of our tunnels, and replies to the key we sent with.
-// fn must not keep it.
-func (s *Session) WithGarlicSessions(fn func(*i2np.GarlicSessionManager) error) error {
+// WithGarlicDecryptor calls fn with the garlic manager for the session's current
+// decryption key. All of the session's inbound tunnels share it, because a peer
+// may continue one garlic session over any of them. fn must not keep it.
+func (s *Session) WithGarlicDecryptor(fn func(*i2np.GarlicSessionManager) error) error {
 	key, ok := s.ECIESDecryptionKey()
 	if !ok {
 		return oops.Errorf("no ECIES private key available for session %d", s.ID())
@@ -20,7 +19,7 @@ func (s *Session) WithGarlicSessions(fn func(*i2np.GarlicSessionManager) error) 
 	s.garlicMu.RLock()
 	if s.garlic == nil || s.garlicKey != key {
 		s.garlicMu.RUnlock()
-		if err := s.refreshGarlicSessions(); err != nil {
+		if err := s.refreshGarlicDecryptor(); err != nil {
 			return err
 		}
 		s.garlicMu.RLock()
@@ -33,7 +32,7 @@ func (s *Session) WithGarlicSessions(fn func(*i2np.GarlicSessionManager) error) 
 	return fn(s.garlic)
 }
 
-func (s *Session) refreshGarlicSessions() error {
+func (s *Session) refreshGarlicDecryptor() error {
 	s.garlicMu.Lock()
 	defer s.garlicMu.Unlock()
 
@@ -50,7 +49,7 @@ func (s *Session) refreshGarlicSessions() error {
 
 	garlic, err := i2np.NewGarlicSessionManager(key)
 	if err != nil {
-		return oops.Wrapf(err, "failed to create garlic sessions for session %d", s.ID())
+		return oops.Wrapf(err, "failed to create garlic decryptor for session %d", s.ID())
 	}
 	garlic.StartCleanupLoop(context.Background()) // ends on Close
 	if s.garlic != nil {
@@ -60,7 +59,7 @@ func (s *Session) refreshGarlicSessions() error {
 	return nil
 }
 
-func (s *Session) closeGarlicSessions() {
+func (s *Session) closeGarlicDecryptor() {
 	s.garlicMu.Lock()
 	defer s.garlicMu.Unlock()
 
