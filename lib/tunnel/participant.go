@@ -13,11 +13,11 @@ import (
 )
 
 // Participant represents an intermediate hop in an I2P tunnel.
-// It receives encrypted tunnel messages, decrypts one layer,
+// It receives encrypted tunnel messages, adds its own layer,
 // and forwards them to the next hop.
 //
 // Design decisions:
-// - Simple relay logic: decrypt and forward
+// - Simple relay logic: encrypt and forward
 // - Uses crypto/tunnel with ECIES-X25519-AEAD (ChaCha20/Poly1305)
 // - Uses ECIES-X25519-AEAD (ChaCha20/Poly1305) for tunnel layer encryption
 // - No message inspection (maintains tunnel privacy)
@@ -31,8 +31,8 @@ type Participant struct {
 	// but kept for logging and debugging)
 	tunnelID TunnelID
 
-	// decryption handles removing one layer of encryption
-	decryption tunnel.TunnelEncryptor
+	// encryption adds this hop's layer
+	encryption tunnel.TunnelEncryptor
 
 	// createdAt tracks when this participant tunnel was created
 	createdAt time.Time
@@ -97,6 +97,11 @@ type Participant struct {
 	// persistent next-hop failure to a single logged error per tunnel instead
 	// of one per arriving record.
 	failed atomic.Bool
+
+	// gateway is set when this hop is the tunnel's inbound gateway, and
+	// endpoint when it is the outbound endpoint. Both are nil in between.
+	gateway  *Gateway
+	endpoint *Endpoint
 }
 
 var (
@@ -115,6 +120,14 @@ var (
 	// than the tunnel's pinned previous hop (previous-hop pinning). The caller
 	// should drop the record; only the previous hop holds the layer key.
 	ErrWrongPrevHop = errors.New("transit record from wrong previous hop")
+
+	// ErrNotGateway is returned when wrapping messages at a hop that is not an
+	// inbound gateway.
+	ErrNotGateway = errors.New("participant is not an inbound gateway")
+
+	// ErrNotEndpoint is returned when delivering messages at a hop that is not an
+	// outbound endpoint.
+	ErrNotEndpoint = errors.New("participant is not an outbound endpoint")
 )
 
 // isDuplicateIV implements the per-tunnel IV-bloom: a 256-entry table indexed by
@@ -201,24 +214,21 @@ var activityTimestampGranularitySec int64 = 5
 //
 // Parameters:
 // - tunnelID: the tunnel ID for this participant hop
-// - decryption: the tunnel decryption object for removing one encryption layer
+// - encryption: the tunnel encryption object holding this hop's layer
 //
-// Returns an error if decryption is nil.
+// Returns an error if encryption is nil.
 //
-// Design note: We use TunnelEncryptor interface even though it's called
-// "decryption" because the interface supports both encrypt and decrypt operations.
-// The crypto/tunnel package uses the same interface for both directions.
 // The participant is created with a default lifetime of 10 minutes (standard I2P tunnel lifetime)
 // and an idle timeout of 2 minutes to protect against resource exhaustion attacks.
-func NewParticipant(tunnelID TunnelID, decryption tunnel.TunnelEncryptor) (*Participant, error) {
-	if decryption == nil {
+func NewParticipant(tunnelID TunnelID, encryption tunnel.TunnelEncryptor) (*Participant, error) {
+	if encryption == nil {
 		return nil, ErrNilParticipantDecryption
 	}
 
 	now := time.Now()
 	p := &Participant{
 		tunnelID:   tunnelID,
-		decryption: decryption,
+		encryption: encryption,
 		createdAt:  now,
 	}
 	// Initialize atomic fields
@@ -239,17 +249,17 @@ func NewParticipant(tunnelID TunnelID, decryption tunnel.TunnelEncryptor) (*Part
 
 // NewParticipantWithNextHop creates a new tunnel participant with next hop routing information.
 // This is used during tunnel build when we accept a transit tunnel and need to store
-// where to forward decrypted messages to.
+// where to forward messages to.
 //
 // Parameters:
 // - tunnelID: the tunnel ID for this participant hop
-// - decryption: the tunnel decryption object for removing one encryption layer
+// - encryption: the tunnel encryption object holding this hop's layer
 // - nextHopIdent: the router hash of the next hop (may be empty if endpoint)
 // - nextHopTunnel: the tunnel ID at the next hop (0 if direct to router)
 //
-// Returns an error if decryption is nil.
-func NewParticipantWithNextHop(tunnelID TunnelID, decryption tunnel.TunnelEncryptor, nextHopIdent common.Hash, nextHopTunnel TunnelID) (*Participant, error) {
-	p, err := NewParticipant(tunnelID, decryption)
+// Returns an error if encryption is nil.
+func NewParticipantWithNextHop(tunnelID TunnelID, encryption tunnel.TunnelEncryptor, nextHopIdent common.Hash, nextHopTunnel TunnelID) (*Participant, error) {
+	p, err := NewParticipant(tunnelID, encryption)
 	if err != nil {
 		return nil, err
 	}
@@ -276,35 +286,27 @@ func (p *Participant) NextHopTunnel() TunnelID {
 //
 // This function implements the core participant functionality:
 // 1. Validate the tunnel message format
-// 2. Decrypt one layer of encryption
+// 2. Add this hop's encryption layer
 // 3. Extract the next hop tunnel ID
-// 4. Return the partially-decrypted message ready for forwarding
+// 4. Return the message ready for forwarding
 //
 // Parameters:
 // - encryptedData: the 1028-byte encrypted tunnel message
 //
 // Returns:
 // - nextHopID: the tunnel ID for the next hop
-// - decryptedData: the message with one layer removed (still encrypted for next hops)
+// - processedData: the message with this hop's layer added
 // - error: any processing error
 //
 // Design notes:
-// - This is a stateless operation - no state is maintained between messages
-// - The participant doesn't inspect message contents (privacy by design)
-// - The tunnel ID in the message header specifies the next hop, not this hop
-// - All 1028 bytes are returned; the next hop will decrypt further
-func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, decryptedData []byte, err error) {
-	// Update last activity timestamp to track tunnel usage (configurable granularity)
-	// This helps detect idle tunnels that may be part of a resource exhaustion attack
-	// Only update if >= activityTimestampGranularitySec seconds have passed to reduce time.Now() syscall overhead
-	now := time.Now()
-	nowNano := now.UnixNano()
-	lastNano := p.lastActivity.Load()
-	// Check if enough seconds have passed (convert nanoseconds to seconds for comparison)
-	if (nowNano-lastNano)/1e9 >= activityTimestampGranularitySec {
-		// Use CompareAndSwap to handle concurrent updates without mutex
-		p.lastActivity.CompareAndSwap(lastNano, nowNano)
-	}
+//   - This is a stateless operation - no state is maintained between messages
+//   - The participant doesn't inspect message contents (privacy by design)
+//   - The tunnel ID in the message header specifies the next hop, not this hop
+//   - All 1028 bytes are returned
+//   - Every hop encrypts, in both directions. The tunnel's creator is the one that
+//     decrypts: in advance for outbound tunnels, on receipt for inbound ones.
+func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, processedData []byte, err error) {
+	p.touch()
 
 	// Validate input size
 	if len(encryptedData) != TunnelMessageSize {
@@ -317,36 +319,34 @@ func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, decrypt
 		return 0, nil, ErrInvalidParticipantData
 	}
 
-	// Decrypt one layer of encryption
-	// ECIES-X25519 uses ChaCha20/Poly1305 AEAD for authenticated decryption
-	decrypted, err := p.decryption.Decrypt(encryptedData)
+	processed, err := p.encryption.Encrypt(encryptedData)
 	if err != nil {
 		log.WithFields(logger.Fields{
 			"at":     "(Participant) Process",
-			"reason": "decryption_failed",
+			"reason": "encryption_failed",
 			"error":  err.Error(),
-		}).Error("failed to decrypt tunnel layer")
+		}).Error("failed to encrypt tunnel layer")
 		return 0, nil, err
 	}
 
-	// Validate decrypted size
-	if len(decrypted) < TunnelIDSize {
+	// Validate processed size
+	if len(processed) < TunnelIDSize {
 		log.WithFields(logger.Fields{
 			"at":           "(Participant) Process",
 			"reason":       "truncated_data",
-			"size":         len(decrypted),
+			"size":         len(processed),
 			"expected_min": TunnelIDSize,
-		}).Error("decrypted data too small for tunnel ID")
+		}).Error("processed data too small for tunnel ID")
 		return 0, nil, ErrInvalidParticipantData
 	}
 
 	// IV-bloom duplicate-delivery suppression (I2P Tunnel-Implementation spec,
-	// Participant Processing). The decrypted record carries the 16-byte IV at
+	// Participant Processing). The processed record carries the 16-byte IV at
 	// bytes 4..19. A record whose IV was already seen on this tunnel is a
 	// duplicate and is dropped before forwarding, so a previous hop cannot
 	// replay one record indefinitely and make every downstream hop re-process it.
-	if len(decrypted) >= TunnelIDSize+TunnelIVSize {
-		iv := decrypted[TunnelIDSize : TunnelIDSize+TunnelIVSize]
+	if len(processed) >= TunnelIDSize+TunnelIVSize {
+		iv := processed[TunnelIDSize : TunnelIDSize+TunnelIVSize]
 		if p.isDuplicateIV(iv) {
 			log.WithFields(logger.Fields{
 				"at":        "(Participant) Process",
@@ -357,10 +357,10 @@ func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, decrypt
 		}
 	}
 
-	// Use the next hop tunnel ID from the build record, not from decrypted payload.
+	// Use the next hop tunnel ID from the build record, not from the payload.
 	// Per I2P Tunnel Message spec, the cleartext 4-byte ID in a transit message is
 	// the ID of the next hop, and the participant learned that value from its own
-	// build record, so the build record is the authoritative source. The decrypted
+	// build record, so the build record is the authoritative source. The processed
 	// record does carry the same ID at bytes 0..3 as unauthenticated framing, but
 	// trusting it would let a previous hop redirect the message by rewriting a
 	// cleartext field.
@@ -371,9 +371,63 @@ func (p *Participant) Process(encryptedData []byte) (nextHopID TunnelID, decrypt
 		"next_hop_id": nextHopID,
 	}).Debug("Participant processed tunnel message")
 
-	// Return the decrypted data (which still contains inner encryption layers)
-	// and the next hop ID for routing
-	return nextHopID, decrypted, nil
+	return nextHopID, processed, nil
+}
+
+// touch updates the last activity timestamp to track tunnel usage.
+// It only updates if >= activityTimestampGranularitySec seconds have passed.
+func (p *Participant) touch() {
+	nowNano := time.Now().UnixNano()
+	lastNano := p.lastActivity.Load()
+	if (nowNano-lastNano)/1e9 >= activityTimestampGranularitySec {
+		// Use CompareAndSwap to handle concurrent updates without mutex
+		p.lastActivity.CompareAndSwap(lastNano, nowNano)
+	}
+}
+
+// IsGateway reports whether this hop is the tunnel's inbound gateway.
+func (p *Participant) IsGateway() bool {
+	return p.gateway != nil
+}
+
+// IsEndpoint reports whether this hop is the tunnel's outbound endpoint.
+func (p *Participant) IsEndpoint() bool {
+	return p.endpoint != nil
+}
+
+// Wrap splits an I2NP message into encrypted tunnel messages for the next hop.
+// Only valid for an inbound gateway.
+func (p *Participant) Wrap(msgBytes []byte) ([][]byte, error) {
+	if p.gateway == nil {
+		return nil, ErrNotGateway
+	}
+	p.touch()
+	records, err := p.gateway.SendWithDelivery(msgBytes, LocalDelivery())
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i], err = p.encryption.Encrypt(records[i]); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
+// Deliver unpacks a processed tunnel message and hands on the messages in it.
+// Only valid for an outbound endpoint.
+func (p *Participant) Deliver(processed []byte) error {
+	if p.endpoint == nil {
+		return ErrNotEndpoint
+	}
+	return p.endpoint.Receive(processed)
+}
+
+// stop releases the endpoint's background cleanup, if there is one.
+func (p *Participant) stop() {
+	if p.endpoint != nil {
+		p.endpoint.Stop()
+	}
 }
 
 // TunnelID returns this participant's tunnel ID.

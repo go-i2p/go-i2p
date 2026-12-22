@@ -16,10 +16,7 @@
 //	   -> destGW receives the type-19 TunnelGateway addressed at the destination
 //
 // The destGW boundary is the honest end of what this chain test proves: it stops
-// at the type-19 the endpoint emits for a REMOTE destination. Turning that
-// type-19 into layered TunnelData on the destination's inbound tunnel is the
-// inbound-gateway (IBGW) role, now implemented by tunnelGatewayDispatcher
-// (I2P-023) and covered by TestEvidence_TunnelGatewayIsInjectedIntoInboundTunnel.
+// at the type-19 the endpoint emits for a REMOTE destination.
 // This chain test still asserts on the garlic envelope that genuinely completed
 // the tunnel, not on remote-client delivery, and says so.
 
@@ -151,7 +148,7 @@ func (c *e2eOutboundChain) AddTunnel(t *testing.T) *tunnel.TunnelState {
 	// hopC terminates the tunnel. The records carry DTTunnel instructions for the
 	// destination gateway, so the endpoint delegates to its forwarder - its own
 	// production InboundMessageHandler - which emits the type-19.
-	endpoint, err := tunnel.NewEndpoint(ot.receiveIDs[2], encapEncryptor(t, ot.keys[2]), func([]byte) error {
+	endpoint, err := tunnel.NewEndpoint(ot.receiveIDs[2], endpointHop{encapEncryptor(t, ot.keys[2])}, func([]byte) error {
 		return oops.Errorf("chain endpoint ran its local handler for a DTTunnel delivery")
 	})
 	require.NoError(t, err)

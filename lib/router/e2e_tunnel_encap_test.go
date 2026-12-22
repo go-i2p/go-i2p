@@ -148,6 +148,12 @@ func encapEncryptor(t *testing.T, k encapHopKeys) cryptotunnel.TunnelEncryptor {
 	return enc
 }
 
+// endpointHop recovers the message at an outbound endpoint, which encrypts like
+// every other hop.
+type endpointHop struct{ cryptotunnel.TunnelEncryptor }
+
+func (h endpointHop) Decrypt(data []byte) ([]byte, error) { return h.Encrypt(data) }
+
 // encapTunnel is a ready outbound tunnel plus the per-hop keys and receive IDs
 // the test needs in order to register matching relays.
 type encapTunnel struct {
@@ -282,7 +288,7 @@ func TestE2E_I2CPBytesCrossRealTunnelRelays(t *testing.T) {
 	garlicMgr, err := i2np.GenerateGarlicSessionManager()
 	require.NoError(t, err)
 
-	endpoint, err := tunnel.NewEndpoint(ot.receiveIDs[2], encapEncryptor(t, ot.keys[2]), func([]byte) error {
+	endpoint, err := tunnel.NewEndpoint(ot.receiveIDs[2], endpointHop{encapEncryptor(t, ot.keys[2])}, func([]byte) error {
 		return oops.Errorf("local handler must not run for DTTunnel delivery")
 	})
 	require.NoError(t, err)
@@ -392,7 +398,7 @@ func TestE2E_OutboundRecordsAreLayeredByEveryHop(t *testing.T) {
 
 func mustEncapPeel(t *testing.T, record []byte, keys encapHopKeys) []byte {
 	t.Helper()
-	out, err := encapEncryptor(t, keys).Decrypt(record)
+	out, err := encapEncryptor(t, keys).Encrypt(record)
 	require.NoError(t, err)
 	return out
 }

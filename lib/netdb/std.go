@@ -963,6 +963,16 @@ func (db *StdNetDB) validateSingleRouterInfo(ri router_info.RouterInfo, now time
 	if err := db.validatePublishedTimestamp(ri, hash, now); err != nil {
 		return verifiedRouterEntry{}, false
 	}
+	// Reseed and local-netDb imports bypass the DatabaseStore ingestion path,
+	// so enforce the netId match here too: a shared netDb directory can carry
+	// RouterInfos from a foreign network (i2pd deletes them on import).
+	if err := db.verifyRouterInfoNetworkID(ri); err != nil {
+		log.WithFields(logger.Fields{
+			"hash":  hash,
+			"error": err.Error(),
+		}).Warn("Rejecting RouterInfo from reseed: foreign network")
+		return verifiedRouterEntry{}, false
+	}
 	return verifiedRouterEntry{hash: hash, ri: ri}, true
 }
 
@@ -1246,6 +1256,30 @@ func (db *StdNetDB) validateRouterInfo(key common.Hash, ri router_info.RouterInf
 		return err
 	}
 
+	return nil
+}
+
+// verifyRouterInfoNetworkID enforces only the netId match, independent of the
+// strict missing-option validation. It is used on the file/local-import paths
+// (disk load and reseed), which must reject RouterInfos advertising a foreign
+// netId even when strict option validation is disabled — matching i2pd, which
+// deletes foreign-netId RouterInfos imported from disk.
+func (db *StdNetDB) verifyRouterInfoNetworkID(ri router_info.RouterInfo) error {
+	options := ri.Options()
+	opts, err := options.ToGoMap()
+	if err != nil {
+		return oops.Errorf("failed to read RouterInfo options: %w", err)
+	}
+
+	netID, ok := opts["netId"]
+	if !ok || netID == "" {
+		// Missing netId: only rejected under strict validation (see
+		// verifyRouterInfoNetwork); the netId-match rule alone cannot judge it.
+		return nil
+	}
+	if netID != db.routerInfoExpectedNetID {
+		return oops.Errorf("RouterInfo netId %q does not match network %q", netID, db.routerInfoExpectedNetID)
+	}
 	return nil
 }
 
@@ -1601,6 +1635,13 @@ func (db *StdNetDB) loadAndParseRouterInfo(filePath string) (*router_info.Router
 	// ones must be verified too in case the netdb directory was tampered with.
 	if err := verifyRouterInfoSignature(*entry.RouterInfo); err != nil {
 		return nil, oops.Errorf("RouterInfo signature verification failed: %w", err)
+	}
+
+	// Reject RouterInfos advertising a foreign netId (e.g. a netDb directory
+	// shared with a Java I2P or i2pd router on another network), matching
+	// i2pd, which deletes such entries on import.
+	if err := db.verifyRouterInfoNetworkID(*entry.RouterInfo); err != nil {
+		return nil, err
 	}
 
 	return entry.RouterInfo, nil

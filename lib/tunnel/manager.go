@@ -95,6 +95,11 @@ type ParticipantManager struct {
 	rejectCountTotal  uint64 // Total rejections due to limits
 	rejectCountRecent uint64 // Recent rejections (reset periodically)
 
+	// endpointHandler and endpointForwarder receive the messages leaving tunnels
+	// that end here. Guarded by mu.
+	endpointHandler   func(TunnelID) MessageHandler
+	endpointForwarder MessageForwarder
+
 	// stopChan signals the cleanup goroutine to stop
 	stopChan chan struct{}
 	// stopOnce ensures Stop() is idempotent and safe to call multiple times
@@ -206,7 +211,8 @@ func (m *ParticipantManager) RemoveParticipant(tunnelID TunnelID) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.participants[tunnelID]; exists {
+	if p, exists := m.participants[tunnelID]; exists {
+		p.stop()
 		delete(m.participants, tunnelID)
 		log.WithFields(logger.Fields{
 			"at":        "Manager.RemoveParticipant",
@@ -575,9 +581,10 @@ func (m *ParticipantManager) EvaluateBuildBandwidth(minKBps, requestedKBps uint3
 // - layerKey, ivKey: Keys for tunnel layer decryption
 // - nextHopIdent: Router hash of the next hop for routing (may be empty)
 // - nextHopTunnel: Tunnel ID at the next hop for routing (0 = direct to router)
+// - flag: The build record's flag, FlagIBGW or FlagOBEP at the ends of a tunnel
 //
 // Returns an error if registration fails.
-func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash common.Hash, expiry time.Time, layerKey, ivKey session_key.SessionKey, nextHopIdent common.Hash, nextHopTunnel TunnelID) error {
+func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash common.Hash, expiry time.Time, layerKey, ivKey session_key.SessionKey, nextHopIdent common.Hash, nextHopTunnel TunnelID, flag int) error {
 	// Calculate lifetime from expiry
 	lifetime := time.Until(expiry)
 	if lifetime <= 0 {
@@ -596,23 +603,23 @@ func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash c
 		return oops.Errorf("cannot register participant for tunnel %d: IV key is zero", tunnelID)
 	}
 
-	// Create the tunnel decryption using the layer and IV keys from the build request
+	// Create the tunnel encryption using the layer and IV keys from the build request
 	// Convert session_key.SessionKey to tunnel.TunnelKey (both are [32]byte)
 	var tunnelLayerKey, tunnelIVKey tunnel.TunnelKey
 	copy(tunnelLayerKey[:], layerKey[:])
 	copy(tunnelIVKey[:], ivKey[:])
 
-	decryption, err := tunnel.NewAESEncryptor(tunnelLayerKey, tunnelIVKey)
+	encryption, err := tunnel.NewAESEncryptor(tunnelLayerKey, tunnelIVKey)
 	if err != nil {
-		return oops.Errorf("failed to create tunnel decryption: %w", err)
+		return oops.Errorf("failed to create tunnel encryption: %w", err)
 	}
 
-	// Create the participant with proper decryption and next hop routing info
+	// Create the participant with proper encryption and next hop routing info
 	now := time.Now()
 	participant := &Participant{
 		tunnelID:      tunnelID,
 		createdAt:     now,
-		decryption:    decryption,
+		encryption:    encryption,
 		nextHopIdent:  nextHopIdent,
 		nextHopTunnel: nextHopTunnel,
 	}
@@ -625,9 +632,14 @@ func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash c
 	participant.lastActivity.Store(now.UnixNano())
 	participant.idleTimeout.Store(int64(DefaultIdleTimeout))
 
+	if err := m.assignRole(participant, flag); err != nil {
+		return err
+	}
+
 	// Add to tracking
 	err = m.AddParticipant(participant)
 	if err != nil {
+		participant.stop()
 		return oops.Errorf("failed to add participant: %w", err)
 	}
 
@@ -641,6 +653,45 @@ func (m *ParticipantManager) RegisterParticipant(tunnelID TunnelID, sourceHash c
 		"lifetime":        lifetime,
 	}).Debug("registered participating tunnel")
 
+	return nil
+}
+
+// SetEndpointDelivery configures where messages go when they leave a tunnel that
+// ends at this router: handler gets those addressed to us, forwarder the rest.
+func (m *ParticipantManager) SetEndpointDelivery(handler func(TunnelID) MessageHandler, forwarder MessageForwarder) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.endpointHandler = handler
+	m.endpointForwarder = forwarder
+}
+
+// assignRole sets up the participant as a gateway or endpoint if flag says so.
+func (m *ParticipantManager) assignRole(p *Participant, flag int) error {
+	// The participant adds our layer itself, so its gateway or endpoint has none.
+	noLayers := &LayeredEncryptor{}
+	switch flag & (FlagIBGW | FlagOBEP) {
+	case FlagIBGW | FlagOBEP:
+		return oops.Errorf("tunnel %d cannot have us as both gateway and endpoint", p.tunnelID)
+	case FlagIBGW:
+		gateway, err := NewGateway(p.tunnelID, noLayers, p.nextHopTunnel)
+		if err != nil {
+			return oops.Wrapf(err, "failed to create gateway for tunnel %d", p.tunnelID)
+		}
+		p.gateway = gateway
+	case FlagOBEP:
+		m.mu.RLock()
+		handler, forwarder := m.endpointHandler, m.endpointForwarder
+		m.mu.RUnlock()
+		if handler == nil || forwarder == nil {
+			return oops.Errorf("cannot be the endpoint of tunnel %d: delivery not configured", p.tunnelID)
+		}
+		endpoint, err := NewEndpoint(p.tunnelID, noLayers, handler(p.tunnelID))
+		if err != nil {
+			return oops.Wrapf(err, "failed to create endpoint for tunnel %d", p.tunnelID)
+		}
+		endpoint.SetForwarder(forwarder)
+		p.endpoint = endpoint
+	}
 	return nil
 }
 
@@ -754,11 +805,11 @@ func (m *ParticipantManager) categorizeParticipants() (expired, idle []TunnelID)
 
 // removeParticipants deletes the specified tunnel IDs from the participants map.
 func (m *ParticipantManager) removeParticipants(expired, idle []TunnelID) {
-	for _, id := range expired {
-		delete(m.participants, id)
-	}
-	for _, id := range idle {
-		delete(m.participants, id)
+	for _, ids := range [][]TunnelID{expired, idle} {
+		for _, id := range ids {
+			m.participants[id].stop()
+			delete(m.participants, id)
+		}
 	}
 }
 
@@ -807,6 +858,9 @@ func (m *ParticipantManager) Stop() {
 
 	m.mu.Lock()
 	participantCount := len(m.participants)
+	for _, p := range m.participants {
+		p.stop()
+	}
 	m.participants = make(map[TunnelID]*Participant)
 	m.mu.Unlock()
 

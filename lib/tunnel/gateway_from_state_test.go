@@ -118,7 +118,7 @@ func TestCreatorGateway_SendsAndPeelsWithRetainedKeys(t *testing.T) {
 	for hop := 0; hop < hopCnt; hop++ {
 		enc, err := tunnel.NewAESEncryptor(layerKeys[hop], ivKeys[hop])
 		require.NoError(t, err)
-		current, err = enc.Decrypt(current)
+		current, err = enc.Encrypt(current)
 		require.NoError(t, err, "hop %d must peel its layer", hop)
 	}
 
@@ -207,12 +207,12 @@ func TestNewGatewayFromStateUncached(t *testing.T) {
 
 	enc0, err := tunnel.NewAESEncryptor(layerKeys[0], ivKeys[0])
 	require.NoError(t, err)
-	after0, err := enc0.Decrypt(record)
+	after0, err := enc0.Encrypt(record)
 	require.NoError(t, err)
 
 	enc1, err := tunnel.NewAESEncryptor(layerKeys[1], ivKeys[1])
 	require.NoError(t, err)
-	final, err := enc1.Decrypt(after0)
+	final, err := enc1.Encrypt(after0)
 	require.NoError(t, err)
 
 	assertValidChecksum(t, final)
