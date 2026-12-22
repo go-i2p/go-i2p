@@ -260,6 +260,8 @@ type Session struct {
 	garlic       *i2np.GarlicSessionManager
 	garlicKey    [32]byte
 	garlicClosed bool
+
+	attachments leaseSetAttachments
 }
 
 // StorePrivateKeys stores client-provided encryption keys from CreateLeaseSet2.

@@ -1858,7 +1858,7 @@ func (s *Server) routeMessageExpiresWithStatus(session *Session, messageID uint3
 		return
 	}
 
-	s.dispatchToMessageRouter("routeMessageExpiresWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, sendMsg.Expiration, sendMsg.Nonce, statusCallback)
+	s.dispatchToMessageRouter("routeMessageExpiresWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, sendMsg.Expiration, sendMsg.Nonce, sendMsg.Flags, statusCallback)
 }
 
 // routeMessageWithStatus routes a message asynchronously with delivery status tracking.
@@ -1920,7 +1920,7 @@ func (s *Server) routeMessageWithStatus(session *Session, messageID uint32, send
 		return
 	}
 
-	s.dispatchToMessageRouter("routeMessageWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, 0, sendMsg.Nonce, statusCallback)
+	s.dispatchToMessageRouter("routeMessageWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, 0, sendMsg.Nonce, 0, statusCallback)
 }
 
 // buildStatusCallback creates a status callback that sends the asynchronous
@@ -1956,7 +1956,7 @@ func logDestinationResolutionFailure(caller string, sessionID uint16, messageID 
 // dispatchToMessageRouter routes a message through the message router if available.
 // Logs routing failures but does not return errors since the status callback
 // is already invoked by RouteOutboundMessage.
-func (s *Server) dispatchToMessageRouter(caller string, session *Session, messageID uint32, destination common.Hash, destPubKey [32]byte, payload []byte, expiration uint64, nonce uint32, statusCallback func(uint32, uint8, uint32, uint32)) {
+func (s *Server) dispatchToMessageRouter(caller string, session *Session, messageID uint32, destination common.Hash, destPubKey [32]byte, payload []byte, expiration uint64, nonce uint32, flags uint16, statusCallback func(uint32, uint8, uint32, uint32)) {
 	if s.messageRouter == nil {
 		log.WithFields(logger.Fields{
 			"at":          "i2cp.Server." + caller,
@@ -1976,6 +1976,7 @@ func (s *Server) dispatchToMessageRouter(caller string, session *Session, messag
 		ExpirationMs:      expiration,
 		Nonce:             nonce,
 		StatusCallback:    statusCallback,
+		Flags:             flags,
 	})
 	if err != nil {
 		log.WithFields(logger.Fields{
