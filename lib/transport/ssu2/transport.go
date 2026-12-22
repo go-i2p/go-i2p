@@ -1516,10 +1516,23 @@ func (t *SSU2Transport) dialOutbound(remoteAddr *net.UDPAddr, dialConfig *ssu2no
 	listener := t.listener
 	t.identityMu.RUnlock()
 
+	var conn *ssu2noise.SSU2Conn
+	var err error
 	if listener != nil {
-		return listener.DialSSU2ViaListener(t.ctx, remoteAddr, dialConfig)
+		conn, err = listener.DialSSU2ViaListener(t.ctx, remoteAddr, dialConfig)
+	} else {
+		conn, err = ssu2noise.DialSSU2WithHandshakeContext(t.ctx, nil, remoteAddr, dialConfig)
 	}
-	return ssu2noise.DialSSU2WithHandshakeContext(t.ctx, nil, remoteAddr, dialConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	// go-noise fills the remote address with dialConfig.RouterHash, which is our
+	// own hash. Relay and peer test signatures cover the peer's.
+	if addr, ok := conn.RemoteAddr().(*ssu2noise.SSU2Addr); ok && dialConfig.RemoteRouterHash != nil {
+		addr.UpdateRouterHash(*dialConfig.RemoteRouterHash)
+	}
+	return conn, nil
 }
 
 // prepareDialConfig creates the dial configuration for an outbound SSU2 session.
