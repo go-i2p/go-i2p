@@ -303,6 +303,10 @@ const (
 	// perPeerQueryTimeout clamps each peer query within a batch so one slow
 	// peer does not consume most of the caller's global lookup budget.
 	perPeerQueryTimeout = 8 * time.Second
+
+	// slowPeerGrace is how long a round waits for the remaining peers once one
+	// of them has suggested others to ask.
+	slowPeerGrace = time.Second
 )
 
 // performRemoteLookup executes an iterative Kademlia lookup in a goroutine.
@@ -482,19 +486,23 @@ func (kr *KademliaResolver) selectClosestUnqueried(routingKey common.Hash, unque
 }
 
 // queryBatchParallel queries multiple peers concurrently and collects their results.
+// It returns as soon as one peer has the RouterInfo, and stops waiting for slow
+// peers slowPeerGrace after the first one that returns suggestions.
 func (kr *KademliaResolver) queryBatchParallel(ctx context.Context, peers []common.Hash, target common.Hash, resolveSuggestedPeers, exploration bool) []iterativeQueryResult {
-	resultsCh := make(chan iterativeQueryResult, len(peers))
-	var wg sync.WaitGroup
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
 
+	resultsCh := make(chan iterativeQueryResult, len(peers))
 	for _, peer := range peers {
-		wg.Add(1)
 		safeGo("queryBatchParallel", func() {
-			defer wg.Done()
-			queryCtx, cancel := withClampedTimeout(ctx, perPeerQueryTimeout)
+			var result iterativeQueryResult
+			defer func() { resultsCh <- result }()
+
+			queryCtx, cancel := withClampedTimeout(batchCtx, perPeerQueryTimeout)
 			defer cancel()
 
 			ri, err := kr.queryPeer(queryCtx, peer, target, resolveSuggestedPeers, exploration)
-			result := iterativeQueryResult{ri: ri, err: err}
+			result = iterativeQueryResult{ri: ri, err: err}
 
 			// Extract suggestions from SearchReplyError
 			var searchReplyErr *SearchReplyError
@@ -506,17 +514,32 @@ func (kr *KademliaResolver) queryBatchParallel(ctx context.Context, peers []comm
 					"suggestions": len(searchReplyErr.Suggestions),
 				}).Debug("Peer returned suggestions for iterative follow-up")
 			}
-
-			resultsCh <- result
 		})
 	}
 
-	wg.Wait()
-	close(resultsCh)
+	return collectBatchResults(ctx, resultsCh, len(peers))
+}
 
-	results := make([]iterativeQueryResult, 0, len(peers))
-	for r := range resultsCh {
-		results = append(results, r)
+func collectBatchResults(ctx context.Context, resultsCh <-chan iterativeQueryResult, count int) []iterativeQueryResult {
+	results := make([]iterativeQueryResult, 0, count)
+	var grace <-chan time.Time
+	for len(results) < count {
+		select {
+		case r := <-resultsCh:
+			results = append(results, r)
+			if r.ri != nil {
+				return results
+			}
+			if grace == nil && len(r.suggestions) > 0 {
+				timer := time.NewTimer(slowPeerGrace)
+				defer timer.Stop()
+				grace = timer.C
+			}
+		case <-grace:
+			return results
+		case <-ctx.Done():
+			return results
+		}
 	}
 	return results
 }
