@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -847,6 +848,7 @@ func (p *Pool) CleanupExpiredTunnels(maxAge time.Duration) {
 	}
 
 	if len(expired) > 0 {
+		p.cachedDirty.Store(true)
 		log.WithFields(logger.Fields{
 			"at":            "(Pool) cleanupExpiredTunnels",
 			"phase":         "tunnel_build",
@@ -1286,7 +1288,7 @@ func (p *Pool) logBuildFailure(err error, retry, maxRetries int, req *BuildTunne
 // preferring the first or last tunnel.
 func (p *Pool) SelectTunnel() *TunnelState {
 	// Lock-free read of cached active tunnels
-	active := p.getActiveTunnels()
+	active := p.withoutExpired(p.getActiveTunnels())
 	if len(active) == 0 {
 		log.WithFields(logger.Fields{
 			"at":          "(Pool) SelectTunnel",
@@ -1303,6 +1305,15 @@ func (p *Pool) SelectTunnel() *TunnelState {
 	// panics for n >= 1, which the len check above guarantees.
 	index := rand.UintN(uint(len(active)))
 	return active[index]
+}
+
+// withoutExpired leaves out tunnels past their lifetime, which their hops have
+// already dropped but maintenance has not removed yet.
+func (p *Pool) withoutExpired(tunnels []*TunnelState) []*TunnelState {
+	oldest := time.Now().Add(-p.config.TunnelLifetime)
+	return slices.DeleteFunc(slices.Clone(tunnels), func(t *TunnelState) bool {
+		return t.CreatedAt.Before(oldest)
+	})
 }
 
 // getActiveTunnels returns the cached active tunnel slice with lock-free read.

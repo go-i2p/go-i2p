@@ -96,3 +96,21 @@ func TestTunnelCleanup(t *testing.T) {
 	_, exists = pool.GetTunnel(TunnelID(2))
 	assert.True(t, exists)
 }
+
+// TestSelectTunnel_SkipsExpiredTunnels verifies that a tunnel is not used after
+// its lifetime, neither before nor after maintenance removes it.
+func TestSelectTunnel_SkipsExpiredTunnels(t *testing.T) {
+	pool := NewTunnelPool(&MockPeerSelector{})
+	defer pool.Stop()
+	tunnel := &TunnelState{ID: 1, State: TunnelReady, CreatedAt: time.Now()}
+	pool.AddTunnel(tunnel)
+	require.NotNil(t, pool.SelectTunnel())
+
+	tunnel.CreatedAt = time.Now().Add(-pool.config.TunnelLifetime - time.Second)
+	assert.Nil(t, pool.SelectTunnel(), "expired but not removed yet")
+
+	pool.mutex.Lock()
+	pool.cleanupExpiredTunnelsLocked()
+	pool.mutex.Unlock()
+	assert.Empty(t, pool.getActiveTunnels(), "removed by maintenance")
+}
