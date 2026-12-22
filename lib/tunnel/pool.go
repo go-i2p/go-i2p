@@ -1115,6 +1115,7 @@ func (p *Pool) prepareBuildRequest(excludePeers []common.Hash) BuildTunnelReques
 		IsInbound:                 p.config.IsInbound,
 		IsClientTunnel:            p.config.IsClientPool,
 		ClientSessionID:           sessionID,
+		OwnerPool:                 p,
 		UseShortBuild:             true, // Use modern STBM by default
 		ExcludePeers:              progressiveExclude,
 		RequireDirectConnectivity: true,          // FIX: Only select directly-contactable peers
@@ -1416,6 +1417,10 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 		"hop_count":  hopCount,
 	}).Debug("retrying tunnel build after timeout")
 
+	if err := p.checkRetryContext(); err != nil {
+		return err
+	}
+
 	builder := p.getTunnelBuilder()
 	if builder == nil {
 		return oops.Errorf("tunnel builder not set; cannot retry tunnel build for tunnel %d", tunnelID)
@@ -1424,6 +1429,7 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 	p.mutex.RLock()
 	routerHash := p.routerHash
 	provider := p.replyTunnelProvider
+	sessionID := p.clientSessionID
 	p.mutex.RUnlock()
 
 	replyTunnelID := TunnelID(0)
@@ -1440,6 +1446,8 @@ func (p *Pool) RetryTunnelBuild(tunnelID TunnelID, isInbound bool, hopCount int)
 	req := BuildTunnelRequest{
 		IsInbound:                 isInbound,
 		IsClientTunnel:            p.config.IsClientPool,
+		ClientSessionID:           sessionID,
+		OwnerPool:                 p,
 		HopCount:                  hopCount,
 		UseShortBuild:             true, // Modern STBM (type 25); legacy VTB (type 21) is rejected by current peers
 		ExcludePeers:              p.GetFailedPeers(),
