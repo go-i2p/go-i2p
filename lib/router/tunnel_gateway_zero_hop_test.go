@@ -60,9 +60,6 @@ func TestZeroHopTunnelGateway_DeliversLocally(t *testing.T) {
 	calls := 0
 	dispatcher := &tunnelGatewayDispatcher{
 		inboundPool: pool,
-		// sessions is intentionally nil: a zero-hop tunnel must never reach the
-		// session-to-hop-0 path, so if the branch is wrong this would error.
-		sessions: nil,
 		localDeliver: func(id tunnel.TunnelID, payload []byte) error {
 			calls++
 			deliveredTunnel = id
@@ -89,7 +86,6 @@ func TestZeroHopTunnelGateway_FailsClosedWithoutLocalDeliver(t *testing.T) {
 
 	dispatcher := &tunnelGatewayDispatcher{
 		inboundPool:  pool,
-		sessions:     nil,
 		localDeliver: nil,
 	}
 
@@ -130,7 +126,6 @@ func TestZeroHopTunnelGateway_ProductionClosureDispatchesInnerI2NP(t *testing.T)
 	// Mirror the production closure from wireTunnelGatewayHandler.
 	dispatcher := &tunnelGatewayDispatcher{
 		inboundPool: pool,
-		sessions:    nil,
 		localDeliver: func(_ tunnel.TunnelID, payload []byte) error {
 			inner := &i2np.BaseI2NPMessage{}
 			if err := inner.UnmarshalBinary(payload); err != nil {
@@ -154,29 +149,4 @@ func TestZeroHopTunnelGateway_ProductionClosureDispatchesInnerI2NP(t *testing.T)
 		"the inner DeliveryStatus must reach the local processor exactly once")
 	assert.Equal(t, innerMsgID, handler.msgID,
 		"the dispatched message must be the inner I2NP from the type-19 payload")
-}
-
-// TestZeroHopTunnelGateway_NotConfusedWithMultiHop guards the branch boundary:
-// a multi-hop inbound tunnel with retained layers must still take the
-// layer-and-forward path (type-18 records to hop 0), NOT local delivery.
-func TestZeroHopTunnelGateway_NotConfusedWithMultiHop(t *testing.T) {
-	pool, tunnelID, hop0Hash := readyInboundPool(t, 3)
-
-	session := &recordingGatewaySession{}
-	localCalled := 0
-	dispatcher := &tunnelGatewayDispatcher{
-		inboundPool: pool,
-		sessions:    &recordingGatewayProvider{hash: hop0Hash, session: session},
-		localDeliver: func(_ tunnel.TunnelID, _ []byte) error {
-			localCalled++
-			return nil
-		},
-	}
-
-	require.NoError(t, dispatcher.HandleGateway(tunnelID, []byte("opaque multi-hop payload")))
-	assert.Zero(t, localCalled, "a multi-hop tunnel must not use local delivery")
-	assert.NotEmpty(t, session.sent, "a multi-hop tunnel must emit layered records to hop 0")
-	for _, m := range session.sent {
-		assert.Equal(t, i2np.I2NPMessageTypeTunnelData, m.Type())
-	}
 }

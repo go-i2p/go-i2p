@@ -19,12 +19,12 @@ type InboundHandlerRegistrar interface {
 	// RegisterExploratoryTunnel registers an inbound tunnel as a control-plane
 	// endpoint so that TunnelData messages addressed to it (e.g. build replies
 	// sent via TUNNEL delivery mode) reach the MessageProcessor instead of
-	// being dropped.
-	RegisterExploratoryTunnel(tunnelID tunnel.TunnelID) error
+	// being dropped. layers are the hops' keys in path order, empty for zero hops.
+	RegisterExploratoryTunnel(tunnelID tunnel.TunnelID, layers []tunnel.TunnelLayer) error
 	// RegisterClientTunnel registers an inbound client tunnel endpoint for message delivery to an I2CP session.
 	// sessionID identifies the owning I2CP session.
 	// The inbound handler implementation is responsible for creating the endpoint with proper session context.
-	RegisterClientTunnel(tunnelID tunnel.TunnelID, sessionID uint16) error
+	RegisterClientTunnel(tunnelID tunnel.TunnelID, sessionID uint16, layers []tunnel.TunnelLayer) error
 	// UnregisterTunnel removes a previously registered inbound tunnel endpoint.
 	// It is called when a tunnel fails or expires so the tunnel ID can be
 	// safely reused without receiving stale messages.
