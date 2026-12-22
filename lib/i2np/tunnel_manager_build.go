@@ -126,7 +126,7 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 	// (up to 30s) plus the outbound NTCP2/SSU2 dial and Noise handshake.
 	err = tm.sendBuildMessage(result, messageID)
 	if err != nil {
-		tm.cleanupFailedBuild(pool, result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(pool, result, messageID)
 		return nil, 0, peerHashes, oops.Wrapf(err, "failed to send build request")
 	}
 
@@ -195,7 +195,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 		req.IsInbound,
 		len(result.Hops),
 	); regErr != nil {
-		tm.cleanupFailedBuild(pool, result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(pool, result, messageID)
 		return oops.Wrapf(regErr, "failed to register pending build")
 	}
 
@@ -321,7 +321,7 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 	// W-1 fix: Also register exploratory zero-hop inbound tunnels as
 	// control-plane endpoints so they can receive messages via TunnelData.
 	if tm.inboundHandler != nil {
-		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.TunnelID); err != nil {
+		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.EndpointTunnelID, recordLayers(result.Records)); err != nil {
 			log.WithError(err).WithFields(logger.Fields{
 				"at":        "buildZeroHopInbound",
 				"tunnel_id": result.TunnelID,
@@ -336,7 +336,7 @@ func (tm *TunnelManager) registerZeroHopClientEndpoint(tunnelID tunnel.TunnelID,
 	if tm.inboundHandler == nil {
 		return
 	}
-	if err := tm.inboundHandler.RegisterClientTunnel(tunnelID, sessionID); err != nil {
+	if err := tm.inboundHandler.RegisterClientTunnel(tunnelID, sessionID, nil); err != nil {
 		log.WithError(err).WithFields(logger.Fields{
 			"at":         "registerZeroHopClientEndpoint",
 			"tunnel_id":  tunnelID,
@@ -551,8 +551,8 @@ func (tm *TunnelManager) resetPendingBuildCreatedAt(messageID int) {
 }
 
 // cleanupFailedBuild removes tunnel and pending build request on send failure
-func (tm *TunnelManager) cleanupFailedBuild(pool *tunnel.Pool, tunnelID tunnel.TunnelID, messageID int, isInbound bool) {
-	pool.RemoveTunnel(tunnelID)
+func (tm *TunnelManager) cleanupFailedBuild(pool *tunnel.Pool, result *tunnel.TunnelBuildResult, messageID int) {
+	pool.RemoveTunnel(result.TunnelID)
 	tm.buildMutex.Lock()
 	delete(tm.pendingBuilds, messageID)
 	tm.buildMutex.Unlock()
