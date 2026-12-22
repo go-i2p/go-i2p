@@ -700,8 +700,8 @@ func TestHandleTunnelDataTransitFullIntegration(t *testing.T) {
 		inner[i] = byte(i % 256)
 	}
 
-	// Encrypt to create the full 1028-byte tunnel message
-	encryptedMsg, err := aesEncryptor.Encrypt(inner)
+	// Remove the hop's layer in advance, as the tunnel's creator does
+	encryptedMsg, err := aesEncryptor.Decrypt(inner)
 	require.NoError(t, err)
 	require.Equal(t, 1028, len(encryptedMsg), "encrypted message must be 1028 bytes")
 
