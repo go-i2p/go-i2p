@@ -17,11 +17,6 @@ it returns byte-identical, which is what lets us detect records modified in tran
 performed and a tampered tunnel is discarded. The default build expiration moved from 480 to the
 specified 600 seconds.
 
-Tunnels built for an I2CP session now go into that session's own pools. They were previously filed in the
-router's exploratory pools, so sessions timed out waiting for tunnels that had in fact been built. Build
-replies for session tunnels return through the router's exploratory tunnels, since a session's inbound
-endpoint accepts only garlic addressed to its destination.
-
 NTCP2 now performs the protocol handshake on inbound connections instead of the generic transport one,
 validates block ordering, verifies the `s=`/`i=`/`v=` address options before dialing, accepts unpadded
 I2P base64 and addresses published as `"NTCP"`, stops fragmenting I2NP messages across ChaChaPoly

@@ -56,19 +56,6 @@ func CreateSignedTestRouterInfo(tb testing.TB, options map[string]string, addrCf
 // the assertion to "did not crash".
 func CreateSignedTestRouterInfoAndKey(tb testing.TB, options map[string]string, addrCfg *RouterAddressConfig) (*router_info.RouterInfo, *ed25519.Ed25519PrivateKey) {
 	tb.Helper()
-	ri, signingKey, _ := createSignedTestRouter(tb, options, addrCfg)
-	return ri, signingKey
-}
-
-// CreateSignedTestRouterInfoAndEncryptionKey also returns the X25519 private key.
-func CreateSignedTestRouterInfoAndEncryptionKey(tb testing.TB) (*router_info.RouterInfo, []byte) {
-	tb.Helper()
-	ri, _, encryptionKey := createSignedTestRouter(tb, nil, nil)
-	return ri, encryptionKey
-}
-
-func createSignedTestRouter(tb testing.TB, options map[string]string, addrCfg *RouterAddressConfig) (*router_info.RouterInfo, *ed25519.Ed25519PrivateKey, []byte) {
-	tb.Helper()
 
 	if addrCfg == nil {
 		def := DefaultRouterAddressConfig()
@@ -86,7 +73,7 @@ func createSignedTestRouter(tb testing.TB, options map[string]string, addrCfg *R
 	ed25519PubKey := ed25519PubKeyRaw
 
 	// Generate X25519 encryption key pair
-	x25519PubKey, x25519PrivKey, err := curve25519.GenerateKeyPair()
+	x25519PubKey, _, err := curve25519.GenerateKeyPair()
 	require.NoError(tb, err, "Failed to generate X25519 key")
 
 	receivingPubKey, ok := x25519PubKey.(types.ReceivingPublicKey)
@@ -132,5 +119,5 @@ func createSignedTestRouter(tb testing.TB, options map[string]string, addrCfg *R
 	)
 	require.NoError(tb, err, "Failed to create RouterInfo")
 
-	return ri, &ed25519PrivKeyTyped, x25519PrivKey.Bytes()
+	return ri, &ed25519PrivKeyTyped
 }

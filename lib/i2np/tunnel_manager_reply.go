@@ -335,7 +335,7 @@ func (tm *TunnelManager) accountCorrelatedReplyWithoutTunnelState(req *buildRequ
 		"error":            replyErr,
 		"is_client_tunnel": req.isClientTunnel,
 	}).Warn("Counted failed tunnel build reply without tunnel state in pool")
-	tm.cleanupFailedTunnel(tm.resolvePool(req.ownerPool, req.isInbound), req.tunnelID)
+	tm.cleanupFailedTunnel(req.tunnelID, req.isInbound)
 }
 
 // logNoMatchingTunnel logs a warning when no building tunnel matches the reply.
@@ -378,7 +378,7 @@ func (tm *TunnelManager) updateTunnelBasedOnReply(matchingTunnel *tunnel.TunnelS
 		tm.handleSuccessfulBuild(matchingTunnel, messageID)
 	} else {
 		// Apply per-hop attribution for failed builds
-		if pool := tm.poolForMessage(messageID, matchingTunnel.IsInbound); pool != nil {
+		if pool := tm.getPoolForTunnel(matchingTunnel.IsInbound); pool != nil {
 			pool.MarkFailedHopsFromReply(matchingTunnel.Hops, responses)
 		}
 		tm.handleFailedBuild(matchingTunnel, messageID, replyErr)
@@ -389,7 +389,7 @@ func (tm *TunnelManager) updateTunnelBasedOnReply(matchingTunnel *tunnel.TunnelS
 func (tm *TunnelManager) handleSuccessfulBuild(matchingTunnel *tunnel.TunnelState, messageID int) {
 	buildTimeMs := float64(time.Since(matchingTunnel.CreatedAt).Milliseconds())
 	matchingTunnel.SetState(tunnel.TunnelReady)
-	if pool := tm.poolForMessage(messageID, matchingTunnel.IsInbound); pool != nil {
+	if pool := tm.getPoolForTunnel(matchingTunnel.IsInbound); pool != nil {
 		pool.InvalidateActiveCache()
 		// L-02: every hop that accepted this build proved itself not-full, so
 		// clear any soft-rejection backoff streak they had accumulated.
@@ -442,7 +442,7 @@ func (tm *TunnelManager) handleFailedBuild(matchingTunnel *tunnel.TunnelState, m
 		tm.inboundHandler.UnregisterTunnel(matchingTunnel.ID)
 	}
 
-	tm.cleanupFailedTunnel(tm.poolForMessage(messageID, matchingTunnel.IsInbound), matchingTunnel.ID)
+	tm.cleanupFailedTunnel(matchingTunnel.ID, matchingTunnel.IsInbound)
 }
 
 // findMatchingBuildingTunnel finds a tunnel that's currently building based on the message ID.
@@ -458,7 +458,7 @@ func (tm *TunnelManager) findMatchingBuildingTunnel(messageID int) *tunnel.Tunne
 	}
 
 	// Look up the tunnel state from the pool
-	pool := tm.resolvePool(req.ownerPool, req.isInbound)
+	pool := tm.getPoolForTunnel(req.isInbound)
 	tunnelState, exists := pool.GetTunnel(req.tunnelID)
 	if !exists {
 		log.WithField("tunnel_id", req.tunnelID).Warn("Tunnel state not found in pool")
@@ -476,8 +476,9 @@ func (tm *TunnelManager) findMatchingBuildingTunnel(messageID int) *tunnel.Tunne
 
 // cleanupFailedTunnel schedules removal of a failed tunnel from the pool after a delay.
 // Uses time.AfterFunc instead of time.Sleep to avoid blocking a goroutine.
-func (tm *TunnelManager) cleanupFailedTunnel(pool *tunnel.Pool, tunnelID tunnel.TunnelID) {
+func (tm *TunnelManager) cleanupFailedTunnel(tunnelID tunnel.TunnelID, isInbound bool) {
 	time.AfterFunc(1*time.Second, func() {
+		pool := tm.getPoolForTunnel(isInbound)
 		if pool != nil {
 			pool.RemoveTunnel(tunnelID)
 			log.WithField("tunnel_id", tunnelID).Debug("Cleaned up failed tunnel")
@@ -575,7 +576,7 @@ func (tm *TunnelManager) isRequestExpired(req *buildRequest, now time.Time, time
 
 // handleExpiredRequest marks tunnel as failed and schedules cleanup.
 func (tm *TunnelManager) handleExpiredRequest(req *buildRequest, msgID int, now time.Time) {
-	pool := tm.resolvePool(req.ownerPool, req.isInbound)
+	pool := tm.getPoolForTunnel(req.isInbound)
 	tunnelState, exists := pool.GetTunnel(req.tunnelID)
 	if !exists {
 		return
@@ -612,7 +613,7 @@ func (tm *TunnelManager) handleExpiredRequest(req *buildRequest, msgID int, now 
 		tm.inboundHandler.UnregisterTunnel(req.tunnelID)
 	}
 
-	tm.cleanupFailedTunnel(pool, req.tunnelID)
+	tm.cleanupFailedTunnel(req.tunnelID, req.isInbound)
 }
 
 // removeExpiredFromMap deletes expired build requests from the pending map.
@@ -677,7 +678,7 @@ func (tm *TunnelManager) processExpiredBuild(messageID int, req *buildRequest) {
 
 // markTunnelAsFailed marks a tunnel as failed and schedules cleanup.
 func (tm *TunnelManager) markTunnelAsFailed(req *buildRequest) {
-	pool := tm.resolvePool(req.ownerPool, req.isInbound)
+	pool := tm.getPoolForTunnel(req.isInbound)
 	tunnelState, exists := pool.GetTunnel(req.tunnelID)
 	if !exists {
 		return
@@ -693,7 +694,7 @@ func (tm *TunnelManager) markTunnelAsFailed(req *buildRequest) {
 		pool.RecordOutboundBuildTimeout()
 	}
 
-	tm.cleanupFailedTunnel(pool, req.tunnelID)
+	tm.cleanupFailedTunnel(req.tunnelID, req.isInbound)
 }
 
 // recordBuildTimeoutMetrics records timeout events to the appropriate time window.

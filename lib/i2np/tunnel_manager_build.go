@@ -113,7 +113,7 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 
 	peerHashes := tm.extractPeerHashes(result)
 	tunnelState := tm.createTunnelStateFromResult(result)
-	pool := tm.resolvePool(req.OwnerPool, req.IsInbound)
+	pool := tm.getPoolForTunnel(req.IsInbound)
 	pool.AddTunnel(tunnelState)
 	tm.trackPendingBuild(result, messageID, req)
 
@@ -126,7 +126,7 @@ func (tm *TunnelManager) prepareAndSendBuild(req tunnel.BuildTunnelRequest) (*tu
 	// (up to 30s) plus the outbound NTCP2/SSU2 dial and Noise handshake.
 	err = tm.sendBuildMessage(result, messageID)
 	if err != nil {
-		tm.cleanupFailedBuild(pool, result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(result.TunnelID, messageID, req.IsInbound)
 		return nil, 0, peerHashes, oops.Wrapf(err, "failed to send build request")
 	}
 
@@ -178,8 +178,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 	// sendBuildMessage step above. Without this, the pre-send delay is subtracted
 	// from the reply window and the pool can expire the tunnel while its build
 	// reply is still legitimately in flight.
-	pool := tm.resolvePool(req.OwnerPool, req.IsInbound)
-	if pool != nil {
+	if pool := tm.getPoolForTunnel(req.IsInbound); pool != nil {
 		pool.ReanchorBuildStart(result.TunnelID)
 	}
 	time.AfterFunc(90*time.Second+buildExpireGrace, func() {
@@ -195,14 +194,8 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 		req.IsInbound,
 		len(result.Hops),
 	); regErr != nil {
-		tm.cleanupFailedBuild(pool, result.TunnelID, messageID, req.IsInbound)
+		tm.cleanupFailedBuild(result.TunnelID, messageID, req.IsInbound)
 		return oops.Wrapf(regErr, "failed to register pending build")
-	}
-
-	if req.OwnerPool != nil {
-		if setErr := tm.replyProcessor.SetPendingBuildRetry(result.TunnelID, req.OwnerPool.RetryTunnelBuild); setErr != nil {
-			log.WithError(setErr).WithField("tunnel_id", result.TunnelID).Warn("Failed to set build retry target")
-		}
 	}
 
 	// Store Noise transcript hashes for STBM reply AEAD decryption.
@@ -269,7 +262,7 @@ func (tm *TunnelManager) finalizePendingBuild(result *tunnel.TunnelBuildResult, 
 }
 
 // buildZeroHopInbound registers a zero-hop inbound tunnel directly into the
-// requesting inbound pool as Active. No peer is selected, no STBM is emitted, and no
+// inbound pool as Active. No peer is selected, no STBM is emitted, and no
 // pending build is tracked: we are simultaneously the inbound gateway and
 // inbound endpoint, so the tunnel is operational the moment its ID is
 // allocated. Returns the tunnel ID and a nil peer-hash slice.
@@ -291,7 +284,7 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 		Responses:       nil,
 		IsInbound:       true,
 	}
-	tm.resolvePool(req.OwnerPool, true).AddTunnel(state)
+	tm.inboundPool.AddTunnel(state)
 	log.WithFields(logger.Fields{
 		"at":               "BuildTunnelFromRequest",
 		"tunnel_id":        result.TunnelID,
@@ -300,11 +293,6 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 		"is_client_tunnel": req.IsClientTunnel,
 		"reason":           "zero-hop inbound tunnel registered as active without build message",
 	}).Info("Zero-hop inbound tunnel built")
-
-	if req.IsClientTunnel {
-		tm.registerZeroHopClientEndpoint(result.TunnelID, req.ClientSessionID)
-		return result.TunnelID, nil, nil
-	}
 
 	// After creating a zero-hop inbound tunnel (which can serve as a reply tunnel),
 	// immediately trigger outbound tunnel maintenance so that outbound tunnels can be built
@@ -320,7 +308,7 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 
 	// W-1 fix: Also register exploratory zero-hop inbound tunnels as
 	// control-plane endpoints so they can receive messages via TunnelData.
-	if tm.inboundHandler != nil {
+	if !req.IsClientTunnel && tm.inboundHandler != nil {
 		if err := tm.inboundHandler.RegisterExploratoryTunnel(result.TunnelID); err != nil {
 			log.WithError(err).WithFields(logger.Fields{
 				"at":        "buildZeroHopInbound",
@@ -330,19 +318,6 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 	}
 
 	return result.TunnelID, nil, nil
-}
-
-func (tm *TunnelManager) registerZeroHopClientEndpoint(tunnelID tunnel.TunnelID, sessionID uint16) {
-	if tm.inboundHandler == nil {
-		return
-	}
-	if err := tm.inboundHandler.RegisterClientTunnel(tunnelID, sessionID); err != nil {
-		log.WithError(err).WithFields(logger.Fields{
-			"at":         "registerZeroHopClientEndpoint",
-			"tunnel_id":  tunnelID,
-			"session_id": sessionID,
-		}).Warn("failed to register zero-hop client tunnel endpoint")
-	}
 }
 
 // createBuildRequestAndID validates prerequisites and creates the build request with message ID
@@ -510,7 +485,6 @@ func (tm *TunnelManager) trackPendingBuild(result *tunnel.TunnelBuildResult, mes
 		isInbound:       result.IsInbound,
 		isClientTunnel:  req.IsClientTunnel,
 		clientSessionID: req.ClientSessionID,
-		ownerPool:       req.OwnerPool,
 	}
 }
 
@@ -548,7 +522,8 @@ func (tm *TunnelManager) resetPendingBuildCreatedAt(messageID int) {
 }
 
 // cleanupFailedBuild removes tunnel and pending build request on send failure
-func (tm *TunnelManager) cleanupFailedBuild(pool *tunnel.Pool, tunnelID tunnel.TunnelID, messageID int, isInbound bool) {
+func (tm *TunnelManager) cleanupFailedBuild(tunnelID tunnel.TunnelID, messageID int, isInbound bool) {
+	pool := tm.getPoolForTunnel(isInbound)
 	pool.RemoveTunnel(tunnelID)
 	tm.buildMutex.Lock()
 	delete(tm.pendingBuilds, messageID)
