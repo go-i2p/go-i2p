@@ -17,6 +17,36 @@ type transportBuildReplyForwarder struct {
 	// ourHash and processor handle replies whose tunnel starts at this router.
 	ourHash   common.Hash
 	processor *i2np.MessageProcessor
+	// lookup finds a router we don't know and then calls found. It returns
+	// false if it can't. Nil disables lookups.
+	lookup func(router common.Hash, found func()) bool
+}
+
+// sendToRouter sends msg to a router, looking the router up first if needed.
+func (f *transportBuildReplyForwarder) sendToRouter(routerHash common.Hash, msg i2np.Message) error {
+	send := func() error {
+		session, err := f.sessionProvider.GetSessionByHash(routerHash)
+		if err != nil {
+			return oops.Wrapf(err, "failed to get session")
+		}
+		return session.QueueSendI2NP(msg)
+	}
+	err := send()
+	if err == nil || f.lookup == nil {
+		return err
+	}
+	started := f.lookup(routerHash, func() {
+		if err := send(); err != nil {
+			log.WithError(err).WithFields(logger.Fields{
+				"at":   "sendToRouter",
+				"peer": logutil.HashPrefix(routerHash),
+			}).Debug("failed to relay build message after looking up the router")
+		}
+	})
+	if started {
+		return nil
+	}
+	return err
 }
 
 // ForwardBuildReplyToRouter forwards a build reply message directly to a router.
@@ -26,12 +56,7 @@ type transportBuildReplyForwarder struct {
 func (f *transportBuildReplyForwarder) ForwardBuildReplyToRouter(routerHash common.Hash, messageID int, encryptedRecords []byte, inputMessageType int) error {
 	msg := f.createReplyMessage(messageID, encryptedRecords, inputMessageType)
 
-	session, err := f.sessionProvider.GetSessionByHash(routerHash)
-	if err != nil {
-		return oops.Wrapf(err, "failed to get session for build reply to %x", routerHash[:8])
-	}
-
-	if err := session.QueueSendI2NP(msg); err != nil {
+	if err := f.sendToRouter(routerHash, msg); err != nil {
 		return oops.Wrapf(err, "failed to send build reply to router %x", routerHash[:8])
 	}
 
@@ -59,12 +84,7 @@ func (f *transportBuildReplyForwarder) ForwardBuildReplyThroughTunnel(gatewayHas
 		return f.processor.ProcessMessage(gwMsg)
 	}
 
-	session, err := f.sessionProvider.GetSessionByHash(gatewayHash)
-	if err != nil {
-		return oops.Wrapf(err, "failed to get session for build reply via tunnel %d at %x", tunnelID, gatewayHash[:8])
-	}
-
-	if err := session.QueueSendI2NP(gwMsg); err != nil {
+	if err := f.sendToRouter(gatewayHash, gwMsg); err != nil {
 		return oops.Wrapf(err, "failed to send build reply through tunnel %d at %x", tunnelID, gatewayHash[:8])
 	}
 
@@ -102,12 +122,7 @@ func (f *transportBuildReplyForwarder) ForwardBuildRequestToRouter(routerHash co
 	msg.SetMessageID(messageID)
 	msg.SetData(body)
 
-	session, err := f.sessionProvider.GetSessionByHash(routerHash)
-	if err != nil {
-		return oops.Wrapf(err, "failed to get session to relay build request to %x", routerHash[:8])
-	}
-
-	if err := session.QueueSendI2NP(msg); err != nil {
+	if err := f.sendToRouter(routerHash, msg); err != nil {
 		return oops.Wrapf(err, "failed to relay build request to router %x", routerHash[:8])
 	}
 

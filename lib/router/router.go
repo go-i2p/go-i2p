@@ -141,6 +141,10 @@ type Router struct {
 	// asynchronously resolves suggested peers into local RouterInfos.
 	searchReplyPrefetcher *netdb.SearchReplyPrefetcher
 
+	// relayLookup is the prefetcher once it is ready, for tunnel builds that
+	// have to be passed on to a router we don't know.
+	relayLookup atomic.Pointer[netdb.SearchReplyPrefetcher]
+
 	// floodfillServer handles incoming DatabaseLookup requests when this router
 	// is configured as a floodfill router
 	floodfillServer *netdb.FloodfillServer

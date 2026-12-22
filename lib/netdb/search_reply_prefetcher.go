@@ -14,6 +14,7 @@ const (
 	defaultSuggestionLookupTimeout = 5 * time.Second
 	defaultSuggestionCooldown      = 2 * time.Minute
 	defaultSuggestionConcurrency   = 4
+	maxUnknownLookups              = 32
 )
 
 // SearchReplyPrefetcher resolves DatabaseSearchReply peer suggestions into
@@ -27,6 +28,7 @@ type SearchReplyPrefetcher struct {
 	lookupTimeout time.Duration
 	cooldown      time.Duration
 	sem           chan struct{}
+	unknownSem    chan struct{} // Limits LookupUnknown
 
 	mu          sync.Mutex
 	lastAttempt map[common.Hash]time.Time
@@ -53,6 +55,7 @@ func NewSearchReplyPrefetcher(db NetworkDatabase, pool *tunnel.Pool, transport L
 		lookupTimeout: lookupTimeout,
 		cooldown:      defaultSuggestionCooldown,
 		sem:           make(chan struct{}, maxConcurrent),
+		unknownSem:    make(chan struct{}, maxUnknownLookups),
 		lastAttempt:   make(map[common.Hash]time.Time),
 	}
 }
@@ -101,6 +104,32 @@ func (p *SearchReplyPrefetcher) prefetchPeer(targetKey, peerHash common.Hash) {
 		"target_key": logutil.HashPrefix(targetKey),
 		"peer":       logutil.HashPrefix(peerHash),
 	}).Debug("Resolved suggested peer RouterInfo")
+}
+
+// LookupUnknown looks up a router we have no RouterInfo for and calls found once
+// it is stored. It returns false, without calling found, if the router is already
+// known or too many lookups are running.
+func (p *SearchReplyPrefetcher) LookupUnknown(router common.Hash, found func()) bool {
+	if p == nil || p.resolver == nil || p.hasLocalRouterInfo(router) {
+		return false
+	}
+	select {
+	case p.unknownSem <- struct{}{}:
+	default:
+		return false
+	}
+	safeGo("SearchReplyPrefetcher.LookupUnknown", func() {
+		defer func() { <-p.unknownSem }()
+		if _, err := p.resolver.Lookup(router, p.lookupTimeout); err != nil {
+			log.WithError(err).WithFields(logger.Fields{
+				"at":   "SearchReplyPrefetcher.LookupUnknown",
+				"peer": logutil.HashPrefix(router),
+			}).Debug("Failed to look up unknown router")
+			return
+		}
+		found()
+	})
+	return true
 }
 
 func (p *SearchReplyPrefetcher) shouldSkipPeer(peerHash common.Hash) bool {
