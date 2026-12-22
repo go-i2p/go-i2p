@@ -251,6 +251,10 @@ type Session struct {
 	maintWg     sync.WaitGroup // Track maintenance goroutine
 	maintTicker *time.Ticker   // Ticker for LeaseSet maintenance
 
+	// requestedLeases holds the inbound tunnels in the last LeaseSet request.
+	// Only the session's tunnel monitor uses it.
+	requestedLeases map[tunnel.TunnelID]struct{}
+
 	// Client-provided encryption keys from CreateLeaseSet2 (for decrypting inbound messages)
 	clientEncryptionKeys map[uint16][]byte // KeyType -> Private key data
 }
