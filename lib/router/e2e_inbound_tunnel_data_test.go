@@ -77,12 +77,14 @@ func newInboundHarness(t *testing.T, hops int, sessions *i2cp.SessionManager) *i
 		p := i2np.NewMessageProcessor()
 		p.SetOurRouterHash(hash)
 		p.SetParticipantManager(participants)
-		p.SetBuildReplyForwarder(&transportBuildReplyForwarder{sessionProvider: h.net})
+		p.SetBuildReplyForwarder(&transportBuildReplyForwarder{sessionProvider: h.net, ourHash: hash, processor: p})
 		handler := NewInboundMessageHandler(sessions)
 		handler.SetParticipantManager(participants)
 		handler.SetSessionProvider(h.net)
 		handler.SetProcessor(p)
 		p.SetTunnelDataHandler(handler)
+		p.SetTunnelGatewayHandler(&tunnelGatewayDispatcher{relay: handler.relayGatewayMessage})
+		participants.SetEndpointDelivery(handler.createControlPlaneHandler, newRelayForwarder(handler, p, hash))
 		h.net.routers[hash] = p
 		return p, handler
 	}
@@ -123,21 +125,12 @@ func (h *inboundHarness) build(t *testing.T, req tunnel.BuildTunnelRequest) *tun
 	return state
 }
 
-// sendInto plays the inbound gateway: hop 0 gets the unencrypted records and
-// adds its layer like any other hop.
+// sendInto hands payload to the tunnel's gateway, as any other router would.
 func (h *inboundHarness) sendInto(t *testing.T, state *tunnel.TunnelState, payload []byte) {
 	t.Helper()
-	gw, err := tunnel.NewGateway(state.GatewayTunnelID, &mockTunnelEncryptor{}, state.GatewayTunnelID)
+	gateway, err := h.net.GetSessionByHash(state.Hops[0])
 	require.NoError(t, err)
-	records, err := gw.SendWithDelivery(payload, tunnel.LocalDelivery())
-	require.NoError(t, err)
-	hop0, err := h.net.GetSessionByHash(state.Hops[0])
-	require.NoError(t, err)
-	for _, record := range records {
-		var data [i2np.TunnelDataPayloadSize]byte
-		copy(data[:], record[tunnel.TunnelIDSize:])
-		require.NoError(t, hop0.QueueSendI2NP(i2np.NewTunnelDataMessage(state.GatewayTunnelID, data)))
-	}
+	require.NoError(t, gateway.QueueSendI2NP(i2np.NewTunnelGatewayMessage(state.GatewayTunnelID, payload)))
 }
 
 type deliveryStatusFunc func(msgID int)

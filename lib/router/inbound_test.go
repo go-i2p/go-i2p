@@ -721,6 +721,7 @@ func TestHandleTunnelDataTransitFullIntegration(t *testing.T) {
 		sessionIVKey,
 		nextHopHash,        // next hop ident
 		buildRecordNextHop, // THIS is what Process should return
+		0,
 	)
 	require.NoError(t, err)
 

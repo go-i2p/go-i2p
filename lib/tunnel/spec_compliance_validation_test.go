@@ -1638,6 +1638,7 @@ func TestCryptoAudit_ManagerUsesAESForParticipants(t *testing.T) {
 		layerKey, ivKey,
 		common.Hash{0x02}, // nextHopIdent
 		TunnelID(2),       // nextHopTunnel
+		0,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, 1, m.ParticipantCount())
@@ -1660,6 +1661,7 @@ func TestCryptoAudit_RegisterParticipantRejectsZeroKeys(t *testing.T) {
 	err := m.RegisterParticipant(
 		TunnelID(1), common.Hash{0x01}, time.Now().Add(10*time.Minute),
 		zeroKey, validKey, common.Hash{0x02}, TunnelID(2),
+		0,
 	)
 	require.Error(t, err, "zero layer key must be rejected")
 	assert.Contains(t, err.Error(), "layer key is zero")
@@ -1667,6 +1669,7 @@ func TestCryptoAudit_RegisterParticipantRejectsZeroKeys(t *testing.T) {
 	err = m.RegisterParticipant(
 		TunnelID(1), common.Hash{0x01}, time.Now().Add(10*time.Minute),
 		validKey, zeroKey, common.Hash{0x02}, TunnelID(2),
+		0,
 	)
 	require.Error(t, err, "zero IV key must be rejected")
 	assert.Contains(t, err.Error(), "IV key is zero")
@@ -1751,6 +1754,7 @@ func TestLegacyCrypto_ManagerRegistersWithAES(t *testing.T) {
 		layerKey, ivKey,
 		common.Hash{0x03}, // nextHopIdent
 		TunnelID(101),     // nextHopTunnel
+		0,
 	)
 	assert.NoError(t, err, "RegisterParticipant must work with AES keys (legacy crypto path)")
 }

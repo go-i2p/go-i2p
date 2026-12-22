@@ -41,6 +41,9 @@ func (r *Router) initializeMessageRouter() error {
 	if err := r.wireBuildRecordIdentity(); err != nil {
 		return oops.Wrapf(err, "failed to wire build-record identity")
 	}
+	if err := r.wireRelayDelivery(); err != nil {
+		return oops.Wrapf(err, "failed to wire relay delivery")
+	}
 	r.wireI2CPTunnelBuilder()
 
 	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("Message router initialized with NetDB, peer selection, session provider, tunnel data handler, garlic sessions, and garlic forwarding")
@@ -74,7 +77,6 @@ func (r *Router) wireParticipantManager() {
 	}
 	r.participantManager = tunnel.NewManagerWithConfig(tunnelCfg)
 	r.messageRouter.GetProcessor().SetParticipantManager(r.participantManager)
-	r.messageRouter.GetProcessor().SetBuildReplyForwarder(&transportBuildReplyForwarder{sessionProvider: r})
 	// Apply the no-transit policy: hidden mode or AcceptTunnels=false both
 	// require unconditional rejection of incoming tunnel build requests.
 	if r.cfg != nil && (r.cfg.Hidden || !r.cfg.AcceptTunnels) {
@@ -89,7 +91,7 @@ func (r *Router) wireParticipantManager() {
 	// Feed live transit forwarding rate (bytes/s) into build admission so
 	// requested/minimum bandwidth checks account for current relay load.
 	r.participantManager.SetTransitBandwidthProvider(r.participantManager.GetTransitBandwidthBytesPerSecond)
-	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("Participant manager and build reply forwarder wired into message processor")
+	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("Participant manager wired into message processor")
 }
 
 // wireTunnelDataHandler wires the inbound message handler as the TunnelData handler
@@ -110,15 +112,37 @@ func (r *Router) wireTunnelDataHandler() {
 	}
 }
 
+// wireRelayDelivery wires where data and build replies go when they leave a
+// tunnel that ends at this router.
+func (r *Router) wireRelayDelivery() error {
+	ourHash, err := r.getOurRouterHash()
+	if err != nil {
+		return oops.Wrapf(err, "failed to derive router hash")
+	}
+	processor := r.messageRouter.GetProcessor()
+	processor.SetBuildReplyForwarder(&transportBuildReplyForwarder{
+		sessionProvider: r,
+		ourHash:         ourHash,
+		processor:       processor,
+	})
+	if r.inboundHandler != nil {
+		r.participantManager.SetEndpointDelivery(
+			r.inboundHandler.createControlPlaneHandler,
+			newRelayForwarder(r.inboundHandler, processor, ourHash),
+		)
+	}
+	return nil
+}
+
 // wireTunnelGatewayHandler wires the handler for TunnelGateway (type 19)
-// messages sent directly to us for one of our own inbound tunnels.
+// messages, for our own inbound tunnels and those we are the gateway of.
 func (r *Router) wireTunnelGatewayHandler() {
 	var pool *tunnel.Pool
 	if r.tunnelManager != nil {
 		pool = r.tunnelManager.GetInboundPool()
 	}
 	processor := r.messageRouter.GetProcessor()
-	r.messageRouter.GetProcessor().SetTunnelGatewayHandler(&tunnelGatewayDispatcher{
+	dispatcher := &tunnelGatewayDispatcher{
 		inboundPool: pool,
 		localDeliver: func(_ tunnel.TunnelID, payload []byte) error {
 			inner := &i2np.BaseI2NPMessage{}
@@ -130,26 +154,40 @@ func (r *Router) wireTunnelGatewayHandler() {
 			inner.SetReceivedViaTunnel(true)
 			return processor.ProcessMessage(inner)
 		},
-	})
+	}
+	if r.inboundHandler != nil {
+		dispatcher.relay = r.inboundHandler.relayGatewayMessage
+	}
+	processor.SetTunnelGatewayHandler(dispatcher)
 	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("TunnelGateway IBGW dispatcher wired into message processor")
 }
 
-// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler for our own
-// inbound tunnels. We are their endpoint, so payloads are delivered locally
-// instead of travelling through the hops back to us.
+// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler. We are the
+// endpoint of our own inbound tunnels, so payloads for those are delivered
+// locally instead of travelling through the hops back to us. Payloads for
+// tunnels we are the gateway of are sent to the next hop.
 type tunnelGatewayDispatcher struct {
 	inboundPool *tunnel.Pool
 	// localDeliver processes a payload in our own router context.
 	localDeliver func(tunnelID tunnel.TunnelID, payload []byte) error
+	// relay sends a payload into another router's tunnel, or reports false if
+	// we are not the gateway of that tunnel.
+	relay func(tunnelID tunnel.TunnelID, payload []byte) (bool, error)
 }
 
-// HandleGateway delivers a TunnelGateway payload for one of our inbound tunnels.
+// HandleGateway delivers or relays a TunnelGateway payload.
 func (d *tunnelGatewayDispatcher) HandleGateway(tunnelID tunnel.TunnelID, payload []byte) error {
 	// BUG-4 fix: use the short-format minimum (9 bytes) as the floor so that
 	// valid 9–15 byte short I2NP messages are not rejected before the fallback
 	// path is attempted. The previous guard of < 16 was too strict.
 	if len(payload) < i2np.ShortI2NPHeaderSize {
 		return oops.Errorf("TunnelGateway payload too short: %d bytes", len(payload))
+	}
+
+	if d.relay != nil {
+		if handled, err := d.relay(tunnelID, payload); handled {
+			return err
+		}
 	}
 
 	if d.inboundPool == nil {

@@ -22,6 +22,10 @@ router's exploratory pools, so sessions timed out waiting for tunnels that had i
 replies for session tunnels return through the router's exploratory tunnels, since a session's inbound
 endpoint accepts only garlic addressed to its destination.
 
+The router now does its job at both ends of other routers' tunnels. As an inbound gateway it splits, encrypts
+and sends the messages it is given, and as an outbound endpoint it reassembles and delivers what comes out. It
+used to accept both roles and then drop the traffic.
+
 Messages from I2CP sessions are now encrypted with the session's own key. They used the router's published key,
 which showed every destination which router the client was running on. New Session messages are now also answered
 with a New Session Reply, so a conversation moves on to Existing Session messages instead of repeating the full
