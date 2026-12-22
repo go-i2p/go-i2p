@@ -98,6 +98,8 @@ func newClientTunnelHarness(t *testing.T, hops int) *clientTunnelHarness {
 		hop := i2np.NewMessageProcessor()
 		hop.SetOurRouterHash(hash)
 		hop.SetOurPrivateKey(key)
+		handler := NewInboundMessageHandler(nil)
+		participants.SetEndpointDelivery(handler.createControlPlaneHandler, newRelayForwarder(handler, hop, hash))
 		hop.SetParticipantManager(participants)
 		hop.SetBuildReplyForwarder(forwarder)
 		network.add(hash, hop)
