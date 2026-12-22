@@ -611,6 +611,34 @@ func sendAndReadI2NP(t testing.TB, sender, receiver *SSU2Session, msg i2np.Messa
 	}
 }
 
+// TestSessionIntegration_PeerTerminationClosesSession verifies that a session
+// closes its connection when the peer ends it, rather than only stopping its
+// workers and leaving the connection to answer the peer.
+func TestSessionIntegration_PeerTerminationClosesSession(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping SSU2 peer termination test in short mode")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverSess, clientSess := establishedSessionPair(t, ctx, "ssu2_peer_term")
+	closed := make(chan struct{})
+	serverSess.SetCleanupCallback(func() { close(closed) })
+
+	termination := make([]byte, 9)
+	termination[8] = byte(ssu2noise.TerminationIdleTimeout)
+	block := ssu2noise.NewSSU2Block(ssu2noise.BlockTypeTermination, termination)
+	require.NoError(t, clientSess.WriteBlocks([]*ssu2noise.SSU2Block{block, block, block}))
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session still open after the peer ended it")
+	}
+	assert.Error(t, serverSess.WriteBlocks([]*ssu2noise.SSU2Block{block}), "the connection must be closed")
+}
+
 // TestSessionIntegration_TypedMessages verifies that tunnel data and data
 // messages arrive as the types their handlers require.
 func TestSessionIntegration_TypedMessages(t *testing.T) {
