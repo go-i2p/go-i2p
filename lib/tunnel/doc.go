@@ -21,11 +21,11 @@
 //   - Gateway: the entry point. It receives a message from the network and
 //     forwards it into the tunnel with the first layer of encryption.
 //
-//   - Participant: a middle hop. It removes one layer of encryption and
-//     forwards the rest to the next hop. The Participant.Process() method
-//     handles the decryption and finds the next hop.
+//   - Participant: a middle hop. It adds one layer of encryption and forwards
+//     the message to the next hop. The Participant.Process() method handles
+//     the encryption and finds the next hop.
 //
-//   - Endpoint: the exit. It removes the final layer of encryption and
+//   - Endpoint: the exit. It recovers the original message and
 //     delivers the message to its destination or to the local router.
 //
 // # How messages flow

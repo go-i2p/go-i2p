@@ -195,12 +195,8 @@ func (h *InboundMessageHandler) CreateEndpointForSession(tunnelID tunnel.TunnelI
 		return nil, oops.Errorf("cannot create endpoint for session %d: I2CP session manager not configured", sessionID)
 	}
 
-	// Build the per-session garlic decryptor from the destination's ECIES key so
-	// inbound end-to-end-encrypted garlic can be decrypted before delivery.
-	decryptor := h.buildSessionGarlicDecryptor(sessionID)
-
 	// Create the message handler that decrypts and delivers messages to the I2CP session
-	messageHandler := h.createMessageHandler(sessionID, decryptor)
+	messageHandler := h.createMessageHandler(sessionID)
 
 	// Create the endpoint with the handler wired in
 	endpoint, err := tunnel.NewEndpoint(tunnelID, decryption, messageHandler)
@@ -500,13 +496,11 @@ func (h *InboundMessageHandler) decryptAndDeliver(tunnelID tunnel.TunnelID, data
 //     application payload from the Data clove(s).
 //  3. Looks up the I2CP session and queues each payload for delivery to the client.
 //
-// decryptor is the per-session garlic decryptor built from the destination's
-// encryption private key. When nil (no usable key), the handler falls back to
-// queuing the raw bytes so control/testing paths still function; this fallback
-// path cannot deliver real application data.
+// The key is looked up for every message, because a client supplies it with its
+// LeaseSet, after its first inbound tunnel exists.
 //
 // Returns a MessageHandler callback function.
-func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor *i2np.GarlicSessionManager) tunnel.MessageHandler {
+func (h *InboundMessageHandler) createMessageHandler(sessionID uint16) tunnel.MessageHandler {
 	return func(msgBytes []byte) error {
 		if h.sessionManager == nil {
 			return oops.Errorf("cannot deliver message for session %d: I2CP session manager not configured", sessionID)
@@ -522,7 +516,7 @@ func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor
 			return oops.Errorf("session %d not found", sessionID)
 		}
 
-		payloads, err := h.extractClientPayloads(sessionID, msgBytes, decryptor)
+		payloads, err := h.extractClientPayloads(session, msgBytes)
 		if err != nil {
 			return err
 		}
@@ -545,24 +539,11 @@ func (h *InboundMessageHandler) createMessageHandler(sessionID uint16, decryptor
 	}
 }
 
-// extractClientPayloads turns the reassembled inbound message bytes into the
-// application payload(s) that should be delivered to the I2CP client.
-//
-// For client traffic the bytes are an I2NP Garlic message encrypted to the
-// destination: it is decrypted with the session's ECIES key and the Data clove
-// payload(s) are returned. If the bytes are not a garlic message, or no
-// decryptor is available, the raw bytes are returned unchanged (best-effort
-// fallback) so non-garlic/control and legacy paths keep working.
-func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes []byte, decryptor *i2np.GarlicSessionManager) ([][]byte, error) {
-	if decryptor == nil {
-		log.WithFields(logger.Fields{
-			"at":         "extractClientPayloads",
-			"session_id": sessionID,
-			"reason":     "no garlic decryptor for session",
-		}).Error("refusing inbound payload without garlic decryptor")
-		return nil, oops.Errorf("no garlic decryptor available for session %d", sessionID)
-	}
-
+// extractClientPayloads decrypts the I2NP Garlic message addressed to the
+// session's destination and returns the payloads of its Data cloves. Anything
+// that is not garlic is rejected.
+func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msgBytes []byte) ([][]byte, error) {
+	sessionID := session.ID()
 	inner := &i2np.BaseI2NPMessage{}
 	if err := inner.UnmarshalBinary(msgBytes); err != nil {
 		if err2 := inner.UnmarshalShortI2NP(msgBytes); err2 != nil {
@@ -574,7 +555,12 @@ func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes
 		return nil, oops.Errorf("expected I2NP garlic message for session %d, got %v", sessionID, inner.Type())
 	}
 
-	payloads, err := i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
+	var payloads [][]byte
+	err := session.WithGarlicSessions(func(decryptor *i2np.GarlicSessionManager) error {
+		var err error
+		payloads, err = i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
+		return err
+	})
 	if err != nil {
 		log.WithFields(logger.Fields{
 			"at":         "extractClientPayloads",
@@ -585,56 +571,6 @@ func (h *InboundMessageHandler) extractClientPayloads(sessionID uint16, msgBytes
 	}
 
 	return payloads, nil
-}
-
-// buildSessionGarlicDecryptor constructs a per-session garlic decryptor from the
-// destination's ECIES-X25519 private key. Returns nil (with a warning) when the
-// session has no usable key, in which case inbound application data cannot be
-// decrypted for that session.
-func (h *InboundMessageHandler) buildSessionGarlicDecryptor(sessionID uint16) *i2np.GarlicSessionManager {
-	session, ok := h.sessionManager.GetSession(sessionID)
-	if !ok {
-		return nil
-	}
-
-	key, ok := session.ECIESDecryptionKey()
-	if !ok {
-		log.WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-			"reason":     "no ECIES private key available",
-		}).Warn("cannot build inbound garlic decryptor; inbound data delivery will be impaired")
-		return nil
-	}
-
-	decryptor, err := i2np.NewGarlicSessionManager(key)
-	if err != nil {
-		log.WithError(err).WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-		}).Error("failed to create inbound garlic decryptor for session")
-		return nil
-	}
-	return decryptor
-}
-
-// passthroughTunnelEncryptor is a no-op TunnelEncryptor used for exploratory /
-// reply inbound tunnels where build replies are delivered directly to our router
-// by the OBEP (NextIdent = our hash) without passing through the tunnel's
-// intermediate hop encryption layers.
-type passthroughTunnelEncryptor struct{}
-
-func (p *passthroughTunnelEncryptor) Encrypt(data []byte) ([]byte, error) {
-	return data, nil
-}
-
-func (p *passthroughTunnelEncryptor) Decrypt(data []byte) ([]byte, error) {
-	return data, nil
-}
-
-func (p *passthroughTunnelEncryptor) Type() cryptotunnel.TunnelEncryptionType {
-	// AES(0) is the passthrough identity type — no real encryption is applied.
-	return cryptotunnel.TunnelEncryptionAES
 }
 
 // createControlPlaneHandler returns a MessageHandler that deserialises the
@@ -694,11 +630,13 @@ func (h *InboundMessageHandler) createControlPlaneHandler(tunnelID tunnel.Tunnel
 // delivery mode by a remote OBEP) are decrypted and dispatched through the
 // MessageProcessor rather than silently dropped.
 //
-// A passthrough (identity) TunnelEncryptor is used because the remote OBEP
-// sends TunnelData directly to our router (NextIdent = our hash) without
-// layering the encryption of T1's intermediate hops.
-func (h *InboundMessageHandler) RegisterExploratoryTunnel(tunnelID tunnel.TunnelID) error {
-	endpoint, err := tunnel.NewEndpoint(tunnelID, &passthroughTunnelEncryptor{}, h.createControlPlaneHandler(tunnelID))
+// layers are the hops' keys in path order, empty for a zero-hop tunnel.
+func (h *InboundMessageHandler) RegisterExploratoryTunnel(tunnelID tunnel.TunnelID, layers []tunnel.TunnelLayer) error {
+	decryption, err := tunnel.NewLayeredEncryptor(layers)
+	if err != nil {
+		return oops.Wrapf(err, "create layer decryption for tunnel %d", tunnelID)
+	}
+	endpoint, err := tunnel.NewEndpoint(tunnelID, decryption, h.createControlPlaneHandler(tunnelID))
 	if err != nil {
 		return oops.Wrapf(err, "create exploratory endpoint for tunnel %d", tunnelID)
 	}
@@ -719,15 +657,14 @@ func (h *InboundMessageHandler) RegisterExploratoryTunnel(tunnelID tunnel.Tunnel
 
 // RegisterClientTunnel registers an inbound client tunnel endpoint for message delivery to an I2CP session.
 // The endpoint is created with a message handler that queues decrypted messages to the owning I2CP session.
-// A passthrough (identity) TunnelEncryptor is used because the inbound gateway sends TunnelData
-// directly to our router without layering the encryption of intermediate hops.
 //
 // Parameters:
 // - tunnelID: the ID of the inbound tunnel
 // - sessionID: the I2CP session ID that owns this tunnel
+// - layers: the hops' keys in path order, empty for a zero-hop tunnel
 //
 // Returns an error if the tunnel cannot be registered or if the session is not found.
-func (h *InboundMessageHandler) RegisterClientTunnel(tunnelID tunnel.TunnelID, sessionID uint16) error {
+func (h *InboundMessageHandler) RegisterClientTunnel(tunnelID tunnel.TunnelID, sessionID uint16, layers []tunnel.TunnelLayer) error {
 	if h.sessionManager == nil {
 		log.WithFields(logger.Fields{
 			"at":         "RegisterClientTunnel",
@@ -750,7 +687,11 @@ func (h *InboundMessageHandler) RegisterClientTunnel(tunnelID tunnel.TunnelID, s
 		return oops.Errorf("session %d not found for client tunnel %d", sessionID, tunnelID)
 	}
 
-	if _, err := h.CreateEndpointForSession(tunnelID, sessionID, &passthroughTunnelEncryptor{}); err != nil {
+	decryption, err := tunnel.NewLayeredEncryptor(layers)
+	if err != nil {
+		return oops.Wrapf(err, "create layer decryption for client tunnel %d", tunnelID)
+	}
+	if _, err := h.CreateEndpointForSession(tunnelID, sessionID, decryption); err != nil {
 		log.WithError(err).WithFields(logger.Fields{
 			"at":         "RegisterClientTunnel",
 			"tunnel_id":  tunnelID,
@@ -868,13 +809,13 @@ func (h *InboundMessageHandler) getParticipant(tunnelID tunnel.TunnelID) *tunnel
 	return h.participantManager.GetParticipant(tunnelID)
 }
 
-// handleTransitTunnelData processes a transit tunnel message by decrypting one layer
+// handleTransitTunnelData processes a transit tunnel message by adding our layer
 // and forwarding to the next hop.
 //
 // Parameters:
 // - tunnelID: the tunnel ID for this transit tunnel
 // - data: the 1024-byte encrypted tunnel data
-// - participant: the participant tunnel that will decrypt one layer
+// - participant: the participant tunnel that adds our layer
 //
 // Returns an error if processing fails.
 func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID, data []byte, participant *tunnel.Participant, source common.Hash) error {
@@ -916,15 +857,17 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 		return oops.Wrapf(err, "previous-hop verification failed")
 	}
 
+	if participant.IsGateway() {
+		return oops.Errorf("tunnel %d starts here, it only takes TunnelGateway messages", tunnelID)
+	}
+
 	// Participant.Process expects exactly 1028 bytes: 4-byte tunnel ID + 1024-byte data.
 	// Reconstruct the wire-format message by prepending the tunnel ID.
 	fullMsg := make([]byte, 1028)
 	binary.BigEndian.PutUint32(fullMsg[0:4], uint32(tunnelID))
 	copy(fullMsg[4:], data)
 
-	// Decrypt one layer of encryption
-	// Participant.Process returns: (nextHopID, decryptedData, error)
-	nextHopID, decrypted, err := participant.Process(fullMsg)
+	nextHopID, processed, err := participant.Process(fullMsg)
 	if err != nil {
 		// A duplicate IV is a benign drop (IV-bloom duplicate-delivery
 		// suppression), not a forwarding failure: the record was already
@@ -940,8 +883,23 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 		return oops.Wrapf(err, "failed to decrypt transit tunnel data")
 	}
 
-	// Forward to the next hop
-	if err := h.forwardToNextHop(participant, nextHopID, decrypted); err != nil {
+	if participant.IsEndpoint() {
+		if err := participant.Deliver(processed); err != nil {
+			return oops.Wrapf(err, "failed to deliver data leaving tunnel %d", tunnelID)
+		}
+		if h.participantManager != nil {
+			h.participantManager.ObserveTransitForwardedBytes(len(processed))
+		}
+		return nil
+	}
+
+	return h.relayToNextHop(tunnelID, participant, nextHopID, processed)
+}
+
+// relayToNextHop forwards a processed tunnel message and tears the tunnel down
+// if its next hop is gone.
+func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, participant *tunnel.Participant, nextHopID tunnel.TunnelID, processed []byte) error {
+	if err := h.forwardToNextHop(participant, nextHopID, processed); err != nil {
 		// A next-hop that cannot be resolved (no session / RouterInfo) is a
 		// persistent condition for this tunnel, not a transient one: mark the
 		// participant failed so subsequent records drop silently, and let the

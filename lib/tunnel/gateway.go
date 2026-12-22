@@ -31,9 +31,7 @@ type Gateway struct {
 	// endpoint (whose layer is innermost). A single-element slice is all a
 	// one-hop tunnel needs; NewGateway builds exactly that.
 	//
-	// encryptTunnelMessage applies them back-to-front so hop 0 encrypts last,
-	// which is the only order the network's peel (hop 0, hop 1, ... endpoint)
-	// can undo.
+	// encryptTunnelMessage applies them back-to-front.
 	layers    []tunnel.TunnelEncryptor
 	nextHopID TunnelID
 	encMu     sync.Mutex // protects concurrent calls to the layer encryptors
@@ -105,8 +103,8 @@ func NewGateway(tunnelID TunnelID, encryption tunnel.TunnelEncryptor, nextHopID 
 //     built from a tunnel's retained keys).
 //
 // The creator applies the layers back-to-front (endpoint first, gateway last)
-// so that each hop peeling its layer in path order recovers the original
-// record, including the IV the checksum was taken over.
+// so that each hop's encryption in path order recovers the original record,
+// including the IV the checksum was taken over.
 //
 // Returns an error if layers is empty or contains a nil encryptor.
 func NewGatewayWithLayers(tunnelID TunnelID, layers []tunnel.TunnelEncryptor, nextHopID TunnelID) (*Gateway, error) {
@@ -646,22 +644,10 @@ func (g *Gateway) writeChecksum(msg []byte, paddingSize int) {
 	copy(msg[TunnelChecksumOffset:TunnelHeaderSize], hash[:TunnelChecksumSize])
 }
 
-// encryptTunnelMessage applies every hop's tunnel encryption layer.
+// encryptTunnelMessage prepares a record for every hop of an outbound tunnel.
 //
-// The creator of an N-hop outbound tunnel must apply all N layers, because a
-// transit hop removes exactly one layer and forwards the rest. Layers are
-// applied back-to-front (endpoint first, gateway last) so that the network's
-// peel order — hop 0, hop 1, ... endpoint — removes them in the order each
-// hop's key can undo. Applying only the gateway's layer, as a single-layer
-// gateway does, leaves the message undecryptable past hop 0 for any tunnel with
-// more than one hop.
-//
-// Each Encrypt call takes and returns a full 1028-byte record and leaves the
-// cleartext tunnel ID at bytes 0..3 untouched, so records chain without
-// re-padding. Because the AES layer's IV transform is applied twice per layer
-// and each Decrypt inverts it, a record that has travelled through every hop's
-// layer arrives back at the gateway's original IV, which is the IV the endpoint
-// verifies the checksum against.
+// Each hop encrypts the record once, so the creator decrypts it once per hop in
+// advance, last hop first. The endpoint's encryption then yields the plaintext.
 func (g *Gateway) encryptTunnelMessage(msg []byte) ([]byte, error) {
 	// Serialize concurrent encryption calls to protect stateful TunnelEncryptor
 	// implementations. Current implementations are stateless,
@@ -672,17 +658,17 @@ func (g *Gateway) encryptTunnelMessage(msg []byte) ([]byte, error) {
 	data := msg
 	for i := len(g.layers) - 1; i >= 0; i-- {
 		// The TunnelEncryptor interface now returns errors for better error handling
-		encrypted, err := g.layers[i].Encrypt(data)
+		layered, err := g.layers[i].Decrypt(data)
 		if err != nil {
 			log.WithFields(logger.Fields{
 				"at":     "(Gateway) encryptMessage",
 				"layer":  i,
-				"reason": "encryption_failed",
+				"reason": "layering_failed",
 				"error":  err.Error(),
 			}).Error("failed to encrypt tunnel message")
 			return nil, err
 		}
-		data = encrypted
+		data = layered
 	}
 
 	return data, nil

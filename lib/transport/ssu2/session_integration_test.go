@@ -639,6 +639,32 @@ func TestSessionIntegration_PeerTerminationClosesSession(t *testing.T) {
 	assert.Error(t, serverSess.WriteBlocks([]*ssu2noise.SSU2Block{block}), "the connection must be closed")
 }
 
+// TestSessionIntegration_TypedMessages verifies that tunnel data and data
+// messages arrive as the types their handlers require.
+func TestSessionIntegration_TypedMessages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping SSU2 typed message test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	serverSess, clientSess := establishedSessionPair(t, ctx, "ssu2_typed")
+
+	var data [i2np.TunnelDataPayloadSize]byte
+	data[0] = 0x42
+	received := sendAndReadI2NP(t, clientSess, serverSess, i2np.NewTunnelDataMessage(7, data))
+	tunnelData, ok := received.(i2np.TunnelCarrier)
+	require.True(t, ok, "tunnel data arrived as %T", received)
+	assert.EqualValues(t, 7, tunnelData.GetTunnelID())
+	assert.Equal(t, data[:], tunnelData.GetTunnelData())
+
+	received = sendAndReadI2NP(t, clientSess, serverSess, i2np.NewDataMessage([]byte("payload")))
+	payload, ok := received.(i2np.PayloadCarrier)
+	require.True(t, ok, "data arrived as %T", received)
+	assert.Equal(t, []byte("payload"), payload.GetPayload())
+}
+
 func TestFragmentIntegration_LargeMessage(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping SSU2 fragment integration test in short mode")

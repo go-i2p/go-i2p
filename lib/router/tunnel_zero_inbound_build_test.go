@@ -44,7 +44,7 @@ func (stubParticipantManager) ProcessBuildRequest(common.Hash) (bool, byte, stri
 	return true, 0, ""
 }
 
-func (stubParticipantManager) RegisterParticipant(buildrecord.TunnelID, common.Hash, time.Time, session_key.SessionKey, session_key.SessionKey, common.Hash, buildrecord.TunnelID) error {
+func (stubParticipantManager) RegisterParticipant(buildrecord.TunnelID, common.Hash, time.Time, session_key.SessionKey, session_key.SessionKey, common.Hash, buildrecord.TunnelID, int) error {
 	return nil
 }
 
