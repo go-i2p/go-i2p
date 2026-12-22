@@ -13,7 +13,7 @@
         <a href="../index.html">go-i2p/go-i2p</a>
       </h2>
       <div class="repo-meta">
-        📝 2801 commits
+        📝 2804 commits
          • 📜 MIT License
       </div>
     </div>
@@ -126,6 +126,9 @@ NTCP2 options serializer (11 bytes where the spec requires 12), <code>I2NPUnfram
 the spec defines two), the SSU2 <code>FragmentI2NPMessage</code>/<code>FrameI2NPToBlock</code> pair, and
 <code>ShortTunnelBuild.Bytes()</code>, which emitted unsendable cleartext records.</p>
 
+<p>LeaseSet lookups now ask the floodfills closest to the daily routing key, where LeaseSets are published.
+They used the bare destination hash and mostly asked routers that did not have the answer.</p>
+
 <p>A note on I2NP TunnelBuild (21) and TunnelBuildReply (22), which an earlier release removed as
 &ldquo;deprecated&rdquo;: the specification&rsquo;s message registry does label them deprecated, but the normative notes
 for those same two messages state they &ldquo;has not been deprecated. Routers must implement.&rdquo; The removed
@@ -234,7 +237,7 @@ a session setup and any in-flight message, so it is worth fixing upstream.</p>
     </main>
     
     <footer class="page-footer">
-      <p>Generated on 2026-12-22 07:17:03 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
+      <p>Generated on 2026-12-22 07:39:13 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
     </footer>
   </div>
 </body>
