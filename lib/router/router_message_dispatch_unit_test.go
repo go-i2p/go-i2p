@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/go-i2p/go-i2p/lib/i2np"
 )
 
 // TestReadWarnMapBoundedGrowth verifies that the readWarnLastByPeer map is bounded
@@ -131,4 +135,12 @@ func TestReadWarnCleanupNearCapacity(t *testing.T) {
 	if mapSize != testCapSize-5 {
 		t.Errorf("Expected map size %d, got %d", testCapSize-5, mapSize)
 	}
+}
+
+// TestRouteDatabaseLookup_NotFloodfill verifies that a router that is not a
+// floodfill ignores lookups instead of reporting an error for each one.
+func TestRouteDatabaseLookup_NotFloodfill(t *testing.T) {
+	r := &Router{}
+	msg := i2np.NewBaseI2NPMessage(i2np.I2NPMessageTypeDatabaseLookup)
+	assert.NoError(t, r.routeDatabaseLookup(msg, nil))
 }

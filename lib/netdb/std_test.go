@@ -10,6 +10,7 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_info"
+	"github.com/stretchr/testify/assert"
 )
 
 // createTestRouterInfo creates a minimal RouterInfo for testing
@@ -242,4 +243,12 @@ func dirExists(path string) bool {
 		return false
 	}
 	return info.IsDir()
+}
+
+// TestLoadRouterInfoFromFile_MissingFile verifies that a missing file can be told
+// apart from a real read failure, so a cache miss is not logged as an error.
+func TestLoadRouterInfoFromFile_MissingFile(t *testing.T) {
+	db := NewStdNetDB(t.TempDir())
+	_, err := db.loadRouterInfoFromFile(common.Hash{1})
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }

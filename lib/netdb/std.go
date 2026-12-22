@@ -489,7 +489,7 @@ func (db *StdNetDB) GetRouterInfo(hash common.Hash) (chnl chan router_info.Route
 	if err != nil {
 		// Downgrade file-not-found (routine cache miss) to Debug; keep other I/O errors at Error.
 		logLevel := "error"
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			logLevel = "debug"
 		}
 		logEntry := log.WithError(err).WithFields(logger.Fields{
