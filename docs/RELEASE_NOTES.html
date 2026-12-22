@@ -13,7 +13,7 @@
         <a href="../index.html">go-i2p/go-i2p</a>
       </h2>
       <div class="repo-meta">
-        📝 2795 commits
+        📝 2801 commits
          • 📜 MIT License
       </div>
     </div>
@@ -81,6 +81,10 @@ specified 600 seconds.</p>
 router&rsquo;s exploratory pools, so sessions timed out waiting for tunnels that had in fact been built. Build
 replies for session tunnels return through the router&rsquo;s exploratory tunnels, since a session&rsquo;s inbound
 endpoint accepts only garlic addressed to its destination.</p>
+
+<p>The router now does its job at both ends of other routers&rsquo; tunnels. As an inbound gateway it splits, encrypts
+and sends the messages it is given, and as an outbound endpoint it reassembles and delivers what comes out. It
+used to accept both roles and then drop the traffic.</p>
 
 <p>Messages from I2CP sessions are now encrypted with the session&rsquo;s own key. They used the router&rsquo;s published key,
 which showed every destination which router the client was running on. New Session messages are now also answered
@@ -230,7 +234,7 @@ a session setup and any in-flight message, so it is worth fixing upstream.</p>
     </main>
     
     <footer class="page-footer">
-      <p>Generated on 2026-12-22 06:40:13 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
+      <p>Generated on 2026-12-22 07:17:03 • <a href="https://github.com/go-i2p/go-i2p" target="_blank">View on GitHub</a></p>
     </footer>
   </div>
 </body>
