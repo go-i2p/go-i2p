@@ -10,6 +10,7 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/crypto/rand"
+	"github.com/go-i2p/crypto/types"
 	noiseratchet "github.com/go-i2p/go-noise/ratchet"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -33,7 +34,20 @@ type GarlicSessionManager struct {
 	// It helps correlate inbound garlic tags with registration activity.
 	oneTimeDiagMu sync.Mutex
 	oneTimeDiag   map[[8]byte]struct{}
+
+	// repliedTo records when we answered each peer's New Session, by key hash.
+	// See EncryptToPeer.
+	repliedMu sync.Mutex
+	repliedTo map[[32]byte]time.Time
 }
+
+const (
+	// garlicSessionReplaceAge is when a New Session replaces the peer's previous
+	// session, and so needs a new reply (ratchet.sessionReplaceAge).
+	garlicSessionReplaceAge = 3 * time.Minute
+	// garlicReplyRecordTTL outlives any unconfirmed session.
+	garlicReplyRecordTTL = 15 * time.Minute
+)
 
 // garlicEncryptionCacheSize is the package-level cap on active garlic sessions
 // per manager, set at router startup from performance.garlic_encryption_cache_size
@@ -149,6 +163,74 @@ func (sm *GarlicSessionManager) EncryptGarlicMessage(
 	return sm.inner.EncryptGarlicMessage(hashArr, destinationPubKey, payload)
 }
 
+// EncryptToPeer encrypts garlic cloves for a destination, continuing whichever
+// garlic session it has with us. Sessions we opened are stored under the
+// destination hash, and sessions the peer opened under the hash of its key.
+func (sm *GarlicSessionManager) EncryptToPeer(
+	destinationHash common.Hash,
+	destinationPubKey [32]byte,
+	cloves [][]byte,
+) ([]byte, error) {
+	if len(cloves) == 0 {
+		return nil, oops.Errorf("cannot encrypt garlic message with zero cloves")
+	}
+	builder := noiseratchet.NSReplyPayloadBuilder()
+	for _, clove := range cloves {
+		builder = builder.AddBlock(noiseratchet.NewGarlicCloveBlock(clove))
+	}
+	payload, err := builder.Build()
+	if err != nil {
+		return nil, oops.Wrapf(err, "failed to build ratchet payload")
+	}
+
+	// A New Session must be answered before we may continue it, and only once: the
+	// peer drops its handshake state on the first reply and cannot read another.
+	// Until it confirms, we use a session of our own.
+	peerHash := types.SHA256(destinationPubKey[:])
+	if msg, ok := sm.replyOnce(peerHash, payload); ok {
+		return msg, nil
+	}
+	// Without a DateTime block this payload cannot open a session, so this fails
+	// unless there is one to continue.
+	if msg, err := sm.inner.EncryptGarlicMessage(peerHash, destinationPubKey, payload); err == nil {
+		return msg, nil
+	}
+	return sm.EncryptGarlicMessage(destinationHash, destinationPubKey, cloves)
+}
+
+func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]byte, bool) {
+	sm.repliedMu.Lock()
+	defer sm.repliedMu.Unlock()
+
+	if _, replied := sm.repliedTo[peerHash]; replied {
+		return nil, false
+	}
+	msg, err := sm.inner.EncryptNewSessionReply(peerHash, payload)
+	if err != nil {
+		return nil, false
+	}
+	now := time.Now()
+	for hash, at := range sm.repliedTo {
+		if now.Sub(at) > garlicReplyRecordTTL {
+			delete(sm.repliedTo, hash)
+		}
+	}
+	if sm.repliedTo == nil {
+		sm.repliedTo = make(map[[32]byte]time.Time)
+	}
+	sm.repliedTo[peerHash] = now
+	return msg, true
+}
+
+// noteNewSession allows another reply once a New Session replaces the old one.
+func (sm *GarlicSessionManager) noteNewSession(peerHash [32]byte) {
+	sm.repliedMu.Lock()
+	defer sm.repliedMu.Unlock()
+	if at, replied := sm.repliedTo[peerHash]; replied && time.Since(at) > garlicSessionReplaceAge {
+		delete(sm.repliedTo, peerHash)
+	}
+}
+
 // DecryptGarlicMessage decrypts an encrypted garlic message.
 // Handles both New Session and Existing Session message types.
 //
@@ -176,6 +258,9 @@ func (sm *GarlicSessionManager) DecryptGarlicMessage(encryptedGarlic []byte) ([]
 	}
 
 	sm.logDecryptSuccess(incomingTag, oneTimeTagRegistered, oneTimeTagMapSizeAfter, sessionTag)
+	if sessionHash != nil {
+		sm.noteNewSession(*sessionHash)
+	}
 
 	garlicData, err := extractGarlicFromPayload(payload)
 	if err != nil {

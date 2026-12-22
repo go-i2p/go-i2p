@@ -84,7 +84,7 @@ var _ tunnel.TunnelEncryptor = (*mockSecurityEncryptor)(nil)
 // TestTunnelCrypto_TunnelEncryptorInterface verifies the TunnelEncryptor
 // interface is correctly used for both ECIES and AES operations.
 func TestTunnelCrypto_TunnelEncryptorInterface(t *testing.T) {
-	// Verify Gateway uses TunnelEncryptor for encryption
+	// The creator decrypts in advance what the hops will encrypt
 	t.Run("gateway_uses_encryptor", func(t *testing.T) {
 		enc := &mockSecurityEncryptor{}
 		gw, err := NewGateway(12345, enc, 67890)
@@ -99,13 +99,12 @@ func TestTunnelCrypto_TunnelEncryptorInterface(t *testing.T) {
 			t.Fatalf("gateway send failed: %v", err)
 		}
 
-		// Verify encryption was called
-		if enc.encryptCalls != 1 {
-			t.Errorf("expected 1 encrypt call, got %d", enc.encryptCalls)
+		if enc.decryptCalls != 1 {
+			t.Errorf("expected 1 decrypt call, got %d", enc.decryptCalls)
 		}
 	})
 
-	// Verify Participant uses TunnelEncryptor for decryption
+	// Verify Participant uses TunnelEncryptor for encryption
 	t.Run("participant_uses_encryptor", func(t *testing.T) {
 		dec := &mockSecurityEncryptor{}
 		p, err := NewParticipant(12345, dec)
@@ -122,9 +121,9 @@ func TestTunnelCrypto_TunnelEncryptorInterface(t *testing.T) {
 			t.Fatalf("participant process failed: %v", err)
 		}
 
-		// Verify decryption was called
-		if dec.decryptCalls != 1 {
-			t.Errorf("expected 1 decrypt call, got %d", dec.decryptCalls)
+		// Verify encryption was called
+		if dec.encryptCalls != 1 {
+			t.Errorf("expected 1 encrypt call, got %d", dec.encryptCalls)
 		}
 	})
 

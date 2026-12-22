@@ -167,20 +167,6 @@ func (r *Router) configureI2CPDestinationResolver(server *i2cp.Server) {
 // The MessageRouter handles outbound message encryption via garlic sessions and
 // sends encrypted messages through the transport layer to tunnel gateways.
 func (r *Router) wireI2CPMessageRouter(server *i2cp.Server) {
-	privKeyBytes := r.keystore.GetEncryptionPrivateKey().Bytes()
-	var privKey [32]byte
-	copy(privKey[:], privKeyBytes)
-
-	garlicMgr, err := i2np.NewGarlicSessionManager(privKey)
-	if err != nil {
-		log.WithError(err).Error("I2CP server: failed to create garlic session manager — outbound routing disabled")
-		return
-	}
-
-	// Bound this manager's session/one-time-key state with the ratchet cleanup
-	// loop, tied to the router's lifecycle context (exits on Stop()).
-	garlicMgr.StartCleanupLoop(r.ctx)
-
 	transportSend := func(peerHash common.Hash, msg i2np.Message) error {
 		session, sErr := r.GetSessionByHash(peerHash)
 		if sErr != nil {
@@ -189,10 +175,7 @@ func (r *Router) wireI2CPMessageRouter(server *i2cp.Server) {
 		return session.QueueSendI2NP(msg)
 	}
 
-	msgRouter := i2cp.NewMessageRouter(garlicMgr, transportSend)
-	// Track the outbound encryptor so Close() releases its ratchet NS-replay-cache
-	// goroutine; the I2CP MessageRouter does not close it (I2P-A-1).
-	r.garlicSessionManagers = append(r.garlicSessionManagers, garlicMgr)
+	msgRouter := i2cp.NewMessageRouter(nil, transportSend)
 
 	// Outbound messages are encapsulated as tunnel traffic, which requires
 	// addressing them to the destination's inbound tunnel. The lease resolver

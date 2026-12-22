@@ -1027,21 +1027,21 @@ func TestTunnelCreation_RoutingParamsOutbound(t *testing.T) {
 // parameters for the tunnel role.
 func TestTunnelCreation_RoutingParamsInbound(t *testing.T) {
 	// Inbound tunnel: messages flow toward us
-	replyTunnelID := TunnelID(0x12345678)
-	var replyGateway common.Hash
-	replyGateway[0] = 0xFF
+	ourHash := common.Hash{0xFF}
 
 	result := buildTestTunnelResult(t, 3, BuildTunnelRequest{
 		HopCount:      3,
 		IsInbound:     true,
-		ReplyTunnelID: replyTunnelID,
-		ReplyGateway:  replyGateway,
+		OurIdentity:   ourHash,
+		ReplyTunnelID: TunnelID(0x12345678), // another tunnel; must be ignored
+		ReplyGateway:  common.Hash{0xEE},
 	})
 
-	// Last hop (gateway) should point to our reply tunnel
 	lastRecord := result.Records[2]
-	assert.Equal(t, replyTunnelID, lastRecord.NextTunnel, "inbound gateway must point to reply tunnel")
-	assert.Equal(t, replyGateway, lastRecord.NextIdent, "inbound gateway must target reply gateway")
+	assert.NotZero(t, result.EndpointTunnelID)
+	assert.NotEqual(t, result.GatewayTunnelID, result.EndpointTunnelID)
+	assert.Equal(t, result.EndpointTunnelID, lastRecord.NextTunnel, "last hop must forward to our endpoint ID")
+	assert.Equal(t, ourHash, lastRecord.NextIdent, "last hop must forward to us")
 }
 
 // Validates that each hop in a tunnel gets a unique tunnel ID, so messages
@@ -1638,6 +1638,7 @@ func TestCryptoAudit_ManagerUsesAESForParticipants(t *testing.T) {
 		layerKey, ivKey,
 		common.Hash{0x02}, // nextHopIdent
 		TunnelID(2),       // nextHopTunnel
+		0,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, 1, m.ParticipantCount())
@@ -1660,6 +1661,7 @@ func TestCryptoAudit_RegisterParticipantRejectsZeroKeys(t *testing.T) {
 	err := m.RegisterParticipant(
 		TunnelID(1), common.Hash{0x01}, time.Now().Add(10*time.Minute),
 		zeroKey, validKey, common.Hash{0x02}, TunnelID(2),
+		0,
 	)
 	require.Error(t, err, "zero layer key must be rejected")
 	assert.Contains(t, err.Error(), "layer key is zero")
@@ -1667,6 +1669,7 @@ func TestCryptoAudit_RegisterParticipantRejectsZeroKeys(t *testing.T) {
 	err = m.RegisterParticipant(
 		TunnelID(1), common.Hash{0x01}, time.Now().Add(10*time.Minute),
 		validKey, zeroKey, common.Hash{0x02}, TunnelID(2),
+		0,
 	)
 	require.Error(t, err, "zero IV key must be rejected")
 	assert.Contains(t, err.Error(), "IV key is zero")
@@ -1751,6 +1754,7 @@ func TestLegacyCrypto_ManagerRegistersWithAES(t *testing.T) {
 		layerKey, ivKey,
 		common.Hash{0x03}, // nextHopIdent
 		TunnelID(101),     // nextHopTunnel
+		0,
 	)
 	assert.NoError(t, err, "RegisterParticipant must work with AES keys (legacy crypto path)")
 }
