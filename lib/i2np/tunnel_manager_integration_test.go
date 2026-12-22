@@ -126,8 +126,8 @@ func TestTunnelManager_CleanupFailedTunnel(t *testing.T) {
 
 	// Test cleanup for both inbound and outbound tunnels (should not panic)
 	testTunnelID := tunnel.TunnelID(12345)
-	go tm.cleanupFailedTunnel(testTunnelID, false) // outbound
-	go tm.cleanupFailedTunnel(testTunnelID, true)  // inbound
+	go tm.cleanupFailedTunnel(tm.GetOutboundPool(), testTunnelID)
+	go tm.cleanupFailedTunnel(tm.GetInboundPool(), testTunnelID)
 
 	// Give goroutines time to execute (this is primarily a no-panic test)
 	// In practice, we can't easily verify the tunnel was removed without
