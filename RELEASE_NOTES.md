@@ -25,10 +25,6 @@ static keys as X25519 curve points, and persists its last-shutdown time. SSU2 no
 Peer Test and Hole Punch messages that are stale or missing a DateTime block, which closes an unbounded
 replay hole against unauthenticated traffic, and its termination handling delegates to go-noise.
 
-SSU2 sessions now close as soon as the peer ends them. They stayed open for minutes, and if the peer's address
-had changed, each of its Terminations drew a path challenge that it answered with another Termination. The
-resulting loop flooded the packet queue all SSU2 peers share.
-
 Because the inbound handshake now completes, NTCP2 bounds the work an unauthenticated peer can make the
 router do: concurrent inbound handshakes are capped transport-wide (default 64) and per source IP
 (default 8), and connections beyond either bound are closed at accept time rather than being given a
