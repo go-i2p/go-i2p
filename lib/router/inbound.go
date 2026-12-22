@@ -556,7 +556,7 @@ func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msg
 	}
 
 	var payloads [][]byte
-	err := session.WithGarlicDecryptor(func(decryptor *i2np.GarlicSessionManager) error {
+	err := session.WithGarlicSessions(func(decryptor *i2np.GarlicSessionManager) error {
 		var err error
 		payloads, err = i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
 		return err
@@ -571,37 +571,6 @@ func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msg
 	}
 
 	return payloads, nil
-}
-
-// buildSessionGarlicDecryptor constructs a per-session garlic decryptor from the
-// destination's ECIES-X25519 private key. Returns nil (with a warning) when the
-// session has no usable key, in which case inbound application data cannot be
-// decrypted for that session.
-func (h *InboundMessageHandler) buildSessionGarlicDecryptor(sessionID uint16) *i2np.GarlicSessionManager {
-	session, ok := h.sessionManager.GetSession(sessionID)
-	if !ok {
-		return nil
-	}
-
-	key, ok := session.ECIESDecryptionKey()
-	if !ok {
-		log.WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-			"reason":     "no ECIES private key available",
-		}).Warn("cannot build inbound garlic decryptor; inbound data delivery will be impaired")
-		return nil
-	}
-
-	decryptor, err := i2np.NewGarlicSessionManager(key)
-	if err != nil {
-		log.WithError(err).WithFields(logger.Fields{
-			"at":         "buildSessionGarlicDecryptor",
-			"session_id": sessionID,
-		}).Error("failed to create inbound garlic decryptor for session")
-		return nil
-	}
-	return decryptor
 }
 
 // createControlPlaneHandler returns a MessageHandler that deserialises the
