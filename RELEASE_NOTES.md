@@ -25,9 +25,6 @@ static keys as X25519 curve points, and persists its last-shutdown time. SSU2 no
 Peer Test and Hole Punch messages that are stale or missing a DateTime block, which closes an unbounded
 replay hole against unauthenticated traffic, and its termination handling delegates to go-noise.
 
-LeaseSet lookups now follow the closer floodfills that peers suggest and ask three at a time. They asked the
-closest three known floodfills in turn, and the 10-second limit did not cover connecting to them.
-
 Because the inbound handshake now completes, NTCP2 bounds the work an unauthenticated peer can make the
 router do: concurrent inbound handshakes are capped transport-wide (default 64) and per source IP
 (default 8), and connections beyond either bound are closed at accept time rather than being given a
