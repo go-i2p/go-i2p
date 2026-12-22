@@ -556,7 +556,7 @@ func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msg
 	}
 
 	var payloads [][]byte
-	err := session.WithGarlicDecryptor(func(decryptor *i2np.GarlicSessionManager) error {
+	err := session.WithGarlicSessions(func(decryptor *i2np.GarlicSessionManager) error {
 		var err error
 		payloads, err = i2np.ExtractDataPayloadsFromInboundGarlic(decryptor, inner.GetData())
 		return err
