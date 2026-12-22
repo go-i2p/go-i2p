@@ -97,7 +97,6 @@ func (s *Server) createInboundPoolWithConfig(session *Session, config *SessionCo
 			true,
 		),
 	)
-	pool.SetReplyTunnelProvider(makeReplyTunnelProvider(pool))
 	session.SetInboundPool(pool)
 
 	if err := pool.StartMaintenance(); err != nil {
@@ -122,7 +121,7 @@ func (s *Server) createOutboundPoolWithConfig(session *Session, config *SessionC
 			false,
 		),
 	)
-	pool.SetReplyTunnelProvider(makeReplyTunnelProvider(inboundPool))
+	// No reply tunnel provider: a session's inbound endpoint discards build replies.
 	session.SetOutboundPool(pool)
 
 	if err := pool.StartMaintenance(); err != nil {
@@ -181,24 +180,6 @@ func (s *Server) applySessionPoolRoutingConfig(pool *tunnel.Pool) {
 		"at":     "i2cp.Server.applySessionPoolRoutingConfig",
 		"reason": "router hash not yet configured for session pool",
 	}).Warn("session pool router hash not configured")
-}
-
-// makeReplyTunnelProvider returns a provider that picks a stable active tunnel
-// from the given pool for reply routing.
-func makeReplyTunnelProvider(pool *tunnel.Pool) func() (tunnel.TunnelID, common.Hash, bool) {
-	return func() (tunnel.TunnelID, common.Hash, bool) {
-		if pool == nil {
-			return 0, common.Hash{}, false
-		}
-		active := pool.GetActiveTunnels()
-		if len(active) == 0 {
-			return 0, common.Hash{}, false
-		}
-		if len(active[0].Hops) > 0 {
-			return active[0].ID, active[0].Hops[0], true
-		}
-		return active[0].ID, common.Hash{}, true
-	}
 }
 
 // logPoolsInitialized logs tunnel pool initialization details.

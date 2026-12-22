@@ -17,6 +17,11 @@ it returns byte-identical, which is what lets us detect records modified in tran
 performed and a tampered tunnel is discarded. The default build expiration moved from 480 to the
 specified 600 seconds.
 
+Tunnels built for an I2CP session now go into that session's own pools. They were previously filed in the
+router's exploratory pools, so sessions timed out waiting for tunnels that had in fact been built. Build
+replies for session tunnels return through the router's exploratory tunnels, since a session's inbound
+endpoint accepts only garlic addressed to its destination.
+
 Inbound session tunnels now decrypt with the session's current key. Each tunnel used to keep the key it saw
 when it was created, so a key supplied later with CreateLeaseSet2 was ignored and messages to that client were
 dropped. A session's tunnels also share their garlic state, so a peer can switch between them.
