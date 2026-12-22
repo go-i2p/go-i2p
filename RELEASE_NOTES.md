@@ -17,10 +17,10 @@ it returns byte-identical, which is what lets us detect records modified in tran
 performed and a tampered tunnel is discarded. The default build expiration moved from 480 to the
 specified 600 seconds.
 
-Tunnel data now uses the layer encryption direction of the reference routers: every hop encrypts, and the
-tunnel's creator decrypts. It was reversed, so tunnel data could not cross Java I2P or i2pd hops. Inbound
-tunnels also get their own endpoint ID, instead of telling the last hop to forward to tunnel 0, and all hop
-layers are removed on receipt. Routers running earlier go-i2p versions cannot relay tunnel data for this one.
+Tunnels built for an I2CP session now go into that session's own pools. They were previously filed in the
+router's exploratory pools, so sessions timed out waiting for tunnels that had in fact been built. Build
+replies for session tunnels return through the router's exploratory tunnels, since a session's inbound
+endpoint accepts only garlic addressed to its destination.
 
 NTCP2 now performs the protocol handshake on inbound connections instead of the generic transport one,
 validates block ordering, verifies the `s=`/`i=`/`v=` address options before dialing, accepts unpadded

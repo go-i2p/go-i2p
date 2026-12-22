@@ -2075,12 +2075,24 @@ func (t *SSU2Transport) initiatePeerTest(candidates []router_info.RouterInfo) (*
 
 // sendPeerTestRequest builds and sends a PeerTest message to Bob.
 func (t *SSU2Transport) sendPeerTestRequest(session *SSU2Session, nonce uint32, charlieHash data.Hash) error {
+	// BUG-4 fix: message 1 must declare Alice's endpoint. EncodePeerTestBlock
+	// fails closed on a zero-length AliceIP ("invalid AliceIP length: 0"), so
+	// without this the request was never sent and NAT detection always failed.
+	// Prefer the confirmed external address; fall back to the listener bind
+	// address (a private/wildcard bind is still a valid declaration — Bob
+	// validates it against the observed session address).
+	aliceIP, alicePort, err := t.peerTestAliceEndpoint()
+	if err != nil {
+		return oops.Wrapf(err, "could not determine Alice endpoint for PeerTest request")
+	}
 	ptBlock := &ssu2noise.PeerTestBlock{
 		MessageCode: ssu2noise.PeerTestRequest,
 		Nonce:       nonce,
 		RouterHash:  &charlieHash,
 		Version:     ssu2ProtocolVersion,
 		Timestamp:   transport.RoundUnixSeconds(time.Now()),
+		AlicePort:   alicePort,
+		AliceIP:     aliceIP,
 	}
 	encoded, err := ssu2noise.EncodePeerTestBlock(ptBlock)
 	if err != nil {
@@ -2091,6 +2103,38 @@ func (t *SSU2Transport) sendPeerTestRequest(session *SSU2Session, nonce uint32, 
 	}
 	t.logger.Debug("NAT detection: sent PeerTest request to Bob, awaiting Charlie probe")
 	return nil
+}
+
+// peerTestAliceEndpoint resolves the IP and port to declare as Alice in the
+// PeerTest request (message 1). Prefers the confirmed external address from
+// PeerTest observations/NAT mapping; falls back to the listener bind address
+// when no external address is known yet. Unlike externalAddressForRelay, the
+// fallback is not required to be publicly routable: message 1 is validated by
+// Bob against the observed session address, not probed out-of-session.
+func (t *SSU2Transport) peerTestAliceEndpoint() ([]byte, uint16, error) {
+	if externalStr := t.GetCachedExternalAddr(); externalStr != "" {
+		if host, portStr, err := net.SplitHostPort(externalStr); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				if port, portErr := strconv.Atoi(portStr); portErr == nil && port > 0 && port <= maxPortNumber {
+					return normalizeAliceIPBytes(ip), uint16(port), nil
+				}
+			}
+		}
+	}
+	ip, port, err := t.localIPPort()
+	if err != nil {
+		return nil, 0, err
+	}
+	return normalizeAliceIPBytes(ip), port, nil
+}
+
+// normalizeAliceIPBytes converts an IP to its canonical 4-byte (IPv4) or
+// 16-byte (IPv6) wire form expected by EncodePeerTestBlock.
+func normalizeAliceIPBytes(ip net.IP) []byte {
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip.To16()
 }
 
 // awaitPeerTestResult polls for test completion and handles the NAT type result.
