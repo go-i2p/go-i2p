@@ -661,9 +661,7 @@ func (p *Pool) AddTunnel(tunnel *TunnelState) {
 	defer p.mutex.Unlock()
 	p.tunnels[tunnel.ID] = tunnel
 	p.cachedDirty.Store(true)
-	tunnel.mu.RLock()
 	ts := tunnel.GetState()
-	tunnel.mu.RUnlock()
 	log.WithFields(logger.Fields{
 		"at":           "(Pool) AddTunnel",
 		"phase":        "tunnel_build",
@@ -693,9 +691,7 @@ func (p *Pool) ReanchorBuildStart(id TunnelID) {
 	if !exists {
 		return
 	}
-	tunnel.mu.RLock()
 	state := tunnel.GetState()
-	tunnel.mu.RUnlock()
 	if state != TunnelBuilding {
 		return
 	}
@@ -721,9 +717,7 @@ func (p *Pool) RemoveTunnel(id TunnelID) {
 	p.cachedDirty.Store(true)
 	var tsStr string
 	if existed {
-		tunnel.mu.RLock()
 		ts := tunnel.GetState()
-		tunnel.mu.RUnlock()
 		tsStr = fmt.Sprintf("%v", ts)
 	} else {
 		tsStr = "unknown"
@@ -748,9 +742,7 @@ func (p *Pool) GetActiveTunnels() []*TunnelState {
 
 	var active []*TunnelState
 	for _, tunnel := range p.tunnels {
-		tunnel.mu.RLock()
 		state := tunnel.GetState()
-		tunnel.mu.RUnlock()
 		if state == TunnelReady {
 			active = append(active, tunnel)
 		}
@@ -814,11 +806,12 @@ func (p *Pool) Stop() {
 		p.cancel()
 	}
 	p.maintWg.Wait() // Wait for maintenance goroutine to exit
+	poolSize := p.getTunnelCount()
 	log.WithFields(logger.Fields{
 		"at":        "(Pool) Stop",
 		"phase":     "tunnel_build",
 		"reason":    "pool maintenance shutdown completed",
-		"pool_size": len(p.tunnels),
+		"pool_size": poolSize,
 	}).Info("tunnel pool stopped")
 }
 
@@ -834,9 +827,7 @@ func (p *Pool) CleanupExpiredTunnels(maxAge time.Duration) {
 	var expired []TunnelID
 
 	for id, tunnel := range p.tunnels {
-		tunnel.mu.RLock()
 		state := tunnel.GetState()
-		tunnel.mu.RUnlock()
 		if state == TunnelBuilding && now.Sub(tunnel.CreatedAt) > maxAge {
 			expired = append(expired, id)
 		}
@@ -1332,9 +1323,7 @@ func (p *Pool) rebuildActiveCacheLocked() []*TunnelState {
 
 	var active []*TunnelState
 	for _, tunnel := range p.tunnels {
-		tunnel.mu.RLock()
 		state := tunnel.GetState()
-		tunnel.mu.RUnlock()
 		if state == TunnelReady {
 			active = append(active, tunnel)
 		}
@@ -1367,9 +1356,7 @@ func (p *Pool) GetPoolStats() PoolStats {
 	now := time.Now()
 
 	for _, tunnel := range p.tunnels {
-		tunnel.mu.RLock()
 		state := tunnel.GetState()
-		tunnel.mu.RUnlock()
 		switch state {
 		case TunnelBuilding:
 			stats.Building++
