@@ -22,7 +22,7 @@ func TestSetCleanupCallback_CalledSynchronouslyOnClose(t *testing.T) {
 	// Create a session with cleanup callback
 	peerHash := newTestPeerHash("callback-test")
 	conn := newAcceptMockConn("10.0.0.1:5001")
-	session := NewNTCP2Session(conn, transport.ctx, transport.logger)
+	session := NewNTCP2SessionDeferred(conn, transport.ctx, transport.logger)
 
 	var callbackFired atomic.Bool
 
@@ -56,7 +56,7 @@ func TestSetCleanupCallback_FiresExactlyOnce(t *testing.T) {
 
 	peerHash := newTestPeerHash("once-test")
 	conn := newAcceptMockConn("10.0.0.1:5001")
-	session := NewNTCP2Session(conn, transport.ctx, transport.logger)
+	session := NewNTCP2SessionDeferred(conn, transport.ctx, transport.logger)
 
 	var callbackCount int32
 
@@ -107,7 +107,7 @@ func TestPromoteInboundConnection_CallbackFiresBeforeMapRemoval(t *testing.T) {
 	transport.sessionRegistry.LoadOrStore(peerHash, tracked)
 
 	// Create and promote a session
-	session := NewNTCP2Session(tracked, transport.ctx, transport.logger)
+	session := NewNTCP2SessionDeferred(tracked, transport.ctx, transport.logger)
 
 	// Simulate promotion with callback installation BEFORE StartWorkers
 	var callbackExecuted atomic.Bool
@@ -152,7 +152,7 @@ func TestCloseAllActiveSessions_AllCallbacksFire(t *testing.T) {
 	for i := 0; i < numSessions; i++ {
 		peerHash := newTestPeerHash("multi-callback-" + string(rune(i)))
 		conn := newAcceptMockConn("10.0.0.1:5001")
-		session := NewNTCP2Session(conn, transport.ctx, transport.logger)
+		session := NewNTCP2SessionDeferred(conn, transport.ctx, transport.logger)
 
 		session.SetCleanupCallback(func() {
 			atomic.AddInt32(&callbacksFired, 1)
