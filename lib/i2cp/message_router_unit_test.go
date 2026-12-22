@@ -76,6 +76,22 @@ func TestRouteOutboundMessageSuccess(t *testing.T) {
 	assert.Len(t, rec.record, tunnel.TunnelMessageSize)
 }
 
+// TestAppDataIsAddressedToDestination verifies that app data names the
+// destination it is for. Java I2P discards data sent with LOCAL delivery.
+func TestAppDataIsAddressedToDestination(t *testing.T) {
+	session, garlicMgr, transportSend, _, _ := setupMessageRouterTest(t)
+	router := NewMessageRouter(garlicMgr, transportSend)
+	destHash, _ := createTestDestAndPubKey()
+
+	cloves, err := router.buildPlaintextGarlicMessage(session, destHash, i2np.NewDataMessage([]byte("payload")))
+	require.NoError(t, err)
+	require.Len(t, cloves, 1)
+
+	garlic, err := i2np.ParseECIESGarlicClove(cloves[0])
+	require.NoError(t, err)
+	assert.Equal(t, i2np.NewDestinationDeliveryInstructions(destHash), garlic.Cloves[0].DeliveryInstructions)
+}
+
 // TestRouteOutboundMessageErrors verifies error cases for message routing
 func TestRouteOutboundMessageErrors(t *testing.T) {
 	tests := []struct {
