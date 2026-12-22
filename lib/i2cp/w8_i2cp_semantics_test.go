@@ -444,6 +444,7 @@ func TestW8_CreateLeaseSet2_StoreTypeSelectsFramingAndRecordType(t *testing.T) {
 
 		key, err := leaseSetPublicationKey(LeaseSetStoreTypeLeaseSet2, ls2Bytes)
 		require.NoError(t, err)
+		server.wg.Wait()
 		require.Contains(t, store.stored, key, "published under the destination hash")
 		assert.Equal(t, byte(LeaseSetStoreTypeLeaseSet2), store.dataTypes[key],
 			"stored with the NetDB record type the client declared (i2cp.rst:668-672)")
@@ -473,6 +474,7 @@ func TestW8_CreateLeaseSet2_StoreTypeSelectsFramingAndRecordType(t *testing.T) {
 		els, _, err := encrypted_leaseset.ReadEncryptedLeaseSet(elsBytes)
 		require.NoError(t, err)
 		key := els.DHTKey()
+		server.wg.Wait()
 		require.Contains(t, store.stored, key, "published under the spec DHT key")
 		assert.Equal(t, byte(LeaseSetStoreTypeEncryptedLeaseSet), store.dataTypes[key],
 			"stored as an EncryptedLeaseSet record, not a LeaseSet2 record (i2cp.rst:668-672)")
@@ -502,6 +504,7 @@ func TestW8_CreateLeaseSet2_StoreTypeSelectsFramingAndRecordType(t *testing.T) {
 
 		key, err := leaseSetPublicationKey(LeaseSetStoreTypeLeaseSet, lsBytes)
 		require.NoError(t, err)
+		server.wg.Wait()
 		require.Contains(t, store.stored, key)
 		assert.Equal(t, byte(LeaseSetStoreTypeLeaseSet), store.dataTypes[key],
 			"stored as a LeaseSet record, not a LeaseSet2 record (i2cp.rst:668-672)")

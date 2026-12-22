@@ -2,7 +2,9 @@ package i2cp
 
 import (
 	"testing"
+	"time"
 
+	common "github.com/go-i2p/common/data"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,6 +35,7 @@ func TestHandleCreateLeaseSet2_WithValidation(t *testing.T) {
 	// Verify session cached the LeaseSet (the framed structure, not the wire payload)
 	cached := session.CurrentLeaseSet()
 	assert.Equal(t, leaseSetBytes, cached, "Session should cache the validated LeaseSet2")
+	server.wg.Wait()
 	assert.Equal(t, 1, publisher.publishCalled, "the validated LeaseSet2 must be published")
 }
 
@@ -119,4 +122,47 @@ func TestHandleCreateLeaseSet2_RejectsTooShort(t *testing.T) {
 	_, err = server.handleCreateLeaseSet2(msg, &sessionPtr)
 	assert.Error(t, err, "handleCreateLeaseSet2 should reject too-short payload")
 	assert.Contains(t, err.Error(), "too short")
+}
+
+// blockingPublisher holds every publish until release is closed.
+type blockingPublisher struct {
+	*mockLeaseSetPublisher
+	release chan struct{}
+}
+
+func (p *blockingPublisher) PublishLeaseSet(key common.Hash, data []byte) error {
+	<-p.release
+	return p.mockLeaseSetPublisher.PublishLeaseSet(key, data)
+}
+
+// TestHandleCreateLeaseSet2_DoesNotWaitForPublish verifies that a slow publish
+// does not hold up the client's connection.
+func TestHandleCreateLeaseSet2_DoesNotWaitForPublish(t *testing.T) {
+	publisher := &blockingPublisher{newMockLeaseSetPublisher(), make(chan struct{})}
+
+	session, leaseSetBytes := createTestSessionWithLeaseSet(t)
+	defer session.Stop()
+	session.SetLeaseSetPublisher(publisher)
+
+	server, err := NewServer(DefaultServerConfig())
+	require.NoError(t, err)
+	msg := buildCreateLeaseSet2Message(t, session.ID(), LeaseSetStoreTypeLeaseSet2, leaseSetBytes, nil)
+
+	done := make(chan error, 1)
+	go func() {
+		sessionPtr := session
+		_, err := server.handleCreateLeaseSet2(msg, &sessionPtr)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Error("the connection waited for the publish to finish")
+	}
+
+	close(publisher.release)
+	server.wg.Wait()
+	assert.Equal(t, 1, publisher.GetPublishCount())
 }
