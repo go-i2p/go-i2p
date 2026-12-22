@@ -110,20 +110,8 @@ func (r *Router) wireTunnelDataHandler() {
 	}
 }
 
-// wireTunnelGatewayHandler wires the inbound-gateway (IBGW) handler for
-// TunnelGateway (type 19) messages. A type-19 carries an opaque payload that a
-// real gateway injects into the tunnel named by its TunnelID field: it builds
-// delivery instructions, fragments to the tunnel block size, encrypts one AES
-// layer per hop, and emits type-18 TunnelData at hop 0 (i2np.rst TunnelGateway;
-// tunnel-message.rst gateway preprocessing; i2pd Tunnel.cpp HandleTunnelGatewayMsg
-// treats the payload as opaque and calls tunnel->SendTunnelDataMsg).
-//
-// The payload is injected verbatim regardless of its inner I2NP type, including
-// build replies: i2pd wraps a build reply in a TunnelGateway when the reply
-// gateway is remote (TransitTunnel.cpp CreateTunnelGatewayMsg) and injects it
-// into the reply tunnel even when the gateway is local (SendTunnelDataMsg). The
-// reply is processed at the tunnel's ENDPOINT after decryption, not at the
-// gateway, so the gateway must never consume it.
+// wireTunnelGatewayHandler wires the handler for TunnelGateway (type 19)
+// messages sent directly to us for one of our own inbound tunnels.
 func (r *Router) wireTunnelGatewayHandler() {
 	var pool *tunnel.Pool
 	if r.tunnelManager != nil {
@@ -132,15 +120,11 @@ func (r *Router) wireTunnelGatewayHandler() {
 	processor := r.messageRouter.GetProcessor()
 	r.messageRouter.GetProcessor().SetTunnelGatewayHandler(&tunnelGatewayDispatcher{
 		inboundPool: pool,
-		sessions:    r,
 		localDeliver: func(_ tunnel.TunnelID, payload []byte) error {
-			// Zero-hop inbound: we are the endpoint, so parse the inner I2NP and
-			// dispatch it through the processor (DTLocal), mirroring the
-			// control-plane endpoint's handler.
 			inner := &i2np.BaseI2NPMessage{}
 			if err := inner.UnmarshalBinary(payload); err != nil {
 				if err2 := inner.UnmarshalShortI2NP(payload); err2 != nil {
-					return oops.Errorf("parse inner I2NP for zero-hop tunnel: %v", err2)
+					return oops.Errorf("parse inner I2NP for inbound tunnel: %v", err2)
 				}
 			}
 			inner.SetReceivedViaTunnel(true)
@@ -150,34 +134,16 @@ func (r *Router) wireTunnelGatewayHandler() {
 	log.WithFields(logger.Fields{"at": "initializeMessageRouter"}).Debug("TunnelGateway IBGW dispatcher wired into message processor")
 }
 
-// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler as the inbound
-// gateway (IBGW) role: it injects a received type-19 payload into the inbound
-// tunnel named by the gateway's TunnelID field, rather than consuming it as our
-// own traffic.
+// tunnelGatewayDispatcher implements i2np.TunnelGatewayHandler for our own
+// inbound tunnels. We are their endpoint, so payloads are delivered locally
+// instead of travelling through the hops back to us.
 type tunnelGatewayDispatcher struct {
-	// inboundPool resolves the destination's inbound tunnel by ID. Only tunnels
-	// WE built retain the full per-hop layer set, so injection is limited to our
-	// own inbound tunnels; a payload for an unknown tunnel fails closed.
 	inboundPool *tunnel.Pool
-	// sessions obtains the transport session to hop 0 so the layered records can
-	// be handed off as type-18 TunnelData.
-	sessions i2np.SessionProvider
-	// localDeliver processes an opaque payload in our own router context. It is
-	// used for zero-hop inbound tunnels, where we are simultaneously the gateway
-	// and the endpoint: there is no remote hop 0 to forward layered records to,
-	// so the inner I2NP is dispatched straight to the message processor (DTLocal
-	// semantics), exactly as the tunnel's registered control-plane endpoint would.
+	// localDeliver processes a payload in our own router context.
 	localDeliver func(tunnelID tunnel.TunnelID, payload []byte) error
 }
 
-// HandleGateway injects a TunnelGateway payload into its inbound tunnel.
-//
-// The payload is treated as opaque and injected verbatim, regardless of its
-// inner I2NP type. A gateway never consumes the payload it forwards; even a
-// build reply wrapped in a type-19 is injected into the reply tunnel and
-// processed at the tunnel's endpoint after decryption (i2pd TransitTunnel.cpp
-// injects the reply via SendTunnelDataMsg/CreateTunnelGatewayMsg rather than
-// handling it at the gateway).
+// HandleGateway delivers a TunnelGateway payload for one of our inbound tunnels.
 func (d *tunnelGatewayDispatcher) HandleGateway(tunnelID tunnel.TunnelID, payload []byte) error {
 	// BUG-4 fix: use the short-format minimum (9 bytes) as the floor so that
 	// valid 9–15 byte short I2NP messages are not rejected before the fallback
@@ -186,117 +152,32 @@ func (d *tunnelGatewayDispatcher) HandleGateway(tunnelID tunnel.TunnelID, payloa
 		return oops.Errorf("TunnelGateway payload too short: %d bytes", len(payload))
 	}
 
-	// Inject the opaque payload into the inbound tunnel named by the gateway
-	// field. The reference (i2pd HandleTunnelGatewayMsg) forwards the payload
-	// verbatim without inspecting its inner type.
-	return d.injectIntoInboundTunnel(tunnelID, payload)
-}
-
-// injectIntoInboundTunnel performs the IBGW role for an opaque payload: resolve
-// the inbound tunnel by ID, build DTLocal delivery instructions, fragment, apply
-// every hop's encryption layer, and hand the resulting type-18 records to hop 0.
-func (d *tunnelGatewayDispatcher) injectIntoInboundTunnel(tunnelID tunnel.TunnelID, payload []byte) error {
 	if d.inboundPool == nil {
-		return oops.Errorf("TunnelGateway: no inbound pool to inject tunnel %d into", tunnelID)
+		return oops.Errorf("TunnelGateway: no inbound pool to resolve tunnel %d", tunnelID)
 	}
 	state, ok := d.inboundPool.GetTunnel(tunnelID)
 	if !ok {
-		// Fail closed: we are not the gateway of this tunnel (or it is gone), so
-		// there is nothing to inject into. The reference logs "Tunnel not found"
-		// and drops the message.
-		return oops.Errorf("TunnelGateway: inbound tunnel %d not found; cannot inject", tunnelID)
+		return oops.Errorf("TunnelGateway: inbound tunnel %d not found", tunnelID)
 	}
 	if state.GetState() != tunnel.TunnelReady {
-		return oops.Errorf("TunnelGateway: inbound tunnel %d is not ready; cannot inject", tunnelID)
+		return oops.Errorf("TunnelGateway: inbound tunnel %d is not ready", tunnelID)
 	}
-
-	// Zero-hop inbound tunnel: we are simultaneously the gateway (IBGW) and the
-	// endpoint (IBEP), so there is no remote hop 0 to forward layered records to
-	// and no per-hop layer set to apply (the build short-circuited before
-	// retaining any). The payload is destined for our own router context, so
-	// dispatch it locally (DTLocal) rather than trying to build a creator-side
-	// gateway — which would fail with ErrNoLayerKeys. This is the path a NAT'd
-	// router hits constantly after auto-falling-back to zero-hop inbound tunnels.
-	if len(state.Hops) == 0 {
-		return d.deliverLocal(tunnelID, payload)
-	}
-
-	// The creator-side gateway applies every hop's layer and fragments to the
-	// tunnel block size. DTLocal delivery: the tunnel's endpoint consumes the
-	// payload in its own router context, which is how a gateway forwards traffic
-	// injected for a destination reached through that inbound tunnel.
-	gw, err := state.CreatorGateway()
-	if err != nil {
-		return oops.Wrapf(err, "TunnelGateway: inbound tunnel %d cannot encapsulate traffic", tunnelID)
-	}
-	records, err := gw.SendWithDelivery(payload, tunnel.LocalDelivery())
-	if err != nil {
-		return oops.Wrapf(err, "TunnelGateway: failed to encapsulate payload for tunnel %d", tunnelID)
-	}
-
-	// Hand each layered record to hop 0 as type-18 TunnelData addressed with
-	// hop 0's own receive tunnel ID.
-	hopReceiveID := gw.HopReceiveTunnelID()
-	gatewayHash := state.GatewayHash
-	if d.sessions == nil {
-		return oops.Errorf("TunnelGateway: no session provider to send tunnel %d records", tunnelID)
-	}
-	session, err := d.sessions.GetSessionByHash(gatewayHash)
-	if err != nil {
-		return oops.Wrapf(err, "TunnelGateway: no session to hop 0 of tunnel %d", tunnelID)
-	}
-	for i, record := range records {
-		msg, err := tunnelRecordToTunnelData(hopReceiveID, record)
-		if err != nil {
-			return oops.Wrapf(err, "TunnelGateway: malformed record %d/%d for tunnel %d", i+1, len(records), tunnelID)
-		}
-		if err := session.QueueSendI2NP(msg); err != nil {
-			return oops.Wrapf(err, "TunnelGateway: failed to send record %d/%d to hop 0 of tunnel %d", i+1, len(records), tunnelID)
-		}
-	}
-
-	log.WithFields(logger.Fields{
-		"outer_tunnel_id": tunnelID,
-		"hop_receive_id":  hopReceiveID,
-		"records":         len(records),
-		"payload_size":    len(payload),
-	}).Debug("TunnelGateway: injected payload into inbound tunnel as type-18 records")
-	return nil
+	return d.deliverLocal(tunnelID, payload)
 }
 
-// deliverLocal dispatches an opaque payload to our own router context, the
-// DTLocal semantics a zero-hop inbound tunnel's endpoint would apply. It parses
-// the inner I2NP (full header, then short-header fallback) and feeds it to the
-// message processor, marking it tunnel-delivered for the DatabaseStore
-// reply-token security rule — mirroring InboundMessageHandler's control-plane
-// handler. A zero-hop tunnel has no remote hop 0, so this replaces the
-// layer-and-forward path that multi-hop inbound tunnels use.
+// deliverLocal dispatches a payload to our own router context.
 func (d *tunnelGatewayDispatcher) deliverLocal(tunnelID tunnel.TunnelID, payload []byte) error {
 	if d.localDeliver == nil {
-		return oops.Errorf("TunnelGateway: zero-hop inbound tunnel %d has no local delivery path", tunnelID)
+		return oops.Errorf("TunnelGateway: inbound tunnel %d has no local delivery path", tunnelID)
 	}
 	if err := d.localDeliver(tunnelID, payload); err != nil {
-		return oops.Wrapf(err, "TunnelGateway: failed to deliver payload locally for zero-hop tunnel %d", tunnelID)
+		return oops.Wrapf(err, "TunnelGateway: failed to deliver payload locally for tunnel %d", tunnelID)
 	}
 	log.WithFields(logger.Fields{
 		"outer_tunnel_id": tunnelID,
 		"payload_size":    len(payload),
-		"hop_count":       0,
-	}).Debug("TunnelGateway: delivered payload locally for zero-hop inbound tunnel")
+	}).Debug("TunnelGateway: delivered payload locally for inbound tunnel")
 	return nil
-}
-
-// tunnelRecordToTunnelData wraps a 1028-byte layered record in a type-18
-// TunnelData addressed to hopReceiveID. The first 4 bytes of the record are the
-// in-clear next-hop ID, which the TunnelData envelope carries separately, so the
-// envelope payload is the remaining 1024 bytes.
-func tunnelRecordToTunnelData(hopReceiveID tunnel.TunnelID, record []byte) (*i2np.TunnelDataMessage, error) {
-	if len(record) != tunnel.TunnelMessageSize {
-		return nil, oops.Errorf("tunnel record must be %d bytes, got %d", tunnel.TunnelMessageSize, len(record))
-	}
-	var payload [i2np.TunnelDataPayloadSize]byte
-	copy(payload[:], record[tunnel.TunnelIDSize:])
-	return i2np.NewTunnelDataMessage(hopReceiveID, payload), nil
 }
 
 // wireBuildRecordIdentity wires router identity and crypto keys for build record decryption.

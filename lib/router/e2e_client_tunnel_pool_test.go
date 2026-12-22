@@ -126,7 +126,6 @@ func newClientTunnelHarness(t *testing.T, hops int) *clientTunnelHarness {
 	h.inbound.SetProcessor(us)
 	us.SetTunnelGatewayHandler(&tunnelGatewayDispatcher{
 		inboundPool: h.tm.GetInboundPool(),
-		sessions:    network,
 		localDeliver: func(_ tunnel.TunnelID, payload []byte) error {
 			inner := &i2np.BaseI2NPMessage{}
 			if err := inner.UnmarshalBinary(payload); err != nil {

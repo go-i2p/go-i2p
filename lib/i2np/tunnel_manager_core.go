@@ -35,6 +35,7 @@ type buildRequest struct {
 	retryCount      int                      // Number of retry attempts
 	useShortBuild   bool                     // True if using STBM, false for legacy VTB
 	isInbound       bool                     // True if this is an inbound tunnel
+	endpointID      tunnel.TunnelID          // Our receive tunnel ID; inbound only
 	isClientTunnel  bool                     // True if this tunnel belongs to an I2CP client session
 	clientSessionID uint16                   // Session ID if isClientTunnel=true; 0 otherwise
 	ownerPool       *tunnel.Pool             // Pool that requested the build; nil = exploratory

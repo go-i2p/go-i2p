@@ -1027,21 +1027,21 @@ func TestTunnelCreation_RoutingParamsOutbound(t *testing.T) {
 // parameters for the tunnel role.
 func TestTunnelCreation_RoutingParamsInbound(t *testing.T) {
 	// Inbound tunnel: messages flow toward us
-	replyTunnelID := TunnelID(0x12345678)
-	var replyGateway common.Hash
-	replyGateway[0] = 0xFF
+	ourHash := common.Hash{0xFF}
 
 	result := buildTestTunnelResult(t, 3, BuildTunnelRequest{
 		HopCount:      3,
 		IsInbound:     true,
-		ReplyTunnelID: replyTunnelID,
-		ReplyGateway:  replyGateway,
+		OurIdentity:   ourHash,
+		ReplyTunnelID: TunnelID(0x12345678), // another tunnel; must be ignored
+		ReplyGateway:  common.Hash{0xEE},
 	})
 
-	// Last hop (gateway) should point to our reply tunnel
 	lastRecord := result.Records[2]
-	assert.Equal(t, replyTunnelID, lastRecord.NextTunnel, "inbound gateway must point to reply tunnel")
-	assert.Equal(t, replyGateway, lastRecord.NextIdent, "inbound gateway must target reply gateway")
+	assert.NotZero(t, result.EndpointTunnelID)
+	assert.NotEqual(t, result.GatewayTunnelID, result.EndpointTunnelID)
+	assert.Equal(t, result.EndpointTunnelID, lastRecord.NextTunnel, "last hop must forward to our endpoint ID")
+	assert.Equal(t, ourHash, lastRecord.NextIdent, "last hop must forward to us")
 }
 
 // Validates that each hop in a tunnel gets a unique tunnel ID, so messages
