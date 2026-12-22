@@ -200,6 +200,28 @@ func TestSelectTunnelRandom(t *testing.T) {
 	assert.False(t, strictCycle, "selection must not be a deterministic round-robin cycle")
 }
 
+// TestSelectReplyTunnel verifies that replies are spread over all inbound
+// tunnels with hops, and that a zero-hop tunnel is only the last resort.
+func TestSelectReplyTunnel(t *testing.T) {
+	pool := NewTunnelPool(&MockPeerSelector{})
+	defer pool.Stop()
+	assert.Nil(t, pool.SelectReplyTunnel(), "empty pool")
+
+	pool.AddTunnel(&TunnelState{ID: 1, State: TunnelReady, CreatedAt: time.Now(), IsInbound: true})
+	require.NotNil(t, pool.SelectReplyTunnel())
+	assert.Equal(t, TunnelID(1), pool.SelectReplyTunnel().ID, "only a zero-hop tunnel is up")
+
+	for id := TunnelID(2); id <= 4; id++ {
+		pool.AddTunnel(&TunnelState{ID: id, State: TunnelReady, CreatedAt: time.Now(), IsInbound: true, Hops: []common.Hash{{byte(id)}}})
+	}
+	picked := map[TunnelID]int{}
+	for i := 0; i < 300; i++ {
+		picked[pool.SelectReplyTunnel().ID]++
+	}
+	assert.Len(t, picked, 3, "every tunnel with hops carries some replies")
+	assert.Zero(t, picked[1], "the zero-hop tunnel is not used")
+}
+
 func TestSelectTunnelNoActive(t *testing.T) {
 	selector := &MockPeerSelector{}
 	pool := NewTunnelPool(selector)

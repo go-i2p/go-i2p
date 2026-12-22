@@ -435,15 +435,14 @@ func (r *Router) wireReplyTunnelProviders(inboundPool, outboundPool *tunnel.Pool
 
 	makeProvider := func(pool *tunnel.Pool) func() (tunnel.TunnelID, common.Hash, bool) {
 		return func() (tunnel.TunnelID, common.Hash, bool) {
-			active := pool.GetActiveTunnels()
-			if len(active) == 0 {
+			inbound := pool.SelectReplyTunnel()
+			if inbound == nil {
 				return 0, common.Hash{}, false
 			}
-			// Prefer the oldest active tunnel for stability.
-			if len(active[0].Hops) > 0 {
-				return active[0].ID, active[0].Hops[0], true
+			if len(inbound.Hops) > 0 {
+				return inbound.ID, inbound.Hops[0], true
 			}
-			return active[0].ID, common.Hash{}, true
+			return inbound.ID, common.Hash{}, true
 		}
 	}
 

@@ -1305,6 +1305,26 @@ func (p *Pool) SelectTunnel() *TunnelState {
 	return active[index]
 }
 
+// SelectReplyTunnel picks the inbound tunnel for the next reply: a random one,
+// so that a dead tunnel doesn't swallow every reply. Zero-hop tunnels are only
+// used when there is nothing else. Returns nil if no tunnel is active.
+func (p *Pool) SelectReplyTunnel() *TunnelState {
+	active := p.GetActiveTunnels()
+	withHops := make([]*TunnelState, 0, len(active))
+	for _, t := range active {
+		if len(t.Hops) > 0 {
+			withHops = append(withHops, t)
+		}
+	}
+	if len(withHops) > 0 {
+		active = withHops
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return active[rand.UintN(uint(len(active)))]
+}
+
 // getActiveTunnels returns the cached active tunnel slice with lock-free read.
 // If the cache is dirty, it rebuilds the cache under a write lock.
 func (p *Pool) getActiveTunnels() []*TunnelState {
