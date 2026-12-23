@@ -828,6 +828,13 @@ func (s *Server) handleNewSessionTracking(msg *Message, sessionPtr **Session, co
 			defer s.recoverFromMonitoringPanic(session)
 			s.monitorTunnelsAndRequestLeaseSet(session, conn)
 		}()
+
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer s.recoverFromMonitoringPanic(session)
+			s.checkTunnels(session)
+		}()
 	}
 }
 

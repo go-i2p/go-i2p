@@ -204,6 +204,8 @@ type Session struct {
 	inboundPool  *tunnel.Pool // Pool of inbound tunnels
 	outboundPool *tunnel.Pool // Pool of outbound tunnels
 
+	tunnelChecker *tunnelChecker
+
 	// NetDB isolation - each client gets its own LeaseSet-only database
 	clientNetDB *netdb.ClientNetDB // Isolated NetDB for this client (LeaseSets only)
 
@@ -477,7 +479,7 @@ func newSessionInternal(id uint16, dest *destination.Destination, config *Sessio
 
 	queueSize := determineQueueSize(config)
 
-	return &Session{
+	session := &Session{
 		id:                 id,
 		destination:        dest,
 		keys:               keyStore,
@@ -490,7 +492,9 @@ func newSessionInternal(id uint16, dest *destination.Destination, config *Sessio
 		messageRateLimiter: createRateLimiterIfNeeded(config, id),
 		queueHighWaterMark: queueSize,
 		stopCh:             make(chan struct{}),
-	}, nil
+	}
+	session.tunnelChecker = newTunnelChecker(session.InboundPool, session.OutboundPool)
+	return session, nil
 }
 
 // extractPrivateKeys extracts signing/encryption keys and optional identity padding from variadic args.

@@ -507,6 +507,9 @@ func (h *InboundMessageHandler) createMessageHandler(sessionID uint16) tunnel.Me
 		}
 
 		session, ok := h.sessionManager.GetSession(sessionID)
+		if ok && session.TunnelCheckArrived(msgBytes) {
+			return nil
+		}
 		if !ok {
 			log.WithFields(logger.Fields{
 				"at":         "createMessageHandler",
