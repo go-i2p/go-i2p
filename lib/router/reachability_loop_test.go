@@ -1,11 +1,64 @@
 package router
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/keys"
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// routerInfoRecorder is a transport that keeps the last RouterInfo it was given.
+type routerInfoRecorder struct {
+	transport.Transport
+	last atomic.Pointer[router_info.RouterInfo]
+}
+
+func (t *routerInfoRecorder) UpdateLocalRouterInfo(ri router_info.RouterInfo) { t.last.Store(&ri) }
+
+func (t *routerInfoRecorder) Close() error { return nil }
+
+// TestReachabilityLoop_KeepsHandshakeRouterInfoFresh verifies that the transports
+// never hold a RouterInfo older than the 90 minutes peers accept, even when the
+// external address does not change.
+func TestReachabilityLoop_KeepsHandshakeRouterInfoFresh(t *testing.T) {
+	ks, err := keys.NewRouterInfoKeystore(t.TempDir(), "test-router")
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &routerInfoRecorder{}
+		ctx, cancel := context.WithCancel(t.Context())
+		r := &Router{
+			cfg:      &config.RouterConfig{ExternalAddress: "8.8.8.8"},
+			keystore: ks,
+			ctx:      ctx,
+		}
+		r.routerInfoProv = newRouterInfoProvider(r)
+		muxer := transport.Mux(recorder)
+		r.transports.Store(muxer)
+		r.startReachabilityLoop()
+
+		time.Sleep(reachabilityInitialDelay)
+		for range 24 {
+			time.Sleep(10 * time.Minute)
+			synctest.Wait()
+			ri := recorder.last.Load()
+			require.NotNil(t, ri)
+			assert.Less(t, time.Since(ri.Published().Time()), 90*time.Minute)
+		}
+
+		cancel()
+		r.wg.Wait()
+		require.NoError(t, muxer.Close())
+	})
+}
 
 // TestConfiguredExternalAddr verifies that collectBestExternalAddr's authoritative
 // operator override is normalized correctly and that an unset or invalid value

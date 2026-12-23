@@ -26,6 +26,10 @@ const (
 	// reachabilityResignMinInterval rate-limits RouterInfo re-publication to
 	// at most once every 30 seconds (prevents floodfill storming).
 	reachabilityResignMinInterval = 30 * time.Second
+
+	// handshakeRouterInfoInterval is how often the transports get a newly signed
+	// RouterInfo. Peers refuse a handshake whose RouterInfo is over 90 minutes old.
+	handshakeRouterInfoInterval = 30 * time.Minute
 )
 
 // startReachabilityLoop starts the periodic reachability detection goroutine.
@@ -44,6 +48,9 @@ func (r *Router) startReachabilityLoop() {
 func (r *Router) reachabilityLoop() {
 	ticker := time.NewTicker(reachabilityLoopInterval)
 	defer ticker.Stop()
+
+	handshakeTicker := time.NewTicker(handshakeRouterInfoInterval)
+	defer handshakeTicker.Stop()
 
 	// initialTimer fires once at reachabilityInitialDelay to run the first
 	// reachability check quickly after startup.
@@ -67,6 +74,8 @@ func (r *Router) reachabilityLoop() {
 			r.runReachabilityCheck(&lastPublishedExternal, &lastResignAt)
 		case <-ticker.C:
 			r.runReachabilityCheck(&lastPublishedExternal, &lastResignAt)
+		case <-handshakeTicker.C:
+			r.refreshTransportLocalRouterInfo()
 		}
 	}
 }
