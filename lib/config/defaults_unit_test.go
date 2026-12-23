@@ -182,7 +182,7 @@ func TestDefaults_TimeoutsAreSafe(t *testing.T) {
 
 	require.True(t, cfg.Transport.ConnectionTimeout >= 10*time.Second,
 		"Transport.ConnectionTimeout is too short: %v", cfg.Transport.ConnectionTimeout)
-	require.True(t, cfg.Transport.ConnectionTimeout <= 2*time.Minute,
+	require.True(t, cfg.Transport.ConnectionTimeout <= 15*time.Second,
 		"Transport.ConnectionTimeout is too long: %v", cfg.Transport.ConnectionTimeout)
 	require.True(t, cfg.Transport.IdleTimeout >= 1*time.Minute,
 		"Transport.IdleTimeout is too short: %v", cfg.Transport.IdleTimeout)

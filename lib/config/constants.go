@@ -253,7 +253,7 @@ const (
 	DefaultTunnelMaintenanceInterval = 30 * time.Second
 
 	// DefaultTransportConnectionTimeout bounds transport connection setup.
-	DefaultTransportConnectionTimeout = 30 * time.Second
+	DefaultTransportConnectionTimeout = 10 * time.Second
 
 	// DefaultTransportIdleTimeout is how long an idle transport connection is
 	// kept before being closed.
