@@ -1584,20 +1584,9 @@ func (p *Publisher) selectReplyRoute() ([4]byte, common.Hash, bool) {
 		return [4]byte{}, common.Hash{}, false
 	}
 
-	active := inboundPool.GetActiveTunnels()
-	if len(active) == 0 {
+	inbound := inboundPool.SelectReplyTunnel()
+	if inbound == nil {
 		return [4]byte{}, common.Hash{}, false
-	}
-
-	// Prefer multi-hop inbound tunnels for reply routing. A multi-hop tunnel has
-	// a distinct remote IBGW, which is the canonical destination for
-	// DatabaseStore DeliveryStatus replies from floodfills.
-	inbound := active[0]
-	for _, candidate := range active {
-		if candidate != nil && len(candidate.Hops) > 0 {
-			inbound = candidate
-			break
-		}
 	}
 
 	replyID := inbound.GatewayTunnelID
