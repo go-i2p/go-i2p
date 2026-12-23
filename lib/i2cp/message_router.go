@@ -114,6 +114,7 @@ type RouteRequest struct {
 	ExpirationMs      uint64                // Expiration timestamp in ms since epoch (0 = none)
 	Nonce             uint32                // Nonce of the client message, echoed in every status (i2cp.rst:1417-1419)
 	StatusCallback    MessageStatusCallback // Optional delivery status callback (nil allowed)
+	Flags             uint16                // Flags of a SendMessageExpires (0 = none)
 }
 
 // RouteOutboundMessage routes a message from an I2CP client through the I2P network.
@@ -139,7 +140,7 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 		return err
 	}
 
-	garlicMsg, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, req.DestinationPubKey, req.Payload)
+	garlicMsg, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, req.DestinationPubKey, req.Payload, req.Flags)
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
 		return err
@@ -280,6 +281,7 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 	destinationHash common.Hash,
 	destinationPubKey [32]byte,
 	payload []byte,
+	flags uint16,
 ) (i2np.Message, error) {
 	log.WithFields(logger.Fields{
 		"at":          "i2cp.MessageRouter.buildEncryptedGarlicMessage",
@@ -293,6 +295,15 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 	clovePayloads, err := mr.buildPlaintextGarlicMessage(session, destinationHash, dataMsg)
 	if err != nil {
 		return nil, err
+	}
+
+	if flags&sendFlagNoLeaseSet == 0 && len(payload) <= maxPayloadWithLeaseSet {
+		clove, err := session.leaseSetClove(destinationHash)
+		if err != nil {
+			log.WithError(err).WithField("sessionID", session.ID()).Warn("sending message without our LeaseSet")
+		} else if clove != nil {
+			clovePayloads = append(clovePayloads, clove)
+		}
 	}
 
 	encryptedGarlic, err := mr.encryptGarlicMessage(session, destinationHash, destinationPubKey, clovePayloads)
