@@ -230,9 +230,13 @@ func (p *Pool) isBuildTimeout(tunnel *TunnelState, age time.Duration) bool {
 
 // removeTunnels deletes the specified tunnel IDs from the pool.
 func (p *Pool) removeTunnels(expired []TunnelID) {
+	if len(expired) == 0 {
+		return
+	}
 	for _, id := range expired {
 		delete(p.tunnels, id)
 	}
+	p.cachedDirty.Store(true)
 }
 
 // updateFallbackCounter updates the in-flight expired counter for the auto-fallback heuristic.

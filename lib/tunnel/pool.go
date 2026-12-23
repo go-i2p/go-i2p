@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -848,6 +849,7 @@ func (p *Pool) CleanupExpiredTunnels(maxAge time.Duration) {
 	}
 
 	if len(expired) > 0 {
+		p.cachedDirty.Store(true)
 		log.WithFields(logger.Fields{
 			"at":            "(Pool) cleanupExpiredTunnels",
 			"phase":         "tunnel_build",
@@ -1287,7 +1289,7 @@ func (p *Pool) logBuildFailure(err error, retry, maxRetries int, req *BuildTunne
 // preferring the first or last tunnel.
 func (p *Pool) SelectTunnel() *TunnelState {
 	// Lock-free read of cached active tunnels
-	active := p.getActiveTunnels()
+	active := p.withoutExpired(p.getActiveTunnels())
 	if len(active) == 0 {
 		log.WithFields(logger.Fields{
 			"at":          "(Pool) SelectTunnel",
@@ -1306,11 +1308,20 @@ func (p *Pool) SelectTunnel() *TunnelState {
 	return active[index]
 }
 
+// withoutExpired leaves out tunnels past their lifetime, which their hops have
+// already dropped but maintenance has not removed yet.
+func (p *Pool) withoutExpired(tunnels []*TunnelState) []*TunnelState {
+	oldest := time.Now().Add(-p.config.TunnelLifetime)
+	return slices.DeleteFunc(slices.Clone(tunnels), func(t *TunnelState) bool {
+		return t.CreatedAt.Before(oldest)
+	})
+}
+
 // SelectReplyTunnel picks the inbound tunnel for the next reply: a random one,
 // so that a dead tunnel doesn't swallow every reply. Zero-hop tunnels are only
 // used when there is nothing else. Returns nil if no tunnel is active.
 func (p *Pool) SelectReplyTunnel() *TunnelState {
-	active := p.GetActiveTunnels()
+	active := p.withoutExpired(p.GetActiveTunnels())
 	withHops := make([]*TunnelState, 0, len(active))
 	for _, t := range active {
 		if len(t.Hops) > 0 {
