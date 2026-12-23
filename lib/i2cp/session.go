@@ -226,6 +226,7 @@ type Session struct {
 	// storeType is the kind of structure in currentLeaseSet, so that publication
 	// uses the matching NetDB record type and lookup key. Defaults to LeaseSet2.
 	storeType LeaseSetStoreType
+	publishMu sync.Mutex // Held while a client's LeaseSet is being published
 
 	// EncryptedLeaseSet state (only used if UseEncryptedLeaseSet is true)
 	blindedDestination *destination.Destination // Blinded destination for EncryptedLeaseSet
