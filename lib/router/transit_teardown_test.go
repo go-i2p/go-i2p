@@ -84,6 +84,7 @@ func TestTransitTunnel_NextHopUnresolvableFailsOnceAndTearsDown(t *testing.T) {
 		sessionIVKey,
 		nextHopHash,
 		nextHopTunnelID,
+		0,
 	)
 	require.NoError(t, err)
 

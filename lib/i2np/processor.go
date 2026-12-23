@@ -63,7 +63,8 @@ type ParticipantManager interface {
 	// - ivKey: The IV key from the build request record
 	// - nextHopIdent: The router hash of the next hop for routing (may be empty)
 	// - nextHopTunnel: The tunnel ID at the next hop for routing (0 if endpoint)
-	RegisterParticipant(tunnelID buildrecord.TunnelID, targetHash common.Hash, expiry time.Time, layerKey, ivKey session_key.SessionKey, nextHopIdent common.Hash, nextHopTunnel buildrecord.TunnelID) error
+	// - flag: The build record's flag, which marks the gateway and endpoint hops
+	RegisterParticipant(tunnelID buildrecord.TunnelID, targetHash common.Hash, expiry time.Time, layerKey, ivKey session_key.SessionKey, nextHopIdent common.Hash, nextHopTunnel buildrecord.TunnelID, flag int) error
 
 	// EvaluateBuildBandwidth applies the transit-tunnel bandwidth policy to a
 	// build request's bandwidth options. minKBps and requestedKBps come from the

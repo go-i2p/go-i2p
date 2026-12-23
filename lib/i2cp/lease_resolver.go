@@ -15,6 +15,8 @@
 package i2cp
 
 import (
+	"errors"
+	"sync"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -56,6 +58,17 @@ type LeaseSetFetcher interface {
 	GetLeaseSet2Bytes(hash common.Hash) ([]byte, error)
 }
 
+// LeaseSetRefresher is implemented by a LeaseSetFetcher that can ask the network
+// for a newer LeaseSet than the one it holds. It reports whether one is stored.
+type LeaseSetRefresher interface {
+	RefreshLeaseSet(hash common.Hash) bool
+}
+
+// leaseSetRefreshInterval is how often the LeaseSet of a destination in use is
+// looked up again. Destinations replace their tunnels all the time, and a tunnel
+// that stopped working is only noticed through the next LeaseSet.
+const leaseSetRefreshInterval = 2 * time.Minute
+
 // LeaseResolver resolves a destination hash to its current inbound tunnel
 // lease. It satisfies DestinationLeaseResolver.
 type LeaseResolver struct {
@@ -63,6 +76,9 @@ type LeaseResolver struct {
 	// now is injectable so lease-expiry selection can be tested without
 	// sleeping.
 	now func() time.Time
+
+	refreshMu   sync.Mutex
+	refreshedAt map[common.Hash]time.Time
 }
 
 // NewLeaseResolver creates a resolver backed by the given NetDB accessor.
@@ -83,15 +99,59 @@ func (r *LeaseResolver) ResolveLease(destHash common.Hash) (LeaseTarget, error) 
 			Errorf("no NetDB accessor configured to resolve destination lease")
 	}
 
-	if target, err := r.resolveLeaseSet2(destHash); err == nil {
+	refresher, canRefresh := r.fetcher.(LeaseSetRefresher)
+	target, err := r.resolveStored(destHash)
+	if err == nil {
+		if canRefresh && r.refreshDue(destHash) {
+			go refresher.RefreshLeaseSet(destHash)
+		}
 		return target, nil
 	}
-	if target, err := r.resolveLeaseSet1(destHash); err == nil {
-		return target, nil
+	if canRefresh && errors.Is(err, errNoLiveLease) && refresher.RefreshLeaseSet(destHash) {
+		if target, err := r.resolveStored(destHash); err == nil {
+			return target, nil
+		}
 	}
 
 	return LeaseTarget{}, oops.With("destination", logutil.HashPrefixPlain(destHash)).
 		Wrapf(ErrNoLease, "destination has no usable lease in LeaseSet2 or LeaseSet")
+}
+
+// resolveStored selects a live lease from the LeaseSet the fetcher holds. It
+// returns errNoLiveLease if there is one but all its leases have expired.
+func (r *LeaseResolver) resolveStored(destHash common.Hash) (LeaseTarget, error) {
+	target, err2 := r.resolveLeaseSet2(destHash)
+	if err2 == nil {
+		return target, nil
+	}
+	target, err1 := r.resolveLeaseSet1(destHash)
+	if errors.Is(err2, errNoLiveLease) && err1 != nil {
+		return LeaseTarget{}, err2
+	}
+	return target, err1
+}
+
+// refreshDue reports whether destHash's LeaseSet should be looked up again, and
+// starts the next interval if so.
+func (r *LeaseResolver) refreshDue(destHash common.Hash) bool {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+
+	now := r.currentTime()
+	last, known := r.refreshedAt[destHash]
+	if known && now.Sub(last) < leaseSetRefreshInterval {
+		return false
+	}
+	for hash, at := range r.refreshedAt {
+		if now.Sub(at) > 5*leaseSetRefreshInterval {
+			delete(r.refreshedAt, hash)
+		}
+	}
+	if r.refreshedAt == nil {
+		r.refreshedAt = make(map[common.Hash]time.Time)
+	}
+	r.refreshedAt[destHash] = now
+	return known
 }
 
 // resolveLeaseSet2 reads a LeaseSet2 and selects a live lease from it.

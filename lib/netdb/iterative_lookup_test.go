@@ -243,6 +243,30 @@ func TestIterativeLookup_FollowsSuggestions(t *testing.T) {
 	}
 }
 
+// TestProcessLookupRound_QueriesClosestToRoutingKey verifies that a round asks the
+// peers closest to the target's routing key, where the network stores its entry.
+func TestProcessLookupRound_QueriesClosestToRoutingKey(t *testing.T) {
+	resolver := NewKademliaResolverWithTransport(newMockNetworkDatabase(), nil, &mockLookupTransport{}, common.Hash{})
+	target := common.Hash{42}
+	key := RoutingKey(target, time.Now())
+
+	near := make([]common.Hash, MaxConcurrentQueries)
+	state := newLookupState()
+	for i := range near {
+		near[i] = key
+		near[i][31] ^= byte(i + 1)
+		state.addUnqueried(near[i])
+		state.addUnqueried(common.Hash{42, 31: byte(i + 1)})
+	}
+
+	resolver.processLookupRound(context.Background(), target, state, 0, false, false)
+	for _, peer := range near {
+		if !state.hasBeenQueried(peer) {
+			t.Errorf("peer %x next to the routing key was not queried", peer[:4])
+		}
+	}
+}
+
 // TestIterativeLookup_ContextCancellation verifies the lookup respects context cancellation.
 func TestIterativeLookup_ContextCancellation(t *testing.T) {
 	mockDB := newMockNetworkDatabase()

@@ -106,6 +106,7 @@ func (p *Pool) maintainPool() {
 	p.cleanupExpiredTunnelsLocked()
 	expiredCount = p.inFlightExpiredCount
 	activeCount, nearExpiry := p.countTunnelsLocked()
+	p.updateFallbackLocked(activeCount - nearExpiry)
 	needed = p.calculateNeededTunnels(activeCount, nearExpiry)
 	p.mutex.Unlock()
 

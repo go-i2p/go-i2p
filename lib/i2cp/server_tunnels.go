@@ -231,6 +231,52 @@ func (s *Server) monitorTunnelsAndRequestLeaseSet(session *Session, conn net.Con
 
 	timeout := time.After(2 * time.Minute)
 	s.waitForTunnelReadiness(session, conn, sessionID, ticker, timeout)
+	s.renewLeaseSetOnTunnelChange(session, conn, sessionID, ticker)
+}
+
+// leaseSetRenewalDelay is the minimum time between LeaseSet requests, so that
+// tunnels built together end up in one LeaseSet.
+const leaseSetRenewalDelay = 3 * time.Second
+
+// renewLeaseSetOnTunnelChange asks the client for a new LeaseSet whenever its
+// inbound tunnels change, until the session or server stops. Tunnels last 10
+// minutes, and a destination is only reachable through the ones it publishes.
+func (s *Server) renewLeaseSetOnTunnelChange(session *Session, conn net.Conn, sessionID uint16, ticker *time.Ticker) {
+	requestedAt := time.Now()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-session.stopCh:
+			return
+		case <-ticker.C:
+		}
+
+		tunnels, ready := checkTunnelReadiness(session)
+		if !ready || time.Since(requestedAt) < leaseSetRenewalDelay || !session.leasesChanged(tunnels.inboundTunnels) {
+			continue
+		}
+		s.handleTunnelsReady(session, conn, sessionID, tunnels)
+		requestedAt = time.Now()
+	}
+}
+
+// leasesChanged reports whether the usable inbound tunnels differ from those in
+// the last LeaseSet request.
+func (s *Session) leasesChanged(inbound []*tunnel.TunnelState) bool {
+	current, err := filterValidTunnels(inbound)
+	if err != nil {
+		return false
+	}
+	if len(current) != len(s.requestedLeases) {
+		return true
+	}
+	for _, tun := range current {
+		if _, ok := s.requestedLeases[tun.ID]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // waitForTunnelReadiness polls tunnel pools until tunnels are ready, context is cancelled, or timeout occurs.
@@ -402,7 +448,16 @@ func (s *Server) handleTunnelsReady(session *Session, conn net.Conn, sessionID u
 		return
 	}
 
-	startLeaseSetMaintenance(session, sessionID)
+	renewal := session.requestedLeases != nil
+	session.requestedLeases = make(map[tunnel.TunnelID]struct{})
+	requested, _ := filterValidTunnels(tunnels.inboundTunnels)
+	for _, tun := range requested {
+		session.requestedLeases[tun.ID] = struct{}{}
+	}
+
+	if !renewal {
+		startLeaseSetMaintenance(session, sessionID)
+	}
 }
 
 // logTunnelsReady logs when tunnels become ready.

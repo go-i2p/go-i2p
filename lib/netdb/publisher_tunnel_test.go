@@ -14,6 +14,7 @@ import (
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_address"
 	"github.com/go-i2p/common/router_info"
+	cryptotunnel "github.com/go-i2p/crypto/tunnel"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/transport"
@@ -541,6 +542,56 @@ func TestSendDatabaseStoreToFloodfill_WithActiveTunnel(t *testing.T) {
 	for _, msg := range sentMessages {
 		assert.Equal(t, i2np.I2NPMessageTypeTunnelData, msg.Type(), "Expected TunnelData message type")
 	}
+}
+
+// reversedLayer applies a tunnel layer in the opposite direction.
+type reversedLayer struct {
+	cryptotunnel.TunnelEncryptor
+}
+
+func (l reversedLayer) Decrypt(data []byte) ([]byte, error) {
+	return l.Encrypt(data)
+}
+
+// deliveryRecorder records the routers an endpoint is told to forward to.
+type deliveryRecorder struct {
+	routers []common.Hash
+}
+
+func (d *deliveryRecorder) ForwardToTunnel(uint32, [32]byte, []byte) error { return nil }
+
+func (d *deliveryRecorder) ForwardToRouter(routerHash [32]byte, _ []byte) error {
+	d.routers = append(d.routers, routerHash)
+	return nil
+}
+
+// TestSendDatabaseStoreToFloodfill_AddressesFloodfill verifies that the tunnel's
+// endpoint is told to pass a LeaseSet on to the chosen floodfill.
+func TestSendDatabaseStoreToFloodfill_AddressesFloodfill(t *testing.T) {
+	env := setupPublisherWithTunnel(t, 12345, nil)
+	floodfill := createValidRouterInfo(t)
+	floodfillHash, err := floodfill.IdentHash()
+	require.NoError(t, err)
+
+	_, err = env.publisher.sendDatabaseStoreToFloodfill(common.Hash{1}, []byte("leaseset"), i2np.DatabaseStoreTypeLeaseSet2, floodfill)
+	require.NoError(t, err)
+	sent := env.transport.GetSentMessages(env.gatewayHash)
+	require.Len(t, sent, 1)
+	data := sent[0].(i2np.TunnelCarrier).GetTunnelData()
+
+	// The keys attachTestLayers gives the only hop, which is also the endpoint.
+	layer, err := cryptotunnel.NewAESEncryptor(cryptotunnel.TunnelKey{1}, cryptotunnel.TunnelKey{100})
+	require.NoError(t, err)
+
+	forwarder := &deliveryRecorder{}
+	for _, direction := range []cryptotunnel.TunnelEncryptor{layer, reversedLayer{layer}} {
+		endpoint, err := tunnel.NewEndpoint(12345, direction, func([]byte) error { return nil })
+		require.NoError(t, err)
+		defer endpoint.Stop()
+		endpoint.SetForwarder(forwarder)
+		_ = endpoint.Receive(append(make([]byte, 4), data...))
+	}
+	assert.Equal(t, []common.Hash{floodfillHash}, forwarder.routers)
 }
 
 // TestSendDatabaseStoreToFloodfill_TunnelWithNoHops tests error handling for invalid tunnels

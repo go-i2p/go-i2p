@@ -18,6 +18,7 @@ import (
 	"github.com/go-i2p/common/key_certificate"
 	"github.com/go-i2p/common/lease"
 	"github.com/go-i2p/common/lease_set2"
+	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
@@ -225,6 +226,7 @@ type Session struct {
 	// storeType is the kind of structure in currentLeaseSet, so that publication
 	// uses the matching NetDB record type and lookup key. Defaults to LeaseSet2.
 	storeType LeaseSetStoreType
+	publishMu sync.Mutex // Held while a client's LeaseSet is being published
 
 	// EncryptedLeaseSet state (only used if UseEncryptedLeaseSet is true)
 	blindedDestination *destination.Destination // Blinded destination for EncryptedLeaseSet
@@ -251,8 +253,18 @@ type Session struct {
 	maintWg     sync.WaitGroup // Track maintenance goroutine
 	maintTicker *time.Ticker   // Ticker for LeaseSet maintenance
 
+	// requestedLeases holds the inbound tunnels in the last LeaseSet request.
+	// Only the session's tunnel monitor uses it.
+	requestedLeases map[tunnel.TunnelID]struct{}
+
 	// Client-provided encryption keys from CreateLeaseSet2 (for decrypting inbound messages)
 	clientEncryptionKeys map[uint16][]byte // KeyType -> Private key data
+
+	// See WithGarlicSessions.
+	garlicMu     sync.RWMutex
+	garlic       *i2np.GarlicSessionManager
+	garlicKey    [32]byte
+	garlicClosed bool
 }
 
 // StorePrivateKeys stores client-provided encryption keys from CreateLeaseSet2.
@@ -1749,6 +1761,8 @@ func (s *Session) Stop() {
 
 		// Wait for maintenance goroutine to exit
 		s.maintWg.Wait()
+
+		s.closeGarlicSessions()
 
 		// Drain incoming message queue. Bound the drain by the channel
 		// capacity so a producer racing with Stop (which observed

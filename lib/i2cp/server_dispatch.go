@@ -448,7 +448,7 @@ func (s *Server) handleCreateLeaseSet2(msg *Message, sessionPtr **Session) (*Mes
 	}
 
 	session.SetCurrentLeaseSetWithType(leaseSetBytes, storeType)
-	s.publishLeaseSetWithLogging(session, storeType, leaseSetBytes)
+	s.publishLeaseSetAsync(session, storeType, leaseSetBytes)
 
 	log.WithFields(logger.Fields{
 		"at":        "i2cp.Server.handleCreateLeaseSet2",
@@ -527,6 +527,35 @@ func logLeaseSet2ValidationError(sessionID uint16, err error) {
 		"sessionID": sessionID,
 		"error":     err,
 	}).Warn("create_leaseset2_validation_failed")
+}
+
+// publishLeaseSetAsync publishes in the background, because sending to the
+// floodfills can take tens of seconds and the client's other messages wait
+// behind this one. A session publishes one lease set at a time, and skips those
+// already replaced by a newer one.
+func (s *Server) publishLeaseSetAsync(session *Session, storeType LeaseSetStoreType, leaseSetBytes []byte) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.recoverFromPublishPanic(session)
+		session.publishMu.Lock()
+		defer session.publishMu.Unlock()
+		if !bytes.Equal(session.CurrentLeaseSet(), leaseSetBytes) {
+			return
+		}
+		s.publishLeaseSetWithLogging(session, storeType, leaseSetBytes)
+	}()
+}
+
+// recoverFromPublishPanic keeps a panic while publishing from crashing the router.
+func (s *Server) recoverFromPublishPanic(session *Session) {
+	if r := recover(); r != nil {
+		log.WithFields(logger.Fields{
+			"at":        "i2cp.Server.publishLeaseSetAsync",
+			"sessionID": session.ID(),
+			"panic":     r,
+		}).Error("panic_in_leaseset_publish_goroutine")
+	}
 }
 
 // publishLeaseSetWithLogging publishes the lease set to the network under the key

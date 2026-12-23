@@ -379,6 +379,7 @@ type Pool struct {
 	cachedDirty          atomic.Bool                          // True when cache needs rebuild
 	inFlightExpiredCount int                                  // Consecutive inbound build timeouts (no VTBRM received)
 	autoFallbackFn       func() bool                          // Returns true when no public address is available
+	fullHopCount         int                                  // Hop count to return to after a fallback; 0 = no fallback
 	routerHash           common.Hash                          // Our router's identity hash, used as ReplyGateway in build requests
 	startupGate          <-chan struct{}                      // BUG-1: closed when pre-conditions for first build are met
 	replyTunnelProvider  func() (TunnelID, common.Hash, bool) // Returns reply tunnel ID + gateway hash for reply routing (nil = direct delivery)
@@ -1314,6 +1315,26 @@ func (p *Pool) withoutExpired(tunnels []*TunnelState) []*TunnelState {
 	return slices.DeleteFunc(slices.Clone(tunnels), func(t *TunnelState) bool {
 		return t.CreatedAt.Before(oldest)
 	})
+}
+
+// SelectReplyTunnel picks the inbound tunnel for the next reply: a random one,
+// so that a dead tunnel doesn't swallow every reply. Zero-hop tunnels are only
+// used when there is nothing else. Returns nil if no tunnel is active.
+func (p *Pool) SelectReplyTunnel() *TunnelState {
+	active := p.withoutExpired(p.GetActiveTunnels())
+	withHops := make([]*TunnelState, 0, len(active))
+	for _, t := range active {
+		if len(t.Hops) > 0 {
+			withHops = append(withHops, t)
+		}
+	}
+	if len(withHops) > 0 {
+		active = withHops
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return active[rand.UintN(uint(len(active)))]
 }
 
 // getActiveTunnels returns the cached active tunnel slice with lock-free read.

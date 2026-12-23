@@ -422,7 +422,7 @@ func (kr *KademliaResolver) executeLookupRounds(ctx context.Context, target comm
 // suggestions into the unqueried set. Returns a non-nil RouterInfo if found,
 // or true for exhausted if no unqueried peers remain.
 func (kr *KademliaResolver) processLookupRound(ctx context.Context, target common.Hash, state *LookupState, hop int, resolveSuggestedPeers, exploration bool) (ri *router_info.RouterInfo, exhausted bool) {
-	batch := kr.selectClosestUnqueried(target, state.unqueried, MaxConcurrentQueries)
+	batch := kr.selectClosestUnqueried(RoutingKey(target, time.Now()), state.unqueried, MaxConcurrentQueries)
 	if len(batch) == 0 {
 		log.WithFields(logger.Fields{
 			"at":   "iterativeLookup",
@@ -469,8 +469,8 @@ func (kr *KademliaResolver) mergeQueryResults(results []iterativeQueryResult, st
 	return nil, false
 }
 
-// selectClosestUnqueried picks the closest unqueried peers by XOR distance to the target.
-func (kr *KademliaResolver) selectClosestUnqueried(target common.Hash, unqueried map[common.Hash]bool, count int) []common.Hash {
+// selectClosestUnqueried picks the closest unqueried peers by XOR distance to the routing key.
+func (kr *KademliaResolver) selectClosestUnqueried(routingKey common.Hash, unqueried map[common.Hash]bool, count int) []common.Hash {
 	// Convert map keys to slice for the generic helper.
 	var peers []common.Hash
 	for h := range unqueried {
@@ -478,7 +478,7 @@ func (kr *KademliaResolver) selectClosestUnqueried(target common.Hash, unqueried
 	}
 
 	// Use the generic helper; Hash items have identity getHash function.
-	return selectClosestByDistance(peers, func(h common.Hash) common.Hash { return h }, target, count)
+	return selectClosestByDistance(peers, func(h common.Hash) common.Hash { return h }, routingKey, count)
 }
 
 // queryBatchParallel queries multiple peers concurrently and collects their results.
@@ -747,20 +747,9 @@ func (kr *KademliaResolver) selectReplyRoute() ([4]byte, common.Hash, bool) {
 		return [4]byte{}, common.Hash{}, false
 	}
 
-	active := inboundPool.GetActiveTunnels()
-	if len(active) == 0 {
+	inbound := inboundPool.SelectReplyTunnel()
+	if inbound == nil {
 		return [4]byte{}, common.Hash{}, false
-	}
-
-	// Prefer multi-hop inbound tunnels for reply routing. A multi-hop tunnel has
-	// a distinct remote IBGW, which is the canonical destination for replies from
-	// floodfills when using tunnel-reply lookups.
-	inbound := active[0]
-	for _, candidate := range active {
-		if candidate != nil && len(candidate.Hops) > 0 {
-			inbound = candidate
-			break
-		}
 	}
 
 	replyID := inbound.GatewayTunnelID

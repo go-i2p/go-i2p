@@ -155,7 +155,7 @@ func (c *DatabaseLookupClient) SendDatabaseLookup(ctx context.Context, peerRI ro
 	msg.SetData(body)
 
 	// Obtain (or establish) a transport session to the peer and queue the send.
-	session, err := c.provider.GetSession(peerRI)
+	session, err := c.getSession(ctx, peerRI)
 	if err != nil {
 		return nil, 0, oops.Errorf("failed to get session to peer: %w", err)
 	}
@@ -175,6 +175,33 @@ func (c *DatabaseLookupClient) SendDatabaseLookup(ctx context.Context, peerRI ro
 		return resp.data, resp.msgType, nil
 	case <-ctx.Done():
 		return nil, 0, oops.Errorf("lookup timed out: %w", ctx.Err())
+	}
+}
+
+// getSession returns a session to peerRI, giving up when ctx ends. An attempt
+// given up on still completes, leaving its session for later use.
+func (c *DatabaseLookupClient) getSession(ctx context.Context, peerRI router_info.RouterInfo) (I2NPSender, error) {
+	type result struct {
+		session I2NPSender
+		err     error
+	}
+	ready := make(chan result)
+	safeGo("DatabaseLookupClient.getSession", func() {
+		session, err := c.provider.GetSession(peerRI)
+		select {
+		case ready <- result{session, err}:
+		case <-ctx.Done():
+			if err == nil {
+				c.provider.ReleaseSession()
+			}
+		}
+	})
+
+	select {
+	case r := <-ready:
+		return r.session, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

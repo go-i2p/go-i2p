@@ -548,16 +548,9 @@ func (s *Server) processAndRespond(conn net.Conn, msg *Message, sessionPtr **Ses
 //   - s.ctx cancels a blocked header read so shutdown does not wait out a
 //     deadline.
 func (s *Server) readClientMessage(conn net.Conn) (*Message, error) {
-	// Check connection-level rate limits before reading
-	if !s.checkConnectionRateLimit(conn) {
-		state := s.getOrCreateConnectionState(conn)
-		log.WithFields(logger.Fields{
-			"at":           "i2cp.Server.readClientMessage",
-			"remoteAddr":   conn.RemoteAddr().String(),
-			"messageCount": state.messageCount,
-			"bytesRead":    state.bytesRead,
-		}).Warn("connection_rate_limit_exceeded")
-		return nil, oops.Errorf("connection rate limit exceeded")
+	// Pace the client before reading; TCP holds back whatever it has queued
+	if err := s.waitForConnectionRateLimit(conn); err != nil {
+		return nil, err
 	}
 
 	// Apply the configured idle timeout (ServerConfig.ReadTimeout) before the
@@ -626,44 +619,50 @@ func isTimeoutError(err error) bool {
 	return false
 }
 
-// checkConnectionRateLimit enforces per-connection rate limits.
-// Returns true if the connection is within limits, false if rate limited.
-// Conservative limits prevent resource exhaustion from malicious clients,
-// especially during pre-session phase before authentication is complete.
-// Legitimate I2CP clients rarely exceed these limits.
-func (s *Server) checkConnectionRateLimit(conn net.Conn) bool {
+// waitForConnectionRateLimit blocks until the connection may send its next
+// message. Clients legitimately send bursts, so a connection that reaches a
+// limit is slowed down rather than closed. Returns an error if the server stops.
+func (s *Server) waitForConnectionRateLimit(conn net.Conn) error {
+	delay := s.connectionRateLimitDelay(conn)
+	if delay <= 0 {
+		return nil
+	}
+
+	log.WithFields(logger.Fields{
+		"at":         "i2cp.Server.waitForConnectionRateLimit",
+		"remoteAddr": conn.RemoteAddr().String(),
+		"delay":      delay,
+	}).Debug("connection_rate_limited")
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+// connectionRateLimitDelay returns how long the connection must wait before its
+// next message, or 0 if it is within the per-second limits.
+func (s *Server) connectionRateLimitDelay(conn net.Conn) time.Duration {
 	const (
-		maxMessagesPerSecond = 100                   // Maximum 100 messages/second per connection (conservative for security)
-		maxBytesPerSecond    = 10 * 1024 * 1024      // Maximum 10 MB/second per connection
-		minMessageInterval   = 10 * time.Millisecond // Minimum 10ms between messages (prevents rapid-fire attacks)
+		maxMessagesPerSecond = 100              // Maximum 100 messages/second per connection (conservative for security)
+		maxBytesPerSecond    = 10 * 1024 * 1024 // Maximum 10 MB/second per connection
 	)
 
-	// Hold connMutex for the entire check-reset-verify sequence to prevent
-	// a race between resetCountersIfNeeded (which writes) and
-	// updateConnectionState (which also writes under the same lock).
+	state := s.getOrCreateConnectionState(conn)
+
 	s.connMutex.Lock()
 	defer s.connMutex.Unlock()
 
-	state, exists := s.connStates[conn]
-	if !exists {
-		state = &connectionState{
-			conn:              conn,
-			lastMessageTime:   time.Time{}, // Zero value allows first message immediately
-			messageCount:      0,
-			bytesRead:         0,
-			hostLookupLimiter: rate.NewLimiter(hostLookupLimit, hostLookupBurst),
-		}
-		s.connStates[conn] = state
-	}
-
 	now := time.Now()
-	elapsed := now.Sub(state.lastMessageTime)
-
-	// Reset counters every second
 	s.resetCountersIfNeeded(state, now)
-
-	// Check all rate limits
-	return s.isWithinRateLimits(state, elapsed, maxMessagesPerSecond, maxBytesPerSecond, minMessageInterval)
+	if state.messageCount < maxMessagesPerSecond && state.bytesRead < maxBytesPerSecond {
+		return 0
+	}
+	return state.lastResetTime.Add(time.Second).Sub(now)
 }
 
 // getOrCreateConnectionState retrieves or creates connection state.
@@ -675,7 +674,6 @@ func (s *Server) getOrCreateConnectionState(conn net.Conn) *connectionState {
 	if !exists {
 		state = &connectionState{
 			conn:              conn,
-			lastMessageTime:   time.Time{}, // Zero value allows first message immediately
 			messageCount:      0,
 			bytesRead:         0,
 			hostLookupLimiter: rate.NewLimiter(hostLookupLimit, hostLookupBurst),
@@ -703,34 +701,12 @@ func (s *Server) resetCountersIfNeeded(state *connectionState, now time.Time) {
 	}
 }
 
-// isWithinRateLimits checks if connection is within all rate limits.
-func (s *Server) isWithinRateLimits(state *connectionState, elapsed time.Duration, maxMessages, maxBytes int, minInterval time.Duration) bool {
-	// Check message rate limit
-	if state.messageCount >= maxMessages {
-		return false
-	}
-
-	// Check bandwidth limit
-	if state.bytesRead >= uint64(maxBytes) {
-		return false
-	}
-
-	// Only enforce minimum interval if we're approaching the rate limit
-	// This allows legitimate bursts while preventing extreme abuse
-	if state.messageCount > maxMessages/10 && elapsed < minInterval {
-		return false
-	}
-
-	return true
-}
-
 // updateConnectionState updates connection statistics after reading a message.
 func (s *Server) updateConnectionState(conn net.Conn, msg *Message) {
 	s.connMutex.Lock()
 	defer s.connMutex.Unlock()
 
 	if state, exists := s.connStates[conn]; exists {
-		state.lastMessageTime = time.Now()
 		state.messageCount++
 		state.bytesRead += uint64(7 + len(msg.Payload)) // Header + payload
 	}

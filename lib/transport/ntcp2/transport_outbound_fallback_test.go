@@ -18,6 +18,7 @@ import (
 	i2pcurve25519 "github.com/go-i2p/crypto/curve25519"
 	"github.com/go-i2p/crypto/types"
 	"github.com/go-i2p/go-i2p/lib/testutil"
+	"github.com/go-i2p/go-i2p/lib/transport"
 	noise "github.com/go-i2p/go-noise/ntcp2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -472,4 +473,27 @@ func TestGetSession_FallbackUsesAddressBoundHandshakeMetadata(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for responder to accept address-bound fallback connection")
 	}
+}
+
+// TestGetSession_FailedDialCountedOnce verifies that a failed dial through the
+// muxer reaches the peer tracker as one attempt and one failure.
+func TestGetSession_FailedDialCountedOnce(t *testing.T) {
+	staticPriv := make([]byte, 32)
+	for i := range staticPriv {
+		staticPriv[i] = byte(i + 1)
+	}
+	tr := newFallbackIntegrationTransport(t, "127.0.0.1:0", staticPriv)
+	peer := newFallbackIntegrationIdentity(t, "localhost", "1", staticPriv)
+	closed := reserveClosedPort(t)
+	peer = buildPeerRouterInfoWithFallbackCandidates(t, peer, closed, closed, make([]byte, 16))
+
+	notifier := &testPeerConnNotifier{}
+	tr.SetPeerConnNotifier(notifier)
+	mux := transport.Mux(tr)
+	mux.SetPeerConnNotifier(notifier)
+
+	_, err := mux.GetSession(peer)
+	require.Error(t, err)
+	assert.Equal(t, 1, notifier.attempts)
+	assert.Equal(t, 1, notifier.failures+notifier.permanent)
 }

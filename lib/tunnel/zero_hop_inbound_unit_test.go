@@ -227,3 +227,33 @@ func TestPool_AutoFallback_ResetsOnSuccess(t *testing.T) {
 	pool.mutex.RUnlock()
 	assert.Equal(t, 0, count, "in-flight expired counter must reset when active tunnels exist")
 }
+
+// TestPool_Fallback_ReturnsToFullLength verifies that a fallback tries
+// full-length tunnels while a short one is up, goes back to short ones if none
+// is built in time, and ends once one is.
+func TestPool_Fallback_ReturnsToFullLength(t *testing.T) {
+	cfg := DefaultPoolConfig()
+	cfg.IsInbound = true
+	pool := NewTunnelPoolWithConfig(&emptyPeerSelector{}, cfg)
+	defer pool.Stop()
+
+	pool.ForceAutoFallback()
+	pool.RunMaintenanceNow()
+	assert.Equal(t, 0, pool.HopCount(), "no tunnel yet: build a short one")
+
+	short := &TunnelState{ID: 1, State: TunnelReady, CreatedAt: time.Now(), IsInbound: true}
+	pool.AddTunnel(short)
+	pool.RunMaintenanceNow()
+	assert.Equal(t, cfg.HopCount, pool.HopCount(), "short tunnel is up: try full-length ones")
+
+	pool.RemoveTunnel(short.ID)
+	pool.RunMaintenanceNow()
+	assert.Equal(t, 0, pool.HopCount(), "no full-length tunnel was built: use a short one")
+
+	full := &TunnelState{ID: 2, State: TunnelReady, CreatedAt: time.Now(), IsInbound: true, Hops: make([]common.Hash, cfg.HopCount)}
+	pool.AddTunnel(full)
+	pool.RunMaintenanceNow()
+	pool.RemoveTunnel(full.ID)
+	pool.RunMaintenanceNow()
+	assert.Equal(t, cfg.HopCount, pool.HopCount(), "a full-length tunnel worked: the fallback is over")
+}

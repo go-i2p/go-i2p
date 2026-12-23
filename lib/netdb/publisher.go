@@ -1154,12 +1154,9 @@ func (p *Publisher) sendDatabaseStoreToFloodfill(hash common.Hash, data []byte, 
 		return 0, oops.Wrapf(err, "outbound tunnel %d cannot encapsulate traffic", selectedTunnel.ID)
 	}
 
-	// DTLocal delivery: the tunnel's endpoint router processes the DatabaseStore
-	// in its router context (stores it and floods it toward the target), which is
-	// how reference implementations publish through an exploratory outbound
-	// tunnel. We have no inbound tunnel for the floodfill, so DTTunnel addressing
-	// is not available here.
-	records, err := gw.SendWithDelivery(dbStoreBytes, tunnel.LocalDelivery())
+	// Address the floodfill itself: the tunnel's endpoint is an arbitrary router
+	// that does not pass on a store delivered to it.
+	records, err := gw.SendWithDelivery(dbStoreBytes, tunnel.RouterDelivery(ffHash))
 	if err != nil {
 		return 0, oops.Wrapf(err, "failed to encapsulate DatabaseStore for tunnel %d", selectedTunnel.ID)
 	}
@@ -1587,20 +1584,9 @@ func (p *Publisher) selectReplyRoute() ([4]byte, common.Hash, bool) {
 		return [4]byte{}, common.Hash{}, false
 	}
 
-	active := inboundPool.GetActiveTunnels()
-	if len(active) == 0 {
+	inbound := inboundPool.SelectReplyTunnel()
+	if inbound == nil {
 		return [4]byte{}, common.Hash{}, false
-	}
-
-	// Prefer multi-hop inbound tunnels for reply routing. A multi-hop tunnel has
-	// a distinct remote IBGW, which is the canonical destination for
-	// DatabaseStore DeliveryStatus replies from floodfills.
-	inbound := active[0]
-	for _, candidate := range active {
-		if candidate != nil && len(candidate.Hops) > 0 {
-			inbound = candidate
-			break
-		}
 	}
 
 	replyID := inbound.GatewayTunnelID
