@@ -144,7 +144,7 @@ func recordPlaintext(t *testing.T, state *tunnel.TunnelState, record []byte) ([]
 	for i := range layers {
 		enc, err := cryptoTunnel.NewAESEncryptor(asTunnelKey(layers[i].LayerKey), asTunnelKey(layers[i].IVKey))
 		require.NoError(t, err)
-		current, err = enc.Decrypt(current)
+		current, err = enc.Encrypt(current)
 		require.NoError(t, err, "hop %d must peel its layer", i)
 	}
 

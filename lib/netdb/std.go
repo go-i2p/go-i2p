@@ -84,6 +84,11 @@ type StdNetDB struct {
 	leaseSetNetworkLookup func(hash common.Hash) bool
 	leaseSetLookupMu      sync.RWMutex
 
+	// leaseSetLookups holds the network lookups in progress or just finished,
+	// so that callers asking for the same LeaseSet share one.
+	leaseSetLookups   map[common.Hash]*leaseSetLookup
+	leaseSetLookupsMu sync.Mutex
+
 	// riRefreshCooldown stores the time of the last RequestRouterInfoRefresh
 	// call per peer hash to prevent thundering-herd re-fetches.
 	// Uses time-bucketed structure for O(1) cleanup without iteration.
@@ -357,6 +362,12 @@ func (db *StdNetDB) maybeScheduleLeaseSetRefresh(hash common.Hash, expiry time.T
 	}()
 }
 
+// RefreshLeaseSet asks the network for the current LeaseSet of a destination,
+// even if one is stored, and reports whether one is stored afterwards.
+func (db *StdNetDB) RefreshLeaseSet(hash common.Hash) bool {
+	return db.tryNetworkLeaseSetLookup(hash)
+}
+
 // tryNetworkLeaseSetLookup invokes the configured network LeaseSet lookup for
 // the given hash, returning true if a matching LeaseSet was retrieved and
 // stored locally. Returns false if no lookup is configured or the lookup did
@@ -368,8 +379,43 @@ func (db *StdNetDB) tryNetworkLeaseSetLookup(hash common.Hash) bool {
 	if lookup == nil {
 		return false
 	}
+
+	db.leaseSetLookupsMu.Lock()
+	if shared, ok := db.leaseSetLookups[hash]; ok {
+		db.leaseSetLookupsMu.Unlock()
+		<-shared.done
+		return shared.found
+	}
+	if db.leaseSetLookups == nil {
+		db.leaseSetLookups = make(map[common.Hash]*leaseSetLookup)
+	}
+	current := &leaseSetLookup{done: make(chan struct{})}
+	db.leaseSetLookups[hash] = current
+	db.leaseSetLookupsMu.Unlock()
+
+	defer func() {
+		close(current.done)
+		time.AfterFunc(leaseSetLookupReuse, func() {
+			db.leaseSetLookupsMu.Lock()
+			delete(db.leaseSetLookups, hash)
+			db.leaseSetLookupsMu.Unlock()
+		})
+	}()
+
 	log.WithField("hash", hash).Debug("LeaseSet not local; attempting on-demand network lookup")
-	return lookup(hash)
+	current.found = lookup(hash)
+	return current.found
+}
+
+// leaseSetLookupReuse is how long the result of a network LeaseSet lookup is
+// reused. Resolving a destination checks several stores in a row, and each miss
+// would otherwise search the network again.
+const leaseSetLookupReuse = time.Second
+
+// leaseSetLookup is a network LeaseSet lookup; found is set before done closes.
+type leaseSetLookup struct {
+	done  chan struct{}
+	found bool
 }
 
 // SetStrictRouterInfoNetworkValidation toggles strict option validation for

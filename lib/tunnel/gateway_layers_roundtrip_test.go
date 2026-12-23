@@ -2,7 +2,7 @@
 //
 // These exercise the property the tunnel creator actually needs: an N-hop
 // outbound tunnel requires all N layers applied by the creator, because every
-// transit hop removes exactly one layer and forwards the rest. A single-layer
+// transit hop applies exactly one layer and forwards the result. A single-layer
 // gateway produces a record hop 0 can peel but that the remaining hops (and so
 // the endpoint) can never decrypt.
 //
@@ -100,7 +100,7 @@ func TestGateway_MultiLayerRoundTrip(t *testing.T) {
 				enc, err := tunnel.NewAESEncryptor(layerKeys[hop], ivKeys[hop])
 				require.NoError(t, err)
 
-				current, err = enc.Decrypt(current)
+				current, err = enc.Encrypt(current)
 				require.NoError(t, err, "hop %d must be able to peel its layer", hop)
 				require.Len(t, current, TunnelMessageSize)
 			}
@@ -144,7 +144,7 @@ func TestGateway_SingleLayerIsNotMultiHopCapable(t *testing.T) {
 	// Hop 0 peels fine...
 	hop0, err := tunnel.NewAESEncryptor(layerKeys[0], ivKeys[0])
 	require.NoError(t, err)
-	afterHop0, err := hop0.Decrypt(records[0])
+	afterHop0, err := hop0.Encrypt(records[0])
 	require.NoError(t, err)
 
 	// ...but the record is not the endpoint's, so the tunnel is not actually
@@ -152,12 +152,12 @@ func TestGateway_SingleLayerIsNotMultiHopCapable(t *testing.T) {
 	// garbage the endpoint cannot use.
 	mid, err := tunnel.NewAESEncryptor(layerKeys[1], ivKeys[1])
 	require.NoError(t, err)
-	partial, err := mid.Decrypt(afterHop0)
+	partial, err := mid.Encrypt(afterHop0)
 	require.NoError(t, err)
 
 	endpoint, err := tunnel.NewAESEncryptor(layerKeys[2], ivKeys[2])
 	require.NoError(t, err)
-	final, err := endpoint.Decrypt(partial)
+	final, err := endpoint.Encrypt(partial)
 	require.NoError(t, err)
 
 	// The checksum over the recovered bytes must NOT validate: proof that a
@@ -203,7 +203,7 @@ func TestGateway_LayeredPeelMatchesParticipantProcess(t *testing.T) {
 	// than the local handler — the same path production uses to reach the
 	// destination's gateway.
 	fwd := &captureForwarder{}
-	endpoint, err := NewEndpoint(TunnelID(6000+hops-1), layers[hops-1], func(b []byte) error {
+	endpoint, err := NewEndpoint(TunnelID(6000+hops-1), outboundEndpointHop{layers[hops-1]}, func(b []byte) error {
 		t.Error("local handler must not be invoked for DTTunnel delivery")
 		return nil
 	})
@@ -223,6 +223,12 @@ func TestGateway_LayeredPeelMatchesParticipantProcess(t *testing.T) {
 	assert.Equal(t, gatewayHash[:], fwd.tunnelForwards[0].hash,
 		"forwarded gateway hash must survive layering")
 }
+
+// outboundEndpointHop recovers the message at an outbound endpoint, which
+// encrypts like every other hop.
+type outboundEndpointHop struct{ tunnel.TunnelEncryptor }
+
+func (h outboundEndpointHop) Decrypt(data []byte) ([]byte, error) { return h.Encrypt(data) }
 
 // captureForwarder records what the endpoint asks the router to forward.
 type captureForwarder struct {

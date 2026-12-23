@@ -107,7 +107,7 @@ type Router struct {
 	stoppedOnce sync.Once
 
 	// garlicSessionManagers holds every GarlicSessionManager the router creates
-	// (inbound decryptor + outbound I2CP encryptor). Each wraps a go-noise
+	// for itself; I2CP sessions own theirs. Each wraps a go-noise
 	// ratchet SessionManager that owns a background NS-replay-cache cleanup
 	// goroutine; the router must Close() them on shutdown or that goroutine
 	// leaks once per router lifecycle (I2P-A-1).
@@ -133,6 +133,9 @@ type Router struct {
 	// lookupClient is the shared direct DatabaseLookup transport used by
 	// NetDB subsystems (explorer + publisher verification).
 	lookupClient *netdb.DatabaseLookupClient
+
+	// leaseSetResolver finds LeaseSets missing from the local NetDB.
+	leaseSetResolver *netdb.KademliaResolver
 
 	// searchReplyPrefetcher consumes DatabaseSearchReply suggestions and
 	// asynchronously resolves suggested peers into local RouterInfos.

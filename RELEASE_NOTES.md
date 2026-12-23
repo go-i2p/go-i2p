@@ -22,6 +22,19 @@ router's exploratory pools, so sessions timed out waiting for tunnels that had i
 replies for session tunnels return through the router's exploratory tunnels, since a session's inbound
 endpoint accepts only garlic addressed to its destination.
 
+The router now does its job at both ends of other routers' tunnels. As an inbound gateway it splits, encrypts
+and sends the messages it is given, and as an outbound endpoint it reassembles and delivers what comes out. It
+used to accept both roles and then drop the traffic.
+
+Messages from I2CP sessions are now encrypted with the session's own key. They used the router's published key,
+which showed every destination which router the client was running on. New Session messages are now also answered
+with a New Session Reply, so a conversation moves on to Existing Session messages instead of repeating the full
+handshake every time.
+
+Inbound session tunnels now decrypt with the session's current key. Each tunnel used to keep the key it saw
+when it was created, so a key supplied later with CreateLeaseSet2 was ignored and messages to that client were
+dropped. A session's tunnels also share their garlic state, so a peer can switch between them.
+
 NTCP2 now performs the protocol handshake on inbound connections instead of the generic transport one,
 validates block ordering, verifies the `s=`/`i=`/`v=` address options before dialing, accepts unpadded
 I2P base64 and addresses published as `"NTCP"`, stops fragmenting I2NP messages across ChaChaPoly
@@ -29,6 +42,9 @@ frames, reports the true count of valid frames received in its termination block
 static keys as X25519 curve points, and persists its last-shutdown time. SSU2 now rejects out-of-session
 Peer Test and Hole Punch messages that are stale or missing a DateTime block, which closes an unbounded
 replay hole against unauthenticated traffic, and its termination handling delegates to go-noise.
+
+Tunnel data received over SSU2 is no longer dropped. It reached the router as a generic message, which the
+tunnel data handler refuses.
 
 Because the inbound handshake now completes, NTCP2 bounds the work an unauthenticated peer can make the
 router do: concurrent inbound handshakes are capped transport-wide (default 64) and per source IP
@@ -48,10 +64,16 @@ the framing, validation and NetDB record type instead of being parsed and discar
 reported in KBps as the spec defines rather than bytes per second. `[String]` fields use the specified
 one-byte length prefix.
 
+Application data now names the destination it is for, as Java I2P requires. Java routers discard data sent
+with local delivery instructions.
+
 Noncompliant dead APIs were deleted after confirming the live path uses a conformant replacement: the
 NTCP2 options serializer (11 bytes where the spec requires 12), `I2NPUnframer` (a four-byte prefix where
 the spec defines two), the SSU2 `FragmentI2NPMessage`/`FrameI2NPToBlock` pair, and
 `ShortTunnelBuild.Bytes()`, which emitted unsendable cleartext records.
+
+LeaseSet lookups now ask the floodfills closest to the daily routing key, where LeaseSets are published.
+They used the bare destination hash and mostly asked routers that did not have the answer.
 
 A note on I2NP TunnelBuild (21) and TunnelBuildReply (22), which an earlier release removed as
 "deprecated": the specification's message registry does label them deprecated, but the normative notes

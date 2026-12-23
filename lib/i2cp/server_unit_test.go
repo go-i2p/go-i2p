@@ -1,6 +1,7 @@
 package i2cp
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -232,6 +233,30 @@ func TestServerGetDate(t *testing.T) {
 	require.NoError(t, err, "ReadMessage() error")
 
 	assert.Equal(t, MessageTypeSetDate, response.Type)
+}
+
+// TestServerMessageBurst verifies that a client sending messages back to back
+// gets every one answered, slowed down past the per-second limit but not
+// disconnected.
+func TestServerMessageBurst(t *testing.T) {
+	server := newTestI2CPServer(t, "localhost:0")
+	conn := startServerAndConnect(t, server)
+
+	const messages = 150
+	request, err := (&Message{Type: MessageTypeGetBandwidthLimits}).MarshalBinary()
+	require.NoError(t, err)
+
+	start := time.Now()
+	_, err = conn.Write(bytes.Repeat(request, messages))
+	require.NoError(t, err)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	for i := range messages {
+		response, err := ReadMessage(context.Background(), conn, 5*time.Second)
+		require.NoError(t, err, "message %d of the burst was not answered", i+1)
+		require.Equal(t, uint8(MessageTypeBandwidthLimits), response.Type)
+	}
+	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond, "messages over the per-second limit must be delayed")
 }
 
 func TestServerHandleCreateLeaseSet(t *testing.T) {

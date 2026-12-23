@@ -14,6 +14,9 @@ import (
 // router's SessionProvider interface and sending I2NP messages to the appropriate peer.
 type transportBuildReplyForwarder struct {
 	sessionProvider i2np.SessionProvider
+	// ourHash and processor handle replies whose tunnel starts at this router.
+	ourHash   common.Hash
+	processor *i2np.MessageProcessor
 }
 
 // ForwardBuildReplyToRouter forwards a build reply message directly to a router.
@@ -51,6 +54,10 @@ func (f *transportBuildReplyForwarder) ForwardBuildReplyThroughTunnel(gatewayHas
 		return oops.Wrapf(err, "failed to marshal build reply for tunnel %d", tunnelID)
 	}
 	gwMsg := i2np.NewTunnelGatewayMessage(tunnelID, innerBytes)
+
+	if f.processor != nil && gatewayHash == f.ourHash {
+		return f.processor.ProcessMessage(gwMsg)
+	}
 
 	session, err := f.sessionProvider.GetSessionByHash(gatewayHash)
 	if err != nil {
