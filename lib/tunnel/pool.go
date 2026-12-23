@@ -378,6 +378,7 @@ type Pool struct {
 	cachedDirty          atomic.Bool                          // True when cache needs rebuild
 	inFlightExpiredCount int                                  // Consecutive inbound build timeouts (no VTBRM received)
 	autoFallbackFn       func() bool                          // Returns true when no public address is available
+	fullHopCount         int                                  // Hop count to return to after a fallback; 0 = no fallback
 	routerHash           common.Hash                          // Our router's identity hash, used as ReplyGateway in build requests
 	startupGate          <-chan struct{}                      // BUG-1: closed when pre-conditions for first build are met
 	replyTunnelProvider  func() (TunnelID, common.Hash, bool) // Returns reply tunnel ID + gateway hash for reply routing (nil = direct delivery)

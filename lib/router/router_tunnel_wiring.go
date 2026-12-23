@@ -489,22 +489,12 @@ func (r *Router) handleInboundReadinessTimeout(inboundPool, outboundPool *tunnel
 
 	// Force outbound to 1-hop first
 	if outboundPool != nil {
-		if err := outboundPool.SetHopCount(1); err != nil {
-			log.WithFields(logger.Fields{
-				"at":    "handleInboundReadinessTimeout",
-				"error": err.Error(),
-			}).Warn("failed to force outbound exploratory pool to one-hop")
-		}
+		outboundPool.ForceAutoFallback()
 	}
 
 	// Force inbound to 0-hop
 	if inboundPool != nil {
-		if err := inboundPool.SetHopCount(0); err != nil {
-			log.WithFields(logger.Fields{
-				"at":    "handleInboundReadinessTimeout",
-				"error": err.Error(),
-			}).Warn("failed to force inbound exploratory pool to zero-hop")
-		}
+		inboundPool.ForceAutoFallback()
 		inboundPool.RunMaintenanceNow()
 	}
 
