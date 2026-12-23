@@ -43,7 +43,7 @@ type I2CPConfig struct {
 	MessageQueueSize int
 
 	// SessionTimeout is how long idle sessions stay alive.
-	// Default: 30 minutes. Set to 0 to disable timeout enforcement.
+	// Default: 0 (sessions persist until the client disconnects).
 	SessionTimeout time.Duration
 
 	// ReadTimeout is the maximum time to wait for client reads.

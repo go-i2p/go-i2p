@@ -227,8 +227,8 @@ const (
 	// DefaultReseedRetryInterval is the wait between reseed attempts.
 	DefaultReseedRetryInterval = 5 * time.Minute
 
-	// DefaultSessionTimeout is how long an idle I2CP session is retained.
-	DefaultSessionTimeout = 30 * time.Minute
+	// DefaultSessionTimeout keeps an I2CP session for as long as its client is connected.
+	DefaultSessionTimeout = time.Duration(0)
 
 	// DefaultI2CPReadTimeout bounds a blocking read from an I2CP client.
 	DefaultI2CPReadTimeout = 60 * time.Second

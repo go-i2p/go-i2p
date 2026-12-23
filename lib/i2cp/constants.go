@@ -369,9 +369,9 @@ const (
 	// a client that stops reading cannot pin a writer goroutine indefinitely.
 	defaultServerWriteTimeout = 30 * time.Second
 
-	// defaultServerSessionTimeout is how long a session may go unused before the
-	// server reaps it.
-	defaultServerSessionTimeout = 30 * time.Minute
+	// defaultServerSessionTimeout keeps a session for as long as its client is
+	// connected.
+	defaultServerSessionTimeout = 0
 
 	// connectionLimitMultiplier scales MaxSessions into the raw connection
 	// ceiling. A client connects before it creates a session, so the socket limit
