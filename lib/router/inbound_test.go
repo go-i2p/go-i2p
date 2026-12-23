@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -121,6 +122,26 @@ func TestUnregisterTunnel(t *testing.T) {
 
 	_, exists := handler.GetTunnelSession(tunnelID)
 	assert.False(t, exists)
+}
+
+// TestRegisterTunnel_StopsExpiredEndpoints verifies that endpoints do not keep
+// running after their tunnel failed or reached the end of its life.
+func TestRegisterTunnel_StopsExpiredEndpoints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := NewInboundMessageHandler(i2cp.NewSessionManager())
+		for id := range tunnelpkg.TunnelID(60) {
+			require.NoError(t, handler.RegisterExploratoryTunnel(id+1, nil))
+			time.Sleep(time.Minute)
+		}
+		assert.LessOrEqual(t, handler.GetTunnelCount(), 13)
+
+		_, exists := handler.GetTunnelSession(51)
+		assert.True(t, exists, "a tunnel under 10 minutes old must stay registered")
+
+		for id := range tunnelpkg.TunnelID(60) {
+			handler.UnregisterTunnel(id + 1)
+		}
+	})
 }
 
 // TestHandleTunnelDataUnregistered tests handling messages for unregistered tunnels

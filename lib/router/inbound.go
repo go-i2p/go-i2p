@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	common "github.com/go-i2p/common/data"
 	cryptotunnel "github.com/go-i2p/crypto/tunnel"
@@ -93,9 +94,14 @@ func (h *InboundMessageHandler) SetRouterGarlicSessionManager(g *i2np.GarlicSess
 
 // inboundTunnelEntry tracks the session and endpoint for an inbound tunnel
 type inboundTunnelEntry struct {
-	sessionID uint16
-	endpoint  *tunnel.Endpoint
+	sessionID    uint16
+	endpoint     *tunnel.Endpoint
+	registeredAt time.Time
 }
+
+// inboundTunnelRetention is how long an inbound tunnel stays registered: the
+// 10 minutes a tunnel lives, plus the time to build it and messages that are late.
+const inboundTunnelRetention = 12 * time.Minute
 
 // NewInboundMessageHandler creates a new inbound message handler.
 // It is constructed with the I2CP session manager used to look up the local
@@ -143,6 +149,8 @@ func (h *InboundMessageHandler) SetSessionProvider(sp i2np.SessionProvider) {
 //
 // Returns an error if the tunnel is already registered.
 func (h *InboundMessageHandler) RegisterTunnel(tunnelID tunnel.TunnelID, sessionID uint16, endpoint *tunnel.Endpoint) error {
+	h.removeExpiredTunnels(time.Now())
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -165,8 +173,9 @@ func (h *InboundMessageHandler) RegisterTunnel(tunnelID tunnel.TunnelID, session
 	}
 
 	h.tunnelSessions[tunnelID] = &inboundTunnelEntry{
-		sessionID: sessionID,
-		endpoint:  endpoint,
+		sessionID:    sessionID,
+		endpoint:     endpoint,
+		registeredAt: time.Now(),
 	}
 
 	log.WithFields(logger.Fields{
@@ -232,15 +241,38 @@ func (h *InboundMessageHandler) CreateEndpointForSession(tunnelID tunnel.TunnelI
 // See also [InboundMessageHandler].
 func (h *InboundMessageHandler) UnregisterTunnel(tunnelID tunnel.TunnelID) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
+	entry := h.tunnelSessions[tunnelID]
 	delete(h.tunnelSessions, tunnelID)
+	h.mu.Unlock()
+
+	if entry != nil && entry.endpoint != nil {
+		entry.endpoint.Stop()
+	}
 
 	log.WithFields(logger.Fields{
 		"at":        "(InboundMessageHandler) UnregisterTunnel",
 		"reason":    "tunnel_removed",
 		"tunnel_id": tunnelID,
 	}).Debug("unregistered inbound tunnel")
+}
+
+// removeExpiredTunnels unregisters the tunnels that are past their lifetime.
+func (h *InboundMessageHandler) removeExpiredTunnels(now time.Time) {
+	var expired []*tunnel.Endpoint
+	h.mu.Lock()
+	for id, entry := range h.tunnelSessions {
+		if now.Sub(entry.registeredAt) > inboundTunnelRetention {
+			if entry.endpoint != nil {
+				expired = append(expired, entry.endpoint)
+			}
+			delete(h.tunnelSessions, id)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, endpoint := range expired {
+		endpoint.Stop()
+	}
 }
 
 // HandleTunnelData processes an incoming TunnelData message.
