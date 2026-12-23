@@ -4,6 +4,7 @@
 package tunnel
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -95,6 +96,42 @@ func TestTunnelCleanup(t *testing.T) {
 
 	_, exists = pool.GetTunnel(TunnelID(2))
 	assert.True(t, exists)
+}
+
+// TestPool_StateChangesDoNotDeadlock verifies that reading tunnel states while
+// another goroutine changes them cannot freeze the pool.
+func TestPool_StateChangesDoNotDeadlock(t *testing.T) {
+	pool := NewTunnelPool(&MockPeerSelector{})
+	defer pool.Stop()
+	state := &TunnelState{ID: 1, State: TunnelReady, CreatedAt: time.Now()}
+	pool.AddTunnel(state)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for _, work := range []func(){
+			func() { state.SetState(TunnelReady) },
+			func() { pool.GetActiveTunnels() },
+			func() { pool.GetPoolStats() },
+			func() { pool.CleanupExpiredTunnels(time.Hour) },
+		} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50000 {
+					work()
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the pool is deadlocked")
+	}
 }
 
 // TestSelectTunnel_SkipsExpiredTunnels verifies that a tunnel is not used after
