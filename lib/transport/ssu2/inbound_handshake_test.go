@@ -123,6 +123,36 @@ func TestAcceptDeliversEstablishedConnection(t *testing.T) {
 	}
 }
 
+// TestDialOutboundRecordsPeerHash checks that a connection we open carries the
+// peer's router hash and not ours. Relay and peer test signatures cover it.
+func TestDialOutboundRecordsPeerHash(t *testing.T) {
+	noRetry := func(c *Config) { c.RequireRetry = false }
+	peer, _ := newBoundSSU2TransportWith(t, noRetry)
+	defer func() { _ = peer.Close() }()
+	go peer.startInboundAcceptRunner()
+	dialer, _ := newBoundSSU2TransportWith(t, noRetry)
+	defer func() { _ = dialer.Close() }()
+
+	remote, err := net.ResolveUDPAddr("udp", transportUDPAddr(t, peer))
+	require.NoError(t, err)
+	peerHash := peer.getOurIdentityHash()
+	require.NotEqual(t, dialer.getOurIdentityHash(), peerHash)
+
+	cfg, err := dialer.createBaseDialConfig()
+	require.NoError(t, err)
+	cfg.WithRemoteRouterHash(peerHash)
+	cfg.WithRemoteStaticKey(deriveSSU2PublicKey(peer.config.Load().SSU2Config.StaticKey))
+	cfg.RemoteIntroKey = peer.GetIntroKey()
+
+	conn, err := dialer.dialOutbound(remote, cfg)
+	require.NoError(t, err)
+	defer closeConnImmediately(conn)
+
+	addr, ok := conn.RemoteAddr().(*ssu2noise.SSU2Addr)
+	require.True(t, ok)
+	assert.Equal(t, peerHash, addr.RouterHash())
+}
+
 // ---------------------------------------------------------------------------
 // A SessionRequest that never completes must not stall anything
 // ---------------------------------------------------------------------------
