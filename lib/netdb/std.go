@@ -362,6 +362,12 @@ func (db *StdNetDB) maybeScheduleLeaseSetRefresh(hash common.Hash, expiry time.T
 	}()
 }
 
+// RefreshLeaseSet asks the network for the current LeaseSet of a destination,
+// even if one is stored, and reports whether one is stored afterwards.
+func (db *StdNetDB) RefreshLeaseSet(hash common.Hash) bool {
+	return db.tryNetworkLeaseSetLookup(hash)
+}
+
 // tryNetworkLeaseSetLookup invokes the configured network LeaseSet lookup for
 // the given hash, returning true if a matching LeaseSet was retrieved and
 // stored locally. Returns false if no lookup is configured or the lookup did
