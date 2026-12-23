@@ -440,7 +440,7 @@ func (t *SSU2Transport) establishCharlieSession(charlieRI router_info.RouterInfo
 	// leaves from our advertised port — the same port the hole-punch opened in
 	// our NAT. An ephemeral-socket dial would use a different source port that
 	// Charlie's NAT mapping does not expect, defeating the relay hole-punch.
-	conn, err := t.dialOutbound(charlieAddr, dialConfig)
+	conn, err := t.dialWithTimeout(charlieAddr, dialConfig, DefaultHandshakeTimeout)
 	if err != nil {
 		return nil, oops.Wrapf(err, "failed to dial Charlie at %v", charlieAddr)
 	}

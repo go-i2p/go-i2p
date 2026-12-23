@@ -1481,7 +1481,7 @@ func (t *SSU2Transport) createOutboundSession(routerInfo router_info.RouterInfo,
 
 	t.recordPeerAttempt(routerHash)
 	dialStart := time.Now()
-	conn, err := t.dialOutbound(remoteUDPAddr, dialConfig)
+	conn, err := t.dialWithTimeout(remoteUDPAddr, dialConfig, DefaultHandshakeTimeout)
 	if err != nil {
 		t.recordPeerFailure(routerHash, err)
 		t.logger.WithFields(map[string]interface{}{
@@ -1499,6 +1499,35 @@ func (t *SSU2Transport) createOutboundSession(routerInfo router_info.RouterInfo,
 	t.recordPeerSuccess(routerHash, time.Since(dialStart).Milliseconds())
 	slotUsed = newSlotUsed
 	return session, nil
+}
+
+// dialWithTimeout is dialOutbound with a limit on the wait. After a failed
+// handshake go-noise spends another 11 s closing a session that never existed,
+// which finishes in the background.
+func (t *SSU2Transport) dialWithTimeout(remoteAddr *net.UDPAddr, dialConfig *ssu2noise.SSU2Config, timeout time.Duration) (*ssu2noise.SSU2Conn, error) {
+	type dialResult struct {
+		conn *ssu2noise.SSU2Conn
+		err  error
+	}
+	done := make(chan dialResult, 1)
+	go func() {
+		conn, err := t.dialOutbound(remoteAddr, dialConfig)
+		done <- dialResult{conn, err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.conn, r.err
+	case <-timer.C:
+		go func() {
+			if r := <-done; r.conn != nil {
+				closeConnImmediately(r.conn)
+			}
+		}()
+		return nil, oops.Errorf("SSU2 handshake timeout after %s", timeout)
+	}
 }
 
 // dialOutbound establishes an outbound SSU2 connection to remoteAddr using
