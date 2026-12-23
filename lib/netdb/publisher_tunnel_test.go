@@ -659,6 +659,46 @@ func TestSendDatabaseStoreToFloodfill_GatewayNotInNetDB(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to retrieve RouterInfo for gateway")
 }
 
+// TestSendDatabaseStoreToFloodfill_UnreachableFirstHop checks that a LeaseSet
+// goes out through another tunnel when a first hop is unknown or unreachable,
+// and that the unusable tunnels are dropped.
+func TestSendDatabaseStoreToFloodfill_UnreachableFirstHop(t *testing.T) {
+	db := newMockNetDB()
+	transport := &routingMockTransportManager{sessions: make(map[string]*mockTransportSession)}
+	pool := tunnel.NewTunnelPool(&mockPeerSelector{})
+
+	unreachableRI, workingRI := createValidRouterInfo(t), createValidRouterInfo(t)
+	unreachable, err := unreachableRI.IdentHash()
+	require.NoError(t, err)
+	working, err := workingRI.IdentHash()
+	require.NoError(t, err)
+	db.StoreRouterInfo(unreachableRI)
+	db.StoreRouterInfo(workingRI)
+	transport.failForHash(unreachable)
+
+	for i, gateway := range []common.Hash{{0x01}, unreachable, working} {
+		state := &tunnel.TunnelState{
+			ID:        tunnel.TunnelID(1000 + 10*i),
+			Hops:      []common.Hash{gateway, {0x02}},
+			State:     tunnel.TunnelReady,
+			CreatedAt: time.Now(),
+		}
+		attachTestLayers(state)
+		pool.AddTunnel(state)
+	}
+	publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
+
+	const sends = 20
+	for i := 0; i < sends; i++ {
+		_, err := publisher.sendDatabaseStoreToFloodfill(common.Hash{25}, []byte("test data"),
+			i2np.DatabaseStoreTypeLeaseSet2, createValidRouterInfo(t))
+		require.NoError(t, err)
+	}
+
+	assert.Len(t, transport.GetSentMessages(working), sends)
+	assert.Len(t, pool.GetActiveTunnels(), 1)
+}
+
 // TestSendDatabaseStoreToFloodfill_MultipleTunnelsRoundRobin tests round-robin tunnel selection
 func TestSendDatabaseStoreToFloodfill_MultipleTunnelsRoundRobin(t *testing.T) {
 	db := newMockNetDB()

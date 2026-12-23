@@ -1,6 +1,7 @@
 package i2cp
 
 import (
+	"errors"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -10,6 +11,10 @@ import (
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 )
+
+// maxTunnelAttempts is how many outbound tunnels are tried for one message when
+// their first hops cannot be reached.
+const maxTunnelAttempts = 3
 
 // GarlicMessageEncryptor provides garlic message encryption for the message router.
 // This interface is satisfied by both *i2np.GarlicSessionManager (the concrete adapter)
@@ -140,7 +145,21 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 		return err
 	}
 
-	if err := mr.sendThroughGateway(req.Session, selectedTunnel, req.DestinationHash, garlicMsg); err != nil {
+	err = mr.sendThroughGateway(req.Session, selectedTunnel, req.DestinationHash, garlicMsg)
+	for attempt := 1; errors.Is(err, tunnel.ErrGatewayUnreachable); attempt++ {
+		// Nothing can be sent through this tunnel any more, so try another.
+		req.Session.OutboundPool().RemoveTunnel(selectedTunnel.ID)
+		if attempt == maxTunnelAttempts {
+			break
+		}
+		next, selectErr := mr.validateAndSelectTunnel(req.Session, req.DestinationHash)
+		if selectErr != nil {
+			break
+		}
+		selectedTunnel = next
+		err = mr.sendThroughGateway(req.Session, selectedTunnel, req.DestinationHash, garlicMsg)
+	}
+	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
 		return err
 	}
