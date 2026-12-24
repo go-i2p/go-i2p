@@ -1,6 +1,7 @@
 package ntcp2
 
 import (
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/samber/oops"
 )
 
@@ -17,7 +18,7 @@ var ErrHandshakeFailed = oops.New("NTCP2 handshake failed")
 var ErrInvalidRouterInfo = oops.New("invalid router info for NTCP2")
 
 // ErrConnectionPoolFull is returned when the transport has reached its maximum session limit.
-var ErrConnectionPoolFull = oops.New("NTCP2 connection pool full")
+var ErrConnectionPoolFull = oops.Wrapf(transport.ErrConnectionPoolFull, "NTCP2")
 
 // ErrFramingError is returned when an I2NP message cannot be framed or unframed correctly.
 var ErrFramingError = oops.New("I2NP message framing error")
