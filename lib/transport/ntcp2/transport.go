@@ -1460,7 +1460,7 @@ func (t *NTCP2Transport) trackInboundConnection(conn net.Conn) (net.Conn, bool) 
 	wrappedConn := &trackedConn{
 		Conn: conn,
 		onClose: func() {
-			t.removeSession(peerHash)
+			t.removeInboundConnection(peerHash, conn)
 		},
 	}
 
@@ -2892,6 +2892,29 @@ func (t *NTCP2Transport) removeSession(routerHash data.Hash) {
 	// This makes shutdown accounting deterministic.
 	t.sessionRegistry.Remove(routerHash)
 	t.logger.WithField("router_hash", logutil.HashPrefixPlain(routerHashBytes)).Debug("Removed session from transport session map")
+}
+
+// removeInboundConnection removes the registry entry of an inbound connection,
+// unless a session has taken it over: that one removes itself when it closes.
+func (t *NTCP2Transport) removeInboundConnection(peerHash data.Hash, conn net.Conn) {
+	entry, _ := t.sessionRegistry.Load(peerHash)
+	if owner, accepted := transport.AcceptedConnValue(entry); entry == conn || accepted && owner == conn {
+		t.sessionRegistry.RemoveIfSession(peerHash, entry)
+	}
+}
+
+// AdoptAcceptedSession registers the session the router built on a connection
+// from Accept, so that GetSession reuses it and idle maintenance can close it.
+func (t *NTCP2Transport) AdoptAcceptedSession(peerHash data.Hash, conn net.Conn, session *NTCP2Session) {
+	tracked, ok := transport.UnwrapTrackedConn(conn).(*trackedConn)
+	if !ok {
+		return
+	}
+	session.AppendCleanupCallback(func() { t.removeSessionIfCurrent(peerHash, session) })
+	if t.sessionRegistry.AdoptAccepted(peerHash, tracked.Conn, session) && session.GetContext().Err() != nil {
+		// It closed before the callback was in place.
+		t.removeSessionIfCurrent(peerHash, session)
+	}
 }
 
 // removeSessionIfCurrent removes this session's registry entry only if the

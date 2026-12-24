@@ -33,6 +33,20 @@ func buildNTCP2Transport(r *Router, ri *router_info.RouterInfo) (*ntcp.NTCP2Tran
 	return ntcp2Transport, nil
 }
 
+// getNTCP2Transport returns the muxer's NTCP2 transport, or nil if there is none.
+func (r *Router) getNTCP2Transport() *ntcp.NTCP2Transport {
+	muxer := r.transports.Load()
+	if muxer == nil {
+		return nil
+	}
+	for _, t := range muxer.GetTransports() {
+		if ntcp2Transport, ok := t.(*ntcp.NTCP2Transport); ok {
+			return ntcp2Transport
+		}
+	}
+	return nil
+}
+
 // applyNTCP2SessionLimits copies the operator's transport limits into the NTCP2
 // transport config.
 //
