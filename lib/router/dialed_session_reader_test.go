@@ -25,6 +25,7 @@ type singleSessionTransport struct {
 
 func (s *singleSessionTransport) Name() string                           { return "test" }
 func (s *singleSessionTransport) Compatible(router_info.RouterInfo) bool { return true }
+func (s *singleSessionTransport) HasSession(common.Hash) bool            { return false }
 func (s *singleSessionTransport) GetSession(router_info.RouterInfo) (transport.TransportSession, error) {
 	return s.session, nil
 }
