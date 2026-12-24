@@ -84,20 +84,21 @@ func (r *receivedLeaseSets) get(dest common.Hash) (ls lease_set2.LeaseSet2, ok b
 	return ls, ok && !ls.IsExpired()
 }
 
-// receivedLease selects a live lease from the LeaseSet that dest sent us.
-func (s *Session) receivedLease(dest common.Hash) (target LeaseTarget, ok bool) {
+// receivedLeases returns the live leases of the LeaseSet that dest sent us, at
+// least one if ok.
+func (s *Session) receivedLeases(dest common.Hash) (targets []LeaseTarget, ok bool) {
 	ls, ok := s.received.get(dest)
 	if !ok {
-		return target, false
+		return nil, false
 	}
-	target, err := NewLeaseResolver(nil).selectFromLeases2(ls.Leases(), dest)
-	return target, err == nil
+	targets, err := NewLeaseResolver(nil).selectFromLeases2(ls.Leases(), dest)
+	return targets, err == nil
 }
 
 // receivedKey returns the X25519 encryption key from the LeaseSet that dest sent
 // us, while that has a live lease.
 func (s *Session) receivedKey(dest common.Hash) (key [32]byte, ok bool) {
-	if _, live := s.receivedLease(dest); !live {
+	if _, live := s.receivedLeases(dest); !live {
 		return key, false
 	}
 	ls, _ := s.received.get(dest)

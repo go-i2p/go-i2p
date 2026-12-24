@@ -1,0 +1,164 @@
+package i2cp
+
+import (
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/go-i2p/lib/tunnel"
+)
+
+const (
+	// pathAckInterval is how long an acknowledged path is used before the
+	// destination is asked to acknowledge a message again.
+	pathAckInterval = 20 * time.Second
+	// pathAckTimeout is when a path is given up if no acknowledgement arrives.
+	pathAckTimeout = 15 * time.Second
+	// pathFailureTTL is how long a path that lost messages is avoided.
+	pathFailureTTL = 10 * time.Minute
+	// pathIdleTTL is when the path to a destination is forgotten.
+	pathIdleTTL = 10 * time.Minute
+	// leaseExpiryMargin is how long a lease must have left to be chosen while
+	// the destination has others.
+	leaseExpiryMargin = time.Minute
+)
+
+// sendPath is an outbound tunnel of ours together with an inbound tunnel of the
+// destination. Two working tunnels may still not work together, when the last
+// hop of one cannot reach the gateway of the other.
+type sendPath struct {
+	outbound tunnel.TunnelID
+	gateway  common.Hash
+	inbound  uint32
+}
+
+func newSendPath(t *tunnel.TunnelState, lease LeaseTarget) sendPath {
+	return sendPath{outbound: t.ID, gateway: lease.GatewayHash, inbound: lease.TunnelID}
+}
+
+// destinationPath is the path in use to a destination.
+type destinationPath struct {
+	path     sendPath
+	kept     bool                   // whether path is to be used again
+	ackedAt  time.Time              // last acknowledgement on path
+	askedAt  time.Time              // first request since then, or zero
+	failed   map[sendPath]time.Time // paths that lost messages
+	lastUsed time.Time
+}
+
+// sendPaths keeps the messages of a session on paths that the destinations
+// acknowledge.
+type sendPaths struct {
+	mu    sync.Mutex
+	dests map[common.Hash]*destinationPath
+}
+
+// choose returns the tunnel and lease for the next message to dest, and whether
+// dest should acknowledge it. Neither list may be empty.
+func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leases []LeaseTarget, now time.Time) (*tunnel.TunnelState, LeaseTarget, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	d := s.destination(dest, now)
+	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= pathAckTimeout {
+		d.failed[d.path] = now
+		d.kept = false
+	}
+	if d.kept {
+		for _, t := range tunnels {
+			for _, lease := range leases {
+				if newSendPath(t, lease) == d.path {
+					return t, lease, !d.askedAt.IsZero() || now.Sub(d.ackedAt) >= pathAckInterval
+				}
+			}
+		}
+	}
+	t, lease := d.pick(tunnels, leases, now)
+	d.path, d.kept = newSendPath(t, lease), false
+	d.ackedAt, d.askedAt = time.Time{}, time.Time{}
+	return t, lease, true
+}
+
+// pick returns a random path that has not failed, or any if all have.
+func (d *destinationPath) pick(tunnels []*tunnel.TunnelState, leases []LeaseTarget, now time.Time) (*tunnel.TunnelState, LeaseTarget) {
+	type candidate struct {
+		tunnel *tunnel.TunnelState
+		lease  LeaseTarget
+	}
+	var lasting, expiring []candidate
+	for _, t := range tunnels {
+		for _, lease := range leases {
+			if _, failed := d.failed[newSendPath(t, lease)]; failed {
+				continue
+			}
+			if lease.ExpiresAt.Sub(now) > leaseExpiryMargin {
+				lasting = append(lasting, candidate{t, lease})
+			} else {
+				expiring = append(expiring, candidate{t, lease})
+			}
+		}
+	}
+	for _, candidates := range [][]candidate{lasting, expiring} {
+		if len(candidates) > 0 {
+			c := candidates[rand.IntN(len(candidates))]
+			return c.tunnel, c.lease
+		}
+	}
+	return tunnels[rand.IntN(len(tunnels))], leases[rand.IntN(len(leases))]
+}
+
+// destination returns the state for dest and drops what is outdated.
+func (s *sendPaths) destination(dest common.Hash, now time.Time) *destinationPath {
+	d := s.dests[dest]
+	if d == nil {
+		for hash, other := range s.dests {
+			if now.Sub(other.lastUsed) > pathIdleTTL {
+				delete(s.dests, hash)
+			}
+		}
+		if s.dests == nil {
+			s.dests = make(map[common.Hash]*destinationPath)
+		}
+		d = &destinationPath{failed: make(map[sendPath]time.Time)}
+		s.dests[dest] = d
+	}
+	for path, at := range d.failed {
+		if now.Sub(at) > pathFailureTTL {
+			delete(d.failed, path)
+		}
+	}
+	d.lastUsed = now
+	return d
+}
+
+// sent records whether dest was asked to acknowledge a message sent on path. The
+// path is only kept if so, since nothing else tells when it stops working.
+func (s *sendPaths) sent(dest common.Hash, path sendPath, ackRequested bool, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	d := s.dests[dest]
+	if d == nil || d.path != path {
+		return
+	}
+	d.kept = ackRequested
+	if ackRequested && d.askedAt.IsZero() {
+		d.askedAt = now
+	}
+}
+
+// acked records that dest received a message sent on path.
+func (s *sendPaths) acked(dest common.Hash, path sendPath, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	d := s.dests[dest]
+	if d == nil {
+		return
+	}
+	delete(d.failed, path)
+	if d.path == path {
+		d.ackedAt, d.askedAt = now, time.Time{}
+	}
+}

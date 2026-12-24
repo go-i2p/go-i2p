@@ -270,6 +270,9 @@ type Session struct {
 	garlicKey    [32]byte
 	garlicClosed bool
 
+	// sendPaths remembers which tunnels reach each destination.
+	sendPaths sendPaths
+
 	attachments leaseSetAttachments
 }
 

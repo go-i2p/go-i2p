@@ -144,8 +144,18 @@ func (sm *GarlicSessionManager) EncryptGarlicMessage(
 	destinationPubKey [32]byte,
 	cloves [][]byte,
 ) ([]byte, error) {
+	msg, _, err := sm.encryptGarlicMessage(destinationHash, destinationPubKey, cloves, nil)
+	return msg, err
+}
+
+func (sm *GarlicSessionManager) encryptGarlicMessage(
+	destinationHash common.Hash,
+	destinationPubKey [32]byte,
+	cloves [][]byte,
+	onAck func(),
+) ([]byte, bool, error) {
 	if len(cloves) == 0 {
-		return nil, oops.Errorf("cannot encrypt garlic message with zero cloves")
+		return nil, false, oops.Errorf("cannot encrypt garlic message with zero cloves")
 	}
 	hashArr := [32]byte(destinationHash)
 
@@ -157,22 +167,27 @@ func (sm *GarlicSessionManager) EncryptGarlicMessage(
 	}
 	payload, err := builder.Build()
 	if err != nil {
-		return nil, oops.Wrapf(err, "failed to build ratchet payload")
+		return nil, false, oops.Wrapf(err, "failed to build ratchet payload")
 	}
 
-	return sm.inner.EncryptGarlicMessage(hashArr, destinationPubKey, payload)
+	return sm.inner.EncryptGarlicMessageWithAck(hashArr, destinationPubKey, payload, onAck)
 }
 
 // EncryptToPeer encrypts garlic cloves for a destination, continuing whichever
 // garlic session it has with us. Sessions we opened are stored under the
 // destination hash, and sessions the peer opened under the hash of its key.
+//
+// With onAck the peer is asked to acknowledge the message, and onAck is called
+// when it does. This is only possible once the session is established, so
+// ackRequested reports whether it was asked.
 func (sm *GarlicSessionManager) EncryptToPeer(
 	destinationHash common.Hash,
 	destinationPubKey [32]byte,
 	cloves [][]byte,
-) ([]byte, error) {
+	onAck func(),
+) (msg []byte, ackRequested bool, err error) {
 	if len(cloves) == 0 {
-		return nil, oops.Errorf("cannot encrypt garlic message with zero cloves")
+		return nil, false, oops.Errorf("cannot encrypt garlic message with zero cloves")
 	}
 	builder := noiseratchet.NSReplyPayloadBuilder()
 	for _, clove := range cloves {
@@ -180,7 +195,7 @@ func (sm *GarlicSessionManager) EncryptToPeer(
 	}
 	payload, err := builder.Build()
 	if err != nil {
-		return nil, oops.Wrapf(err, "failed to build ratchet payload")
+		return nil, false, oops.Wrapf(err, "failed to build ratchet payload")
 	}
 
 	// A New Session must be answered before we may continue it, and only once: the
@@ -188,14 +203,14 @@ func (sm *GarlicSessionManager) EncryptToPeer(
 	// Until it confirms, we use a session of our own.
 	peerHash := types.SHA256(destinationPubKey[:])
 	if msg, ok := sm.replyOnce(peerHash, payload); ok {
-		return msg, nil
+		return msg, false, nil
 	}
 	// Without a DateTime block this payload cannot open a session, so this fails
 	// unless there is one to continue.
-	if msg, err := sm.inner.EncryptGarlicMessage(peerHash, destinationPubKey, payload); err == nil {
-		return msg, nil
+	if msg, requested, err := sm.inner.EncryptGarlicMessageWithAck(peerHash, destinationPubKey, payload, onAck); err == nil {
+		return msg, requested, nil
 	}
-	return sm.EncryptGarlicMessage(destinationHash, destinationPubKey, cloves)
+	return sm.encryptGarlicMessage(destinationHash, destinationPubKey, cloves, onAck)
 }
 
 func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]byte, bool) {
