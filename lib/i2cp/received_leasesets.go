@@ -1,0 +1,111 @@
+package i2cp
+
+import (
+	"math"
+	"sync"
+
+	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/key_certificate"
+	"github.com/go-i2p/common/lease_set2"
+	"github.com/samber/oops"
+)
+
+// maxReceivedLeaseSets limits how many peers' LeaseSets a session keeps. The
+// oldest makes room for a new one.
+const maxReceivedLeaseSets = 2048
+
+// receivedLeaseSets holds LeaseSets that peers sent along with their messages.
+// They stay out of the NetDB: another router that got one from us could tell
+// that the peer talks to a client of this router. Clients usually don't publish
+// theirs, so this can be the only way to answer them.
+type receivedLeaseSets struct {
+	mu   sync.Mutex
+	sets map[common.Hash]lease_set2.LeaseSet2
+}
+
+// StoreReceivedLeaseSet keeps a LeaseSet2 that arrived in a message for this
+// session, unless it is invalid or older than the one we have for that peer.
+func (s *Session) StoreReceivedLeaseSet(key common.Hash, data []byte) error {
+	ls, _, err := lease_set2.ReadLeaseSet2(data)
+	if err != nil {
+		return oops.Wrapf(err, "invalid LeaseSet2")
+	}
+	dest := ls.Destination()
+	hash, err := destinationHash(&dest, "LeaseSet2")
+	if err != nil {
+		return err
+	}
+	if hash != key {
+		return oops.Errorf("LeaseSet2 is for a different destination than its key")
+	}
+	if ls.IsExpired() {
+		return oops.Errorf("LeaseSet2 has expired")
+	}
+	if err := ls.Verify(); err != nil {
+		return oops.Wrapf(err, "bad LeaseSet2 signature")
+	}
+
+	s.received.add(key, ls)
+	return nil
+}
+
+func (r *receivedLeaseSets) add(key common.Hash, ls lease_set2.LeaseSet2) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old, known := r.sets[key]
+	if known && old.Published() > ls.Published() {
+		return
+	}
+	if !known && len(r.sets) >= maxReceivedLeaseSets {
+		r.dropOldest()
+	}
+	if r.sets == nil {
+		r.sets = make(map[common.Hash]lease_set2.LeaseSet2)
+	}
+	r.sets[key] = ls
+}
+
+func (r *receivedLeaseSets) dropOldest() {
+	var oldest common.Hash
+	published := uint32(math.MaxUint32)
+	for hash, ls := range r.sets {
+		if ls.Published() <= published {
+			oldest, published = hash, ls.Published()
+		}
+	}
+	delete(r.sets, oldest)
+}
+
+// get returns the LeaseSet that dest sent us, if it is still valid.
+func (r *receivedLeaseSets) get(dest common.Hash) (ls lease_set2.LeaseSet2, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ls, ok = r.sets[dest]
+	return ls, ok && !ls.IsExpired()
+}
+
+// receivedLease selects a live lease from the LeaseSet that dest sent us.
+func (s *Session) receivedLease(dest common.Hash) (target LeaseTarget, ok bool) {
+	ls, ok := s.received.get(dest)
+	if !ok {
+		return target, false
+	}
+	target, err := NewLeaseResolver(nil).selectFromLeases2(ls.Leases(), dest)
+	return target, err == nil
+}
+
+// receivedKey returns the X25519 encryption key from the LeaseSet that dest sent
+// us, while that has a live lease.
+func (s *Session) receivedKey(dest common.Hash) (key [32]byte, ok bool) {
+	if _, live := s.receivedLease(dest); !live {
+		return key, false
+	}
+	ls, _ := s.received.get(dest)
+	for _, k := range ls.EncryptionKeys() {
+		if k.KeyType == key_certificate.KEYCERT_CRYPTO_X25519 && len(k.KeyData) == len(key) {
+			copy(key[:], k.KeyData)
+			return key, true
+		}
+	}
+	return key, false
+}

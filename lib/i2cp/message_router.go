@@ -535,6 +535,9 @@ func (mr *MessageRouter) resolveDestinationLease(session *Session, destinationHa
 		return LeaseTarget{}, oops.Errorf("no destination lease resolver configured for session %d", session.ID())
 	}
 
+	if target, ok := session.receivedLease(destinationHash); ok {
+		return target, nil
+	}
 	target, err := mr.leaseResolver.ResolveLease(destinationHash)
 	if err != nil {
 		log.WithFields(logger.Fields{

@@ -230,6 +230,8 @@ type Session struct {
 	storeType LeaseSetStoreType
 	publishMu sync.Mutex // Held while a client's LeaseSet is being published
 
+	received receivedLeaseSets
+
 	// EncryptedLeaseSet state (only used if UseEncryptedLeaseSet is true)
 	blindedDestination *destination.Destination // Blinded destination for EncryptedLeaseSet
 	// blindedSigningKey is the blinded RedDSA scalar a' = (a + alpha) mod L that

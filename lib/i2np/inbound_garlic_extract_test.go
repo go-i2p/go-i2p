@@ -98,3 +98,30 @@ func TestExtractDataClovePayload_NonData(t *testing.T) {
 	_, ok = extractDataClovePayload(clove)
 	assert.False(t, ok, "nil clove message should not yield a payload")
 }
+
+// TestExtractInboundGarlic_LeaseSet verifies that a LeaseSet sent along with a
+// payload is returned, and that it does not count as a payload.
+func TestExtractInboundGarlic_LeaseSet(t *testing.T) {
+	senderSM, receiverSM, receiverPubKey := setupGarlicSenderReceiver(t)
+
+	store := NewDatabaseStore(types.SHA256([]byte("destination")), []byte("lease set"), DatabaseStoreTypeLeaseSet2)
+	body, err := store.MarshalPayload()
+	require.NoError(t, err)
+	store.SetData(body)
+
+	builder, err := NewGarlicBuilderWithDefaults()
+	require.NoError(t, err)
+	require.NoError(t, builder.AddLocalDeliveryClove(NewDataMessage([]byte("payload")), 1))
+	require.NoError(t, builder.AddLocalDeliveryClove(store, 2))
+	ciphertext, err := EncryptGarlicWithBuilder(senderSM, builder, types.SHA256(receiverPubKey[:]), receiverPubKey)
+	require.NoError(t, err)
+	garlicMsg, err := WrapInGarlicMessage(ciphertext)
+	require.NoError(t, err)
+
+	payloads, leaseSets, err := ExtractInboundGarlic(receiverSM, garlicMsg.GetData())
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{[]byte("payload")}, payloads)
+	require.Len(t, leaseSets, 1)
+	assert.Equal(t, store.Key, leaseSets[0].GetStoreKey())
+	assert.Equal(t, []byte("lease set"), leaseSets[0].GetStoreData())
+}

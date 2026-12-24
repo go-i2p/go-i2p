@@ -553,10 +553,16 @@ func (s *Server) resolveDestinationKey(destHash common.Hash) ([32]byte, error) {
 // authentication "must send a Blinding Info message" - the b33 address only
 // flags that they are required, and carries neither.
 //
+// A LeaseSet the peer sent to this session is used first and needs no lookup.
+//
 // When the resolver cannot do blinded lookups (it only implements
 // ResolveDestination), or no advice is on file, this falls back to the cleartext
 // path and the send fails as it did before.
-func (s *Server) resolveDestinationKeyForPeer(dest *destination.Destination, destHash common.Hash) ([32]byte, error) {
+func (s *Server) resolveDestinationKeyForPeer(session *Session, dest *destination.Destination, destHash common.Hash) ([32]byte, error) {
+	if key, ok := session.receivedKey(destHash); ok {
+		return key, nil
+	}
+
 	resolver := s.resolverForBlindedLookup()
 	if resolver == nil || dest == nil {
 		return s.resolveDestinationKey(destHash)

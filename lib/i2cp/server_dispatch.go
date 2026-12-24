@@ -1881,7 +1881,7 @@ func (s *Server) routeMessageExpiresWithStatus(session *Session, messageID uint3
 
 	statusCallback := s.buildStatusCallback(session)
 
-	destPubKey, err := s.resolveDestinationKeyForPeer(&sendMsg.Destination, destHash)
+	destPubKey, err := s.resolveDestinationKeyForPeer(session, &sendMsg.Destination, destHash)
 	if err != nil {
 		logDestinationResolutionFailure("routeMessageExpiresWithStatus", session.ID(), messageID, destHash, err)
 		statusCallback(messageID, MessageStatusNoLeaseSet, uint32(len(sendMsg.Payload)), sendMsg.Nonce)
@@ -1932,7 +1932,7 @@ func (s *Server) routeMessageWithStatus(session *Session, messageID uint32, send
 
 	statusCallback := s.buildStatusCallback(session)
 
-	destPubKey, err := s.resolveDestinationKeyForPeer(&sendMsg.Destination, destHash)
+	destPubKey, err := s.resolveDestinationKeyForPeer(session, &sendMsg.Destination, destHash)
 	if err != nil {
 		logDestinationResolutionFailure("routeMessageWithStatus", session.ID(), messageID, destHash, err)
 		statusCallback(messageID, MessageStatusNoLeaseSet, uint32(len(sendMsg.Payload)), sendMsg.Nonce)
