@@ -69,20 +69,26 @@ func (p *SearchReplyPrefetcher) HandleSearchReply(key common.Hash, peerHashes []
 	}
 
 	for _, peerHash := range peerHashes {
+		// Skip suggestions while busy: their lookups bring more suggestions, so
+		// a queue would keep growing.
+		select {
+		case p.sem <- struct{}{}:
+		default:
+			return
+		}
 		if p.shouldSkipPeer(peerHash) {
+			<-p.sem
 			continue
 		}
 
 		safeGo("SearchReplyPrefetcher.prefetchPeer", func() {
+			defer func() { <-p.sem }()
 			p.prefetchPeer(key, peerHash)
 		})
 	}
 }
 
 func (p *SearchReplyPrefetcher) prefetchPeer(targetKey, peerHash common.Hash) {
-	p.sem <- struct{}{}
-	defer func() { <-p.sem }()
-
 	if p.hasLocalRouterInfo(peerHash) {
 		return
 	}
