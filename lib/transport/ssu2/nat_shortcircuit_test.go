@@ -7,10 +7,51 @@ package ssu2
 import (
 	"net"
 	"testing"
+	"time"
 
+	"github.com/go-i2p/common/data"
 	ssu2noise "github.com/go-i2p/go-noise/ssu2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// publicAddrConn is a loopback socket that reports a public address.
+type publicAddrConn struct{ net.PacketConn }
+
+func (publicAddrConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 9000}
+}
+
+// TestStartNATDetection_PublicIPDoesNotWaitForPublish verifies that a router
+// with a public address does not wait for its RouterInfo to be published: it
+// accepts no connections until StartNATDetection returns.
+func TestStartNATDetection_PublicIPDoesNotWaitForPublish(t *testing.T) {
+	tr, cleanup := makeTestTransportWithListener(t)
+	defer cleanup()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer conn.Close()
+	cfg, err := ssu2noise.NewSSU2Config(data.Hash{1}, false)
+	require.NoError(t, err)
+	tr.listener, err = ssu2noise.NewSSU2Listener(publicAddrConn{conn}, cfg.WithStaticKey(make([]byte, 32)))
+	require.NoError(t, err)
+
+	published, release := make(chan struct{}), make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		tr.StartNATDetection(nil, func() { close(published); <-release })
+		close(returned)
+	}()
+
+	for _, done := range []chan struct{}{published, returned} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("StartNATDetection must publish without waiting for it")
+		}
+	}
+	close(release)
+}
 
 // TestSeedDirectReachability_PrivateBind verifies that a transport bound to a
 // non-public (loopback / RFC1918) address does NOT seed a DIRECT classification

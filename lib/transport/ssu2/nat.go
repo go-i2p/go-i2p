@@ -1927,7 +1927,8 @@ func (t *SSU2Transport) StartNATDetection(candidates []router_info.RouterInfo, r
 	// downgrade a genuinely public node to FIREWALLED.
 	if t.seedDirectReachability() {
 		if republish != nil {
-			republish()
+			// Publishing waits for a reply, which must not hold up the router.
+			t.wg.Go(republish)
 		}
 		t.logger.Info("NAT detection: bound to a public IP; classified DIRECT, skipping PeerTest")
 		return
