@@ -1574,6 +1574,7 @@ func (s *Server) validateSessionForSending(sessionPtr **Session) (*Session, erro
 	if *sessionPtr == nil {
 		return nil, oops.Errorf("session not active")
 	}
+	(*sessionPtr).updateActivity()
 	return *sessionPtr, nil
 }
 

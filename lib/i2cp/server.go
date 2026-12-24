@@ -97,7 +97,7 @@ type ServerConfig struct {
 	WriteTimeout time.Duration
 
 	// SessionTimeout is how long idle sessions stay alive before being closed
-	// Zero means no timeout (sessions persist until explicit disconnect). Default: 30 minutes
+	// Zero means no timeout (sessions persist until explicit disconnect). Default: 0
 	SessionTimeout time.Duration
 
 	// LeaseSet publisher for distributing LeaseSets to the network (optional)

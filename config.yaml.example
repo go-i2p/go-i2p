@@ -219,8 +219,8 @@ i2cp:
   max_sessions: 100
   # Buffer size for outbound messages per session
   message_queue_size: 64
-  # How long idle sessions stay alive
-  session_timeout: 30m
+  # How long idle sessions stay alive (0 = until the client disconnects)
+  session_timeout: 0
   # Maximum time to wait for client reads
   read_timeout: 60s
   # Maximum time to wait for client writes

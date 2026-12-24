@@ -139,6 +139,10 @@ func (s *Server) cleanupSessionIfIdle(session *Session, now time.Time) {
 		"timeout":   s.config.SessionTimeout,
 	}).Info("closing_idle_session")
 
+	s.mu.RLock()
+	conn := s.sessionConns[sessionID]
+	s.mu.RUnlock()
+
 	if !s.claimSessionCleanup(sessionID) {
 		return
 	}
@@ -149,6 +153,9 @@ func (s *Server) cleanupSessionIfIdle(session *Session, now time.Time) {
 			"sessionID": sessionID,
 		}).Debug("session already destroyed by connection cleanup")
 	}
+
+	s.sendDisconnectMessage(conn, "session idle timeout")
+	conn.Close()
 }
 
 // claimSessionCleanup attempts to claim ownership of session cleanup.
