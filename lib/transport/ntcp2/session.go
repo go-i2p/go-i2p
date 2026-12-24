@@ -241,9 +241,13 @@ func (s *NTCP2Session) shouldCloseForIdle(now time.Time, expire time.Duration) b
 	if expire <= 0 {
 		return false
 	}
-	idleSend := now.Sub(time.Unix(0, atomic.LoadInt64(&s.lastSendUnixNano)))
-	idleRecv := now.Sub(time.Unix(0, atomic.LoadInt64(&s.lastRecvUnixNano)))
-	return idleSend > expire && idleRecv > expire
+	return s.idleFor(now) > expire
+}
+
+// idleFor returns the time since the session last sent or received anything.
+func (s *NTCP2Session) idleFor(now time.Time) time.Duration {
+	last := max(atomic.LoadInt64(&s.lastSendUnixNano), atomic.LoadInt64(&s.lastRecvUnixNano))
+	return now.Sub(time.Unix(0, last))
 }
 
 func (s *NTCP2Session) logSessionLifecycleSummary(reason byte) {
