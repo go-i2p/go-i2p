@@ -176,7 +176,7 @@ const (
 	DefaultMaxConcurrentSessions = 200
 	// DefaultNTCP2MaxConnections is the NTCP2 transport's own connection cap,
 	// distinct from the router-wide limit above.
-	DefaultNTCP2MaxConnections = 200
+	DefaultNTCP2MaxConnections = 512
 )
 
 // Tunnel defaults. Moved from: defaults.go

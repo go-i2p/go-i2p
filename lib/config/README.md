@@ -1273,7 +1273,7 @@ type TransportDefaults struct {
 	NTCP2Port int
 
 	// NTCP2MaxConnections is maximum concurrent NTCP2 sessions
-	// Default: 200
+	// Default: 512
 	NTCP2MaxConnections int
 
 	// SSU2Enabled determines if SSU2 transport is active
