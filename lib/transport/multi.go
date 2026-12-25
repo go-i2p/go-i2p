@@ -23,8 +23,27 @@ import (
 const DefaultMaxConnections = 1024
 
 // peerCooldown is how long to suppress connection attempts to a peer after all
-// transports failed. This avoids flooding the network with doomed dials.
-const peerCooldown = 60 * time.Second
+// transports failed. This avoids flooding the network with doomed dials. It
+// doubles with every further failure, up to maxPeerCooldown.
+const (
+	peerCooldown    = 60 * time.Second
+	maxPeerCooldown = 10 * time.Minute
+)
+
+// peerFailure records the failures to reach a peer since the last success.
+type peerFailure struct {
+	last  time.Time
+	count int
+}
+
+// cooldown returns how long after the last failure the peer is left alone.
+func (f peerFailure) cooldown() time.Duration {
+	d := peerCooldown
+	for i := 1; i < f.count && d < maxPeerCooldown; i++ {
+		d *= 2
+	}
+	return min(d, maxPeerCooldown)
+}
 
 // Compile-time check that TransportMuxer implements Transport interface
 var _ Transport = (*TransportMuxer)(nil)
@@ -44,10 +63,10 @@ type TransportMuxer struct {
 	// activeSessionCount tracks the number of currently active sessions
 	activeSessionCount int32 // atomic
 
-	// failedPeers records the last failure time for peers whose transports all
-	// failed. GetSession skips peers still inside the cooldown window to avoid
+	// failedPeers records the failures of peers whose transports all failed.
+	// GetSession skips peers still inside the cooldown window to avoid
 	// repeatedly dialling unreachable routers.
-	failedPeers    map[[32]byte]time.Time
+	failedPeers    map[[32]byte]peerFailure
 	peerCooldownMu sync.Mutex
 
 	// peerConnNotifier is told about peers no transport can reach. The outcome
@@ -106,7 +125,7 @@ type MuxSessionFailureStats struct {
 func Mux(t ...Transport) (tmux *TransportMuxer) {
 	tmux = &TransportMuxer{
 		acceptDone:  make(chan struct{}),
-		failedPeers: make(map[[32]byte]time.Time),
+		failedPeers: make(map[[32]byte]peerFailure),
 	}
 	tmux.trans = append(tmux.trans, t...)
 	tmux.acceptWg.Add(1)
@@ -362,11 +381,11 @@ func (tmux *TransportMuxer) logNoTransportError(routerInfo router_info.RouterInf
 
 // logAllTransportsFailed logs diagnostics when compatible transports were found
 // but every attempt to establish a session failed.
-func (tmux *TransportMuxer) logAllTransportsFailed(routerInfo router_info.RouterInfo) {
+func (tmux *TransportMuxer) logAllTransportsFailed(routerInfo router_info.RouterInfo, cause error) {
 	peerHash, _ := routerInfo.IdentHash()
 	addressTypes := collectAddressTypes(routerInfo)
 
-	tmux.recordPeerFailure(peerHash)
+	cooldown := tmux.recordPeerFailure(peerHash, !errors.Is(cause, ErrConnectionPoolFull))
 
 	logAt("(TransportMuxer) GetSession").WithFields(logger.Fields{
 		"phase":          "session_establishment",
@@ -375,7 +394,7 @@ func (tmux *TransportMuxer) logAllTransportsFailed(routerInfo router_info.Router
 		"num_transports": len(tmux.trans),
 		"addresses":      len(routerInfo.RouterAddresses()),
 		"address_types":  addressTypes,
-		"cooldown":       peerCooldown.String(),
+		"cooldown":       cooldown.String(),
 		"impact":         "peer unreachable via all compatible transports",
 		"diagnosis":      "all compatible transport handshakes or dials failed; check individual transport warnings above",
 	}).Warn("failed to get session - all compatible transports failed")
@@ -387,32 +406,44 @@ func (tmux *TransportMuxer) isPeerCoolingDown(peerHash [32]byte) bool {
 	tmux.peerCooldownMu.Lock()
 	defer tmux.peerCooldownMu.Unlock()
 
-	if failTime, ok := tmux.failedPeers[peerHash]; ok {
-		if time.Since(failTime) < peerCooldown {
-			return true
-		}
-		delete(tmux.failedPeers, peerHash)
-	}
-	return false
+	failure, ok := tmux.failedPeers[peerHash]
+	return ok && time.Since(failure.last) < failure.cooldown()
 }
 
 // recordPeerFailure marks a peer as recently failed so future GetSession calls
-// are suppressed for the cooldown window.
-func (tmux *TransportMuxer) recordPeerFailure(peerHash [32]byte) {
+// are suppressed for the cooldown window, which it returns. The window only
+// grows if the peer is to blame, and once for attempts made at the same time.
+func (tmux *TransportMuxer) recordPeerFailure(peerHash [32]byte, peerAtFault bool) time.Duration {
 	tmux.peerCooldownMu.Lock()
 	defer tmux.peerCooldownMu.Unlock()
 
-	tmux.failedPeers[peerHash] = time.Now()
+	now := time.Now()
+	failure := tmux.failedPeers[peerHash]
+	if peerAtFault && now.Sub(failure.last) >= failure.cooldown() {
+		failure.count++
+	}
+	failure.last = now
+	tmux.failedPeers[peerHash] = failure
+	return failure.cooldown()
 }
 
-// cleanupExpiredPeers removes failedPeers entries whose cooldown has expired.
+// clearPeerFailures forgets the failures of a peer that was reached.
+func (tmux *TransportMuxer) clearPeerFailures(peerHash [32]byte) {
+	tmux.peerCooldownMu.Lock()
+	defer tmux.peerCooldownMu.Unlock()
+
+	delete(tmux.failedPeers, peerHash)
+}
+
+// cleanupExpiredPeers removes failedPeers entries that are no longer needed.
+// They outlive their cooldown so that the next failure extends it.
 // This prevents unbounded map growth for peers that fail once and are never
 // re-contacted.
 func (tmux *TransportMuxer) cleanupExpiredPeers() {
 	tmux.peerCooldownMu.Lock()
 	defer tmux.peerCooldownMu.Unlock()
-	for hash, failTime := range tmux.failedPeers {
-		if time.Since(failTime) >= peerCooldown {
+	for hash, failure := range tmux.failedPeers {
+		if time.Since(failure.last) >= 2*maxPeerCooldown {
 			delete(tmux.failedPeers, hash)
 		}
 	}
@@ -454,22 +485,29 @@ func (tmux *TransportMuxer) cleanupExpiredPeersSafe() {
 // return session and nil if successful
 // findCompatibleSession tries each registered transport in order and returns
 // the first successfully established session. Returns the session, whether any
-// compatible transport was found, whether a slot was consumed, and any error.
+// compatible transport was found, whether a slot was consumed, and
+// ErrConnectionPoolFull if a compatible transport had no room.
 func (tmux *TransportMuxer) findCompatibleSession(routerInfo router_info.RouterInfo) (TransportSession, bool, bool, error) {
+	var poolErr error
 	for i, t := range tmux.trans {
 		if !t.Compatible(routerInfo) {
 			continue
 		}
 		s, err := tmux.tryGetSessionFromTransport(t, routerInfo, i)
 		if err != nil {
+			if errors.Is(err, ErrConnectionPoolFull) {
+				poolErr = err
+			}
 			continue
 		}
+		peerHash, _ := routerInfo.IdentHash()
+		tmux.clearPeerFailures(peerHash)
 		return s, true, true, nil
 	}
 	// Walk again to report whether any compatible transport existed.
 	for _, t := range tmux.trans {
 		if t.Compatible(routerInfo) {
-			return nil, true, false, nil
+			return nil, true, false, poolErr
 		}
 	}
 	return nil, false, false, nil
@@ -480,13 +518,13 @@ func (tmux *TransportMuxer) beginSessionAttempt(routerInfo router_info.RouterInf
 
 	peerHash, _ := routerInfo.IdentHash()
 
-	// Skip peers that recently failed all transports (cooldown window).
-	if tmux.isPeerCoolingDown(peerHash) {
+	// Skip peers that recently failed all transports (cooldown window), unless
+	// they have connected to us since.
+	if tmux.isPeerCoolingDown(peerHash) && !tmux.HasSession(peerHash) {
 		atomic.AddUint64(&tmux.sessionCooldownSkippedTotal, 1)
 		tmux.logMuxerMethod("GetSession", logger.Fields{
 			"reason":    "peer_cooldown",
 			"peer_hash": logutil.HashPrefix(peerHash),
-			"cooldown":  peerCooldown.String(),
 		}, "debug", "skipping peer still in cooldown")
 		return ErrNoTransportAvailable
 	}
@@ -500,12 +538,12 @@ func (tmux *TransportMuxer) beginSessionAttempt(routerInfo router_info.RouterInf
 	return tmux.checkConnectionLimit()
 }
 
-func (tmux *TransportMuxer) handleSessionFailure(routerInfo router_info.RouterInfo, compatibleFound bool) error {
+func (tmux *TransportMuxer) handleSessionFailure(routerInfo router_info.RouterInfo, compatibleFound bool, cause error) error {
 	peerHash, _ := routerInfo.IdentHash()
 
 	if compatibleFound {
 		atomic.AddUint64(&tmux.sessionAllFailedTotal, 1)
-		tmux.logAllTransportsFailed(routerInfo)
+		tmux.logAllTransportsFailed(routerInfo, cause)
 	} else {
 		atomic.AddUint64(&tmux.sessionNoCompatibleTotal, 1)
 		tmux.logNoTransportError(routerInfo)
@@ -535,7 +573,7 @@ func (tmux *TransportMuxer) GetSession(routerInfo router_info.RouterInfo) (s Tra
 		}
 	}()
 
-	session, compatibleFound, slotConsumed, _ := tmux.findCompatibleSession(routerInfo)
+	session, compatibleFound, slotConsumed, err := tmux.findCompatibleSession(routerInfo)
 	if slotConsumed {
 		slotUsed = true
 		if tmux.onSession != nil {
@@ -547,7 +585,7 @@ func (tmux *TransportMuxer) GetSession(routerInfo router_info.RouterInfo) (s Tra
 	}
 
 	// No session established — slot will be released by defer.
-	return nil, tmux.handleSessionFailure(routerInfo, compatibleFound)
+	return nil, tmux.handleSessionFailure(routerInfo, compatibleFound, err)
 }
 
 // Compatible returns true if there is a transport that we mux that is compatible with this RouterInfo.
