@@ -524,8 +524,9 @@ func TestWirePeerCloseRunsFullTeardown(t *testing.T) {
 			time.Sleep(100 * time.Millisecond) // let the receive worker enter Read
 
 			if mode == "malformed-block" {
-				// One valid AEAD frame whose only block claims 50 bytes but carries 2.
-				_, err := ic.Write([]byte{0x03, 0x00, 0x32, 0x01, 0x02})
+				// One valid AEAD frame whose only block claims more bytes than it
+				// carries, even with random padding added.
+				_, err := ic.Write([]byte{0x03, 0xff, 0xff, 0x01, 0x02})
 				require.NoError(t, err)
 			} else {
 				require.NoError(t, ic.Close())
@@ -644,7 +645,7 @@ func TestWireTeardownCompletesPromptly(t *testing.T) {
 			if mode == "peer-tcp-close" {
 				require.NoError(t, ic.Close())
 			} else {
-				_, err := ic.Write([]byte{0x03, 0x00, 0x32, 0x01, 0x02})
+				_, err := ic.Write([]byte{0x03, 0xff, 0xff, 0x01, 0x02})
 				require.NoError(t, err)
 			}
 
