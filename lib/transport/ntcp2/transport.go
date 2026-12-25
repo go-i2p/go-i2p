@@ -33,6 +33,9 @@ const (
 	ntcp2RiStoreInterval       = 29 * time.Minute
 	ntcp2IdleExpireIncrease    = 1 * time.Second
 	ntcp2IdleExpireDecrease    = 3 * time.Second
+	// ntcp2EvictIdleTime is how long a session must be idle before a new
+	// outbound session may take its place in a full pool.
+	ntcp2EvictIdleTime = 15 * time.Second
 )
 
 // NTCP2Transport implements the I2P NTCP2 transport protocol, managing listener setup, session lifecycle, and peer connections.
@@ -2084,7 +2087,11 @@ func (t *NTCP2Transport) createOutboundSession(routerInfo router_info.RouterInfo
 	routerHashBytes := routerHash.Bytes()
 
 	// Enforce connection pool limit before dialing (reserves a session slot atomically)
-	if err := t.checkSessionLimit(); err != nil {
+	err := t.checkSessionLimit()
+	if err != nil && t.closeIdlestSession() {
+		err = t.checkSessionLimit()
+	}
+	if err != nil {
 		cfg := t.config.Load()
 		t.logger.WithFields(map[string]interface{}{
 			"router_hash":   logutil.HashPrefixPlain(routerHashBytes),
@@ -2761,6 +2768,32 @@ func (t *NTCP2Transport) checkSessionLimit() error {
 		"max_sessions":     maxSessions,
 	}).Warn("Session limit reached")
 	return ErrConnectionPoolFull
+}
+
+// closeIdlestSession closes the session that has been idle the longest, so that a
+// full pool does not stop us from connecting to a router we need. It returns
+// false if every session was used within the last ntcp2EvictIdleTime.
+func (t *NTCP2Transport) closeIdlestSession() bool {
+	now := time.Now()
+	idlest := ntcp2EvictIdleTime
+	var victim *NTCP2Session
+	t.sessionRegistry.RangeWithHash(func(_ data.Hash, value interface{}) bool {
+		session, ok := value.(*NTCP2Session)
+		if !ok || session.CloseRequested() {
+			return true
+		}
+		if idle := session.idleFor(now); idle > idlest {
+			victim, idlest = session, idle
+		}
+		return true
+	})
+	if victim == nil {
+		return false
+	}
+	if err := victim.CloseWithReason(TerminationIdleTimeout); err != nil {
+		t.logger.WithError(err).Debug("Closing the idlest NTCP2 session returned an error")
+	}
+	return true
 }
 
 // promoteRawConnToSession promotes a raw net.Conn to NTCP2Session with CAS protection.
