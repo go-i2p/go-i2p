@@ -76,6 +76,7 @@ func (p *Pool) runMaintenanceTicker() {
 	// Perform initial check immediately
 	p.maintainPool()
 
+	var retry <-chan time.Time
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -83,8 +84,51 @@ func (p *Pool) runMaintenanceTicker() {
 			return
 		case <-ticker.C:
 			p.maintainPool()
+		case <-p.rebuild:
+			retry = p.rebuildMissingTunnels()
+		case <-retry:
+			retry = p.rebuildMissingTunnels()
 		}
 	}
+}
+
+// requestRebuild wakes the maintenance loop.
+func (p *Pool) requestRebuild() {
+	select {
+	case p.rebuild <- struct{}{}:
+	default:
+	}
+}
+
+// rebuildMissingTunnels starts builds for the tunnels that are missing and not
+// already being built. It returns when to look again, or nil if there is no need.
+func (p *Pool) rebuildMissingTunnels() <-chan time.Time {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.activeBatches.Load() > 0 {
+		return nil // The batch asks for a rebuild when it is done.
+	}
+
+	needed := p.calculateNeededTunnels(p.countTunnelsLocked())
+	if needed <= 0 {
+		return nil
+	}
+	wait := buildReplyWait
+	for _, t := range p.tunnels {
+		if age := time.Since(t.CreatedAt); t.GetState() == TunnelBuilding && age < buildReplyWait {
+			needed--
+			wait = min(wait, buildReplyWait-age)
+		}
+	}
+	if needed <= 0 {
+		return time.After(wait)
+	}
+	if wait := p.buildBackoffLocked() - time.Since(p.lastBuildTime); wait > 0 {
+		return time.After(wait)
+	}
+	p.lastBuildTime = time.Now()
+	p.launchAsyncBuild(needed)
+	return nil
 }
 
 // logMaintenanceShutdown logs when the maintenance loop stops.
@@ -139,15 +183,10 @@ func (p *Pool) rebuildTunnels(needed int) {
 	p.mutex.Lock()
 	activeCount, nearExpiry := p.countTunnelsLocked()
 	needed = p.calculateNeededTunnels(activeCount, nearExpiry)
-	var shouldBuild bool
-	if needed > 0 {
-		shouldBuild = p.checkAndUpdateBackoff()
-	}
-	p.mutex.Unlock()
-
-	if shouldBuild {
+	if needed > 0 && p.checkAndUpdateBackoff() {
 		p.launchAsyncBuild(needed)
 	}
+	p.mutex.Unlock()
 
 	log.WithFields(logger.Fields{
 		"at":         "Pool.maintainPool",
@@ -267,7 +306,7 @@ func (p *Pool) countTunnelsLocked() (active, nearExpiry int) {
 	expiryThreshold := p.config.TunnelLifetime - p.config.RebuildThreshold
 
 	for _, tunnel := range p.tunnels {
-		if tunnel.State == TunnelReady {
+		if tunnel.GetState() == TunnelReady {
 			active++
 			age := now.Sub(tunnel.CreatedAt)
 			if age > expiryThreshold {
@@ -302,17 +341,19 @@ func (p *Pool) calculateNeededTunnels(activeCount, nearExpiry int) int {
 	return needed
 }
 
+// buildBackoffLocked returns the delay between builds, based on consecutive
+// failures (must hold mutex).
+func (p *Pool) buildBackoffLocked() time.Duration {
+	return min(p.config.BuildRetryDelay*time.Duration(1<<uint(p.buildFailures)), maxBuildBackoff)
+}
+
 // checkAndUpdateBackoff checks if a build should proceed based on exponential backoff,
 // and updates the lastBuildTime if so. Must be called with p.mutex held (write lock).
 // Returns true if building should proceed, false if still in backoff.
 func (p *Pool) checkAndUpdateBackoff() bool {
 	now := time.Now()
 
-	// Calculate backoff delay based on consecutive failures
-	backoffDelay := p.config.BuildRetryDelay * time.Duration(1<<uint(p.buildFailures))
-	if backoffDelay > maxBuildBackoff {
-		backoffDelay = maxBuildBackoff // Cap at maxBuildBackoff
-	}
+	backoffDelay := p.buildBackoffLocked()
 
 	// Check if we need to wait due to backoff
 	if !p.lastBuildTime.IsZero() && now.Sub(p.lastBuildTime) < backoffDelay {
@@ -335,9 +376,8 @@ func (p *Pool) checkAndUpdateBackoff() bool {
 }
 
 // launchAsyncBuild starts a goroutine to build tunnels.
-// MUST be called WITHOUT holding p.mutex to prevent deadlock:
-// the goroutine calls validateTunnelBuilder which acquires RLock.
 func (p *Pool) launchAsyncBuild(count int) {
+	p.activeBatches.Add(1)
 	p.maintWg.Add(1)
 	go func() {
 		defer p.maintWg.Done()
@@ -355,10 +395,12 @@ func (p *Pool) attemptBuildTunnelsAsync(count int) {
 	}
 
 	success := p.attemptBuildTunnels(count)
+	defer p.requestRebuild()
 
 	// Update failure count with lock
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	p.activeBatches.Add(-1)
 
 	if success {
 		p.buildFailures = 0 // Reset on success

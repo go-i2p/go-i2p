@@ -33,6 +33,10 @@ var (
 	// contacted.
 	ErrGatewayUnreachable = errors.New("tunnel gateway unreachable")
 
+	// ErrNoReplyTunnel indicates that an outbound build could not be started
+	// because there is no inbound tunnel yet to receive its reply.
+	ErrNoReplyTunnel = errors.New("outbound build requires active inbound tunnel for reply routing")
+
 	// ErrBuildRefused means the build request did reach the gateway and the
 	// build failed downstream of it (a hop rejected it, or the reply reported
 	// failure). The hop set is implicated, unlike a dial failure.
