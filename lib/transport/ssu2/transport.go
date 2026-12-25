@@ -1692,6 +1692,7 @@ func extractRemoteStaticKey(routerInfo router_info.RouterInfo) ([]byte, error) {
 
 // registerOrReuseSession creates a new session or returns an existing one for the router hash.
 // Returns the session, a boolean indicating if a new slot is used, and any error.
+// If it is not used, the caller releases the slot it reserved.
 func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerHash data.Hash) (*SSU2Session, bool, error) {
 	// Atomic config snapshot
 	cfg := t.config.Load()
@@ -1710,7 +1711,6 @@ func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerH
 	if loaded {
 		// Session already exists; close our new session (workers haven't started, clean shutdown).
 		_ = session.Close()
-		t.unreserveSessionSlot()
 		if existingSession, ok := existing.(*SSU2Session); ok {
 			return existingSession, false, nil // Reusing existing, slot not used
 		}
