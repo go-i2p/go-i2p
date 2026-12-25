@@ -26,15 +26,21 @@ func hasGlobalUnicastIPv6OnIface(iface net.Interface) bool {
 		case *net.IPAddr:
 			ip = v.IP
 		}
-		if ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() {
+		if isPublicIPv6(ip) {
 			return true
 		}
 	}
 	return false
 }
 
-// ProbeIPv6 returns true if the host has at least one non-loopback, globally
-// unicast IPv6 interface. The result is cached after the first call.
+// isPublicIPv6 returns true for IPv6 addresses that can reach the internet.
+// Unique local addresses (fc00::/7) can't; VPNs often assign them.
+func isPublicIPv6(ip net.IP) bool {
+	return ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+// ProbeIPv6 returns true if the host has at least one non-loopback interface
+// with a public IPv6 address. The result is cached after the first call.
 func ProbeIPv6() bool {
 	ipv6Once.Do(func() {
 		ifaces, err := net.Interfaces()
