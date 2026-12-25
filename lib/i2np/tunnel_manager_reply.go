@@ -401,6 +401,13 @@ func (tm *TunnelManager) recordHopResult(hop common.Hash, accepted bool) {
 	}
 }
 
+// RecordDeadTunnel counts a tunnel that did not deliver messages against its hops.
+func (tm *TunnelManager) RecordDeadTunnel(hops []common.Hash) {
+	for _, hop := range hops {
+		tm.recordHopResult(hop, false)
+	}
+}
+
 // handleSuccessfulBuild processes a successful tunnel build.
 func (tm *TunnelManager) handleSuccessfulBuild(matchingTunnel *tunnel.TunnelState, messageID int) {
 	buildTimeMs := float64(time.Since(matchingTunnel.CreatedAt).Milliseconds())

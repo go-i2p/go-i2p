@@ -67,11 +67,14 @@ func TestTunnelChecker_RemovesOnlyDeadTunnels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newTestTunnelChecker(t, tt.dead)
+			removed := map[tunnel.TunnelID]bool{}
+			c.removed = func(hops []common.Hash) { removed[tunnel.TunnelID(hops[0][0])] = true }
 			for i := 0; i < 12; i++ {
 				c.checkRound(nil)
 			}
 			assert.ElementsMatch(t, tt.in, tunnelIDs(c.inbound()))
 			assert.ElementsMatch(t, tt.out, tunnelIDs(c.outbound()))
+			assert.Len(t, removed, 6-len(tt.in)-len(tt.out))
 		})
 	}
 }

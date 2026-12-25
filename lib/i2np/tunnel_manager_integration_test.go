@@ -207,4 +207,8 @@ func TestTunnelManager_RecordsHopResults(t *testing.T) {
 	add(2)
 	tm.handleExpiredRequest(tm.pendingBuilds[2], 2, time.Now())
 	assert.Equal(t, map[common.Hash]bool{{1}: false, {2}: false, {3}: false}, recorder.accepted)
+
+	recorder.accepted = map[common.Hash]bool{}
+	tm.RecordDeadTunnel(hops[:1])
+	assert.Equal(t, map[common.Hash]bool{{1}: false}, recorder.accepted)
 }

@@ -37,6 +37,7 @@ const (
 type tunnelChecker struct {
 	inbound, outbound func() *tunnel.Pool
 	send              func(out *tunnel.TunnelState, msg i2np.Message, in LeaseTarget) error
+	removed           func(hops []common.Hash)
 	timeout           time.Duration
 
 	round    int
@@ -147,6 +148,9 @@ func (c *tunnelChecker) record(pairs []tunnelPair, ok []bool) {
 			"age":       time.Since(failed.CreatedAt).Round(time.Second).String(),
 		}).Info("removing tunnel that does not deliver messages")
 		pool.RemoveTunnel(failed.ID)
+		if c.removed != nil {
+			c.removed(failed.Hops)
+		}
 	}
 }
 
@@ -246,6 +250,11 @@ func (s *Server) checkTunnels(session *Session) {
 		return
 	}
 	session.tunnelChecker.send = s.messageRouter.SendThroughTunnel
+	s.mu.RLock()
+	if builder, ok := s.tunnelBuilder.(interface{ RecordDeadTunnel(hops []common.Hash) }); ok {
+		session.tunnelChecker.removed = builder.RecordDeadTunnel
+	}
+	s.mu.RUnlock()
 	ticker := time.NewTicker(tunnelCheckInterval)
 	defer ticker.Stop()
 	for {

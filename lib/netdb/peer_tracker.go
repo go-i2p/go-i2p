@@ -27,8 +27,8 @@ type PeerStats struct {
 	TotalAttempts     int
 	AvgResponseTimeMs int64
 
-	// Tunnel builds the peer accepted, and those it rejected or that got no
-	// reply. Both halve every tunnelResultHalfLife.
+	// Tunnel builds the peer accepted, and those it rejected, that got no reply
+	// or whose tunnel lost messages. Both halve every tunnelResultHalfLife.
 	TunnelsAccepted float64
 	TunnelsFailed   float64
 	LastTunnel      time.Time
