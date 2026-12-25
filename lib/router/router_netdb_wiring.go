@@ -139,6 +139,7 @@ func (r *Router) startExplorer() error {
 		if err == nil && ourHash != (common.Hash{}) {
 			r.searchReplyPrefetcher.SetOurHash(ourHash)
 		}
+		r.relayLookup.Store(r.searchReplyPrefetcher)
 	} else {
 		return oops.Errorf("NetDB explorer deferred: transport or message router not ready")
 	}

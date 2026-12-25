@@ -124,6 +124,9 @@ func (r *Router) wireRelayDelivery() error {
 		sessionProvider: r,
 		ourHash:         ourHash,
 		processor:       processor,
+		lookup: func(router common.Hash, found func()) bool {
+			return r.relayLookup.Load().LookupUnknown(router, found)
+		},
 	})
 	if r.inboundHandler != nil {
 		r.participantManager.SetEndpointDelivery(
