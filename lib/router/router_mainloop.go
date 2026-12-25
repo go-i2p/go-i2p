@@ -271,11 +271,7 @@ func (r *Router) handleNewConnection(conn net.Conn) {
 		// from this session cannot evict a replacement session for the peer.
 		r.addSession(peerHash, session)
 		session.AppendCleanupCallback(func() { r.removeSessionIfCurrent(peerHash, session) })
-		r.wg.Add(1)
-		go func() {
-			defer r.wg.Done()
-			r.processSessionMessages(session, staticAuthenticatedPeer{hash: peerHash, handshakeComplete: true})
-		}()
+		r.startSessionReader(peerHash, session)
 		sessionLog.Debug("Started monitoring new inbound NTCP2 session")
 
 	case *ssu2noise.SSU2Addr:
@@ -303,11 +299,7 @@ func (r *Router) handleNewConnection(conn net.Conn) {
 		// transport's and the muxer's session slots. Close the connection as the
 		// router received it too, or the pool fills up with dead entries.
 		session.AppendCleanupCallback(func() { r.closeInboundConnectionAsync(conn) })
-		r.wg.Add(1)
-		go func() {
-			defer r.wg.Done()
-			r.processSessionMessages(session, staticAuthenticatedPeer{hash: peerHash, handshakeComplete: true})
-		}()
+		r.startSessionReader(peerHash, session)
 		sessionLog.Debug("Started monitoring new inbound SSU2 session")
 
 	default:

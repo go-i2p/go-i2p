@@ -293,13 +293,38 @@ func (r *Router) registerTypedSession(hash common.Hash, session sessionRegistere
 	if muxer != nil {
 		session.AppendCleanupCallback(func() { muxer.ReleaseSession() })
 	}
+	if !r.startSessionReader(hash, session) {
+		return
+	}
 	session.AppendCleanupCallback(func() { r.removeSessionIfCurrent(hash, session) })
+	log.WithField("peer_hash", logutil.HashPrefix(hash)).Debugf("Established and registered new outbound %s session", transportName)
+}
+
+// startSessionReader starts the goroutine that reads messages from session. It
+// returns false if the session already has one.
+func (r *Router) startSessionReader(hash common.Hash, session i2npReader) bool {
+	if _, reading := r.sessionReaders.LoadOrStore(session, struct{}{}); reading {
+		return false
+	}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer r.sessionReaders.Delete(session)
 		r.processSessionMessages(session, staticAuthenticatedPeer{hash: hash, handshakeComplete: true})
 	}()
-	log.WithField("peer_hash", logutil.HashPrefix(hash)).Debugf("Established and registered new outbound %s session", transportName)
+	return true
+}
+
+// readDialedSession registers a session the transport muxer returned, so that
+// replies are also read on sessions opened for lookups and publishing. Whoever
+// opened the session releases its pool slot.
+func (r *Router) readDialedSession(hash common.Hash, session transport.TransportSession) {
+	r.runMux.RLock()
+	running := r.running
+	r.runMux.RUnlock()
+	if running {
+		r.registerNewSession(hash, session, nil)
+	}
 }
 
 // registerNewSession stores a newly established session and starts a reader

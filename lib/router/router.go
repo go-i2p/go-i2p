@@ -69,6 +69,8 @@ type Router struct {
 	activeSessions map[common.Hash]transport.TransportSession
 	// sessionMutex protects concurrent access to activeSessions map (Lock 2: acquired after runMux if needed)
 	sessionMutex sync.RWMutex
+	// sessionReaders holds the sessions that have a running reader goroutine.
+	sessionReaders sync.Map
 
 	// connecting tracks peers whose outbound transport dial is in flight, i.e.
 	// started but not yet handshaked. activeSessions only receives a peer after
@@ -262,6 +264,7 @@ func initializeNetDBAndTransports(r *Router, ri *router_info.RouterInfo, cfg *co
 			log.WithError(herr).Warn("I2P-017: could not derive our router hash; hop selection will skip XOR-distance weighting")
 		}
 	}
+	tmux.SetSessionHandler(r.readDialedSession)
 	r.transports.Store(tmux)
 	return nil
 }
