@@ -1,6 +1,8 @@
 package netdb
 
 import (
+	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,12 @@ type PeerStats struct {
 	ConsecutiveFails  int
 	TotalAttempts     int
 	AvgResponseTimeMs int64
+
+	// Tunnel builds the peer accepted, and those it rejected or that got no
+	// reply. Both halve every tunnelResultHalfLife.
+	TunnelsAccepted float64
+	TunnelsFailed   float64
+	LastTunnel      time.Time
 }
 
 // PeerTracker maintains reputation/connectivity statistics for peers.
@@ -43,6 +51,9 @@ const (
 	localFailureWeight  = 0 // Local/transient infrastructure issue (do not blame peer)
 	ambiguousFailWeight = 1 // Unknown/transient peer path issue
 	hardFailureWeight   = 2 // Strong peer-attributable failure signal
+
+	tunnelResultHalfLife = time.Hour
+	maxProvenPeers       = 40 // Same as the default maximum of fast peers in Java I2P
 )
 
 type peerFailureClass int
@@ -129,6 +140,58 @@ func (pt *PeerTracker) RecordSuccess(hash common.Hash, responseTimeMs int64) {
 		"success_count":    stats.SuccessCount,
 		"response_time_ms": responseTimeMs,
 	}).Debug("Recorded successful connection")
+}
+
+// RecordTunnelBuild records whether a peer accepted a tunnel. A build without a
+// reply counts as not accepted for each of its hops.
+func (pt *PeerTracker) RecordTunnelBuild(hash common.Hash, accepted bool) {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+
+	now := time.Now()
+	stats := pt.getOrCreateStats(hash)
+	stats.TunnelsAccepted, stats.TunnelsFailed = stats.tunnelResults(now)
+	stats.LastTunnel = now
+	if accepted {
+		stats.TunnelsAccepted++
+	} else {
+		stats.TunnelsFailed++
+	}
+}
+
+// tunnelResults returns the tunnel build counts as of now.
+func (s *PeerStats) tunnelResults(now time.Time) (accepted, failed float64) {
+	decay := math.Exp2(-float64(now.Sub(s.LastTunnel)) / float64(tunnelResultHalfLife))
+	return s.TunnelsAccepted * decay, s.TunnelsFailed * decay
+}
+
+// ProvenPeers returns up to maxProvenPeers of the given peers that accepted more
+// of our recent tunnels than they failed, those with the best record.
+func (pt *PeerTracker) ProvenPeers(peers []common.Hash) map[common.Hash]struct{} {
+	pt.mu.RLock()
+	defer pt.mu.RUnlock()
+
+	now := time.Now()
+	scores := make(map[common.Hash]float64)
+	var proven []common.Hash
+	for _, hash := range peers {
+		stats, ok := pt.stats[hash]
+		if !ok {
+			continue
+		}
+		accepted, failed := stats.tunnelResults(now)
+		if accepted > failed {
+			scores[hash] = (accepted + 1) / (accepted + failed + 2)
+			proven = append(proven, hash)
+		}
+	}
+	sort.Slice(proven, func(i, j int) bool { return scores[proven[i]] > scores[proven[j]] })
+
+	best := make(map[common.Hash]struct{})
+	for _, hash := range proven[:min(len(proven), maxProvenPeers)] {
+		best[hash] = struct{}{}
+	}
+	return best
 }
 
 // RecordFailure records a failed connection attempt to a peer.
@@ -463,7 +526,7 @@ func (pt *PeerTracker) PruneOldEntries(maxAge time.Duration) int {
 
 	for hash, stats := range pt.stats {
 		// Remove if no recent activity
-		if stats.LastAttempt.Before(cutoff) {
+		if stats.LastAttempt.Before(cutoff) && stats.LastTunnel.Before(cutoff) {
 			delete(pt.stats, hash)
 			pruned++
 		}

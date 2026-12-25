@@ -368,3 +368,33 @@ func TestScorePeer_ConsecutiveFailPenalty(t *testing.T) {
 	expectedScore := expectedRate - 0.2 // consecutive fail penalty
 	assert.InDelta(t, expectedScore, score, 0.01)
 }
+
+// TestPeerTracker_ProvenPeers verifies that peers are proven while they accept
+// more tunnels than they fail, and that only the best are returned.
+func TestPeerTracker_ProvenPeers(t *testing.T) {
+	pt := NewPeerTracker()
+	good, bad, unknown := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	pt.RecordTunnelBuild(good, true)
+	pt.RecordTunnelBuild(bad, true)
+	pt.RecordTunnelBuild(bad, false)
+	pt.RecordTunnelBuild(bad, false)
+	assert.Equal(t, map[common.Hash]struct{}{good: {}}, pt.ProvenPeers([]common.Hash{good, bad, unknown}))
+
+	// Old results count less than new ones.
+	for range 3 {
+		pt.RecordTunnelBuild(bad, true)
+	}
+	pt.stats[bad].LastTunnel = time.Now().Add(-3 * tunnelResultHalfLife)
+	pt.RecordTunnelBuild(bad, false)
+	assert.NotContains(t, pt.ProvenPeers([]common.Hash{bad}), bad)
+
+	peers := []common.Hash{good}
+	pt.RecordTunnelBuild(good, true)
+	for i := range maxProvenPeers {
+		peers = append(peers, common.Hash{4, byte(i)})
+		pt.RecordTunnelBuild(peers[i+1], true)
+	}
+	proven := pt.ProvenPeers(peers)
+	assert.Len(t, proven, maxProvenPeers)
+	assert.Contains(t, proven, good)
+}

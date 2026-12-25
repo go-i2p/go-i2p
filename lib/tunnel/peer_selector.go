@@ -18,6 +18,12 @@ type NetDBSelector interface {
 	SelectPeers(count int, exclude []common.Hash) ([]router_info.RouterInfo, error)
 }
 
+// ClientPeerSelector is implemented by peer selectors that choose the peers of
+// client tunnels differently.
+type ClientPeerSelector interface {
+	SelectClientPeers(count int, exclude []common.Hash) ([]router_info.RouterInfo, error)
+}
+
 // DefaultPeerSelector is a simple implementation of PeerSelector that
 // delegates peer selection to a NetDB-like component (for example
 // lib/netdb.StdNetDB). It performs basic argument validation and

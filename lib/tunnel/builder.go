@@ -393,7 +393,11 @@ func (tb *TunnelBuilder) selectTunnelPeers(req BuildTunnelRequest) ([]router_inf
 		"require_direct_connectivity": req.RequireDirectConnectivity,
 	}).Debug("selecting tunnel peers")
 
-	peers, err := tb.peerSelector.SelectPeers(req.HopCount, req.ExcludePeers)
+	selectPeers := tb.peerSelector.SelectPeers
+	if selector, ok := tb.peerSelector.(ClientPeerSelector); ok && req.IsClientTunnel {
+		selectPeers = selector.SelectClientPeers
+	}
+	peers, err := selectPeers(req.HopCount, req.ExcludePeers)
 	if err != nil {
 		log.WithError(err).WithFields(logger.Fields{
 			"at":            "(TunnelBuilder) selectTunnelPeers",

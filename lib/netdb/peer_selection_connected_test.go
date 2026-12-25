@@ -162,3 +162,32 @@ func selectHashes(routerDB *RouterNetDB, count int) ([]common.Hash, error) {
 	}
 	return out, nil
 }
+
+// TestSelectClientPeers_PrefersProvenPeers verifies that client tunnels use peers
+// that accepted our tunnels, and others only to make up the number.
+func TestSelectClientPeers_PrefersProvenPeers(t *testing.T) {
+	db := newTestRouterNetDB(t).StdNetDB
+	var hashes []common.Hash
+	for i := range 8 {
+		ri := *createTestRouterInfoWithOptions(t, map[string]string{"caps": "R"})
+		setRouterHostPort(t, &ri, distinctHost(i), "12345")
+		h, err := ri.IdentHash()
+		assert.NoError(t, err)
+		db.riCache.put(h, Entry{RouterInfo: &ri})
+		hashes = append(hashes, h)
+	}
+	db.RecordTunnelBuild(hashes[0], true)
+	db.RecordTunnelBuild(hashes[1], true)
+	db.SetConnectedPeerProvider(func() map[common.Hash]struct{} {
+		return map[common.Hash]struct{}{hashes[2]: {}}
+	})
+
+	for count, want := range map[int][]common.Hash{2: hashes[:2], 3: hashes[:3]} {
+		peers, err := db.SelectClientPeers(count, nil)
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, want, hashesOf(peers))
+	}
+	peers, err := db.SelectClientPeers(2, hashes[:1])
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, hashes[1:3], hashesOf(peers))
+}
