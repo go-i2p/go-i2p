@@ -54,6 +54,9 @@ type TransportMuxer struct {
 	// of each dial is reported by the transport that made it.
 	peerConnNotifier PeerConnNotifier
 
+	// onSession, if set, is given every session GetSession returns.
+	onSession func(peerHash common.Hash, session TransportSession)
+
 	// acceptChan is a persistent channel fed by long-lived accept goroutines.
 	// Lazily initialised by ensureAcceptLoop. Connections arriving here are
 	// not yet counted against the connection limit — the caller of Accept /
@@ -137,6 +140,13 @@ func (tmux *TransportMuxer) logMuxerMethod(methodName string, fields logger.Fiel
 // notifications without importing transport packages.
 func (tmux *TransportMuxer) SetPeerConnNotifier(notifier PeerConnNotifier) {
 	tmux.peerConnNotifier = notifier
+}
+
+// SetSessionHandler sets a function that is given every session GetSession
+// returns, so that messages the peer sends back on it are read whoever opened
+// it. The same session can be given more than once. Call it before use.
+func (tmux *TransportMuxer) SetSessionHandler(handler func(peerHash common.Hash, session TransportSession)) {
+	tmux.onSession = handler
 }
 
 // ReleaseSession decrements the active session counter.
@@ -528,6 +538,11 @@ func (tmux *TransportMuxer) GetSession(routerInfo router_info.RouterInfo) (s Tra
 	session, compatibleFound, slotConsumed, _ := tmux.findCompatibleSession(routerInfo)
 	if slotConsumed {
 		slotUsed = true
+		if tmux.onSession != nil {
+			if peerHash, err := routerInfo.IdentHash(); err == nil {
+				tmux.onSession(peerHash, session)
+			}
+		}
 		return &trackedSession{TransportSession: session, mux: tmux}, nil
 	}
 
