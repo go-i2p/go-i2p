@@ -243,14 +243,14 @@ func TestResolveDestinationKeyForPeerPerClientEndToEnd(t *testing.T) {
 
 	// No advice recorded yet: the router cannot find the blinded record, since
 	// it is stored under the blinded DHT key rather than the destination hash.
-	_, err = server.resolveDestinationKeyForPeer(dest, destHash)
+	_, err = server.resolveDestinationKeyForPeer(sender, dest, destHash)
 	require.Error(t, err, "without advice the blinded peer is unresolvable")
 
 	// Advice with the key but NOT the secret still fails, for the same reason.
 	sendAdvice(t, server, sender,
 		buildBlindingInfoSigKeyPayload(t, sender.ID(),
 			blindingFlagPerClient, spk.Bytes(), clientPriv, ""))
-	_, err = server.resolveDestinationKeyForPeer(dest, destHash)
+	_, err = server.resolveDestinationKeyForPeer(sender, dest, destHash)
 	require.Error(t, err, "advice without the blinding secret must not resolve")
 
 	// The sending client advises the router of the blinded peer, its per-client
@@ -262,7 +262,7 @@ func TestResolveDestinationKeyForPeerPerClientEndToEnd(t *testing.T) {
 			blindingFlagPerClient|blindingFlagSecret, spk.Bytes(), clientPriv,
 			string(publisher.config.BlindingSecret)))
 
-	got, err := server.resolveDestinationKeyForPeer(dest, destHash)
+	got, err := server.resolveDestinationKeyForPeer(sender, dest, destHash)
 	require.NoError(t, err, "with advice the blinded peer must resolve")
 
 	want, err := publisher.keys.EncryptionPublicKey()
@@ -293,7 +293,7 @@ func TestResolveDestinationKeyForPeerCleartextUnaffected(t *testing.T) {
 	stub := &cleartextOnlyResolver{key: [32]byte{1, 2, 3}}
 	server.SetDestinationResolver(stub)
 
-	got, err := server.resolveDestinationKeyForPeer(session.destination, destHash)
+	got, err := server.resolveDestinationKeyForPeer(session, session.destination, destHash)
 	require.NoError(t, err)
 	assert.Equal(t, [32]byte{1, 2, 3}, got, "cleartext resolver must still be used")
 }

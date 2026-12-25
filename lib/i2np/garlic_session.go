@@ -579,21 +579,31 @@ func WrapInGarlicMessage(encryptedGarlic []byte) (*BaseI2NPMessage, error) {
 // per Data clove found. Non-Data cloves (e.g. status/delivery cloves) are
 // skipped. Returns an error if decryption fails or no Data clove is present.
 func ExtractDataPayloadsFromInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) ([][]byte, error) {
+	payloads, _, err := ExtractInboundGarlic(sm, encryptedGarlic)
+	if err == nil && len(payloads) == 0 {
+		err = oops.Errorf("inbound garlic contained no Data cloves")
+	}
+	return payloads, err
+}
+
+// ExtractInboundGarlic decrypts a garlic message for a client and returns the
+// payloads of its Data cloves and the LeaseSets the sender attached.
+func ExtractInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) ([][]byte, []*DatabaseStore, error) {
 	if sm == nil {
-		return nil, oops.Errorf("nil garlic session manager")
+		return nil, nil, oops.Errorf("nil garlic session manager")
 	}
 	if len(encryptedGarlic) == 0 {
-		return nil, oops.Errorf("empty garlic ciphertext")
+		return nil, nil, oops.Errorf("empty garlic ciphertext")
 	}
 
 	ciphertext, err := stripGarlicLengthPrefixIfPresent(encryptedGarlic, 0)
 	if err != nil {
-		return nil, oops.Wrapf(err, "failed to strip garlic length prefix")
+		return nil, nil, oops.Wrapf(err, "failed to strip garlic length prefix")
 	}
 
 	decrypted, _, _, err := sm.DecryptGarlicMessage(ciphertext)
 	if err != nil {
-		return nil, oops.Wrapf(err, "failed to decrypt inbound garlic")
+		return nil, nil, oops.Wrapf(err, "failed to decrypt inbound garlic")
 	}
 
 	// Each decrypted entry is a single spec-compliant clove payload
@@ -601,6 +611,7 @@ func ExtractDataPayloadsFromInboundGarlic(sm *GarlicSessionManager, encryptedGar
 	// type-11 GarlicClove block, so it is parsed with parseECIESGarlicClove —
 	// the same code path used by the production garlic processor.
 	var payloads [][]byte
+	var leaseSets []*DatabaseStore
 	for _, cloveBytes := range decrypted {
 		garlic, err := ParseECIESGarlicClove(cloveBytes)
 		if err != nil {
@@ -611,14 +622,28 @@ func ExtractDataPayloadsFromInboundGarlic(sm *GarlicSessionManager, encryptedGar
 			payload, ok := extractDataClovePayload(garlic.Cloves[i])
 			if ok {
 				payloads = append(payloads, payload)
+			} else if store, ok := extractLeaseSetClove(garlic.Cloves[i]); ok {
+				leaseSets = append(leaseSets, store)
 			}
 		}
 	}
 
-	if len(payloads) == 0 {
-		return nil, oops.Errorf("inbound garlic contained no Data cloves")
+	if len(payloads) == 0 && len(leaseSets) == 0 {
+		return nil, nil, oops.Errorf("inbound garlic contained no Data or LeaseSet cloves")
 	}
-	return payloads, nil
+	return payloads, leaseSets, nil
+}
+
+func extractLeaseSetClove(clove GarlicClove) (*DatabaseStore, bool) {
+	if clove.Message == nil || clove.Message.Type() != I2NPMessageTypeDatabaseStore ||
+		clove.DeliveryInstructions.Flag != garlicDeliveryFlagLocal {
+		return nil, false
+	}
+	store, err := coerceDatabaseStoreMessage(clove.Message)
+	if err != nil || !store.IsLeaseSet2() {
+		return nil, false
+	}
+	return store, true
 }
 
 // ExtractDataClovePayload returns the application payload carried by a Data
