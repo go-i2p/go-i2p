@@ -69,6 +69,11 @@ type TransportMuxer struct {
 	failedPeers    map[[32]byte]peerFailure
 	peerCooldownMu sync.Mutex
 
+	// dialing holds, for every peer being dialed, a channel that is closed when
+	// the attempt ends.
+	dialing   map[[32]byte]chan struct{}
+	dialingMu sync.Mutex
+
 	// peerConnNotifier is told about peers no transport can reach. The outcome
 	// of each dial is reported by the transport that made it.
 	peerConnNotifier PeerConnNotifier
@@ -558,7 +563,15 @@ func (tmux *TransportMuxer) handleSessionFailure(routerInfo router_info.RouterIn
 
 // GetSession returns nil and ErrNoTransportAvailable if we failed to get a session,
 // or nil and ErrConnectionPoolFull if the connection limit has been reached.
+//
+// Only one attempt per peer runs at a time. Others wait for it and then use its
+// session, or find the peer in cooldown.
 func (tmux *TransportMuxer) GetSession(routerInfo router_info.RouterInfo) (s TransportSession, err error) {
+	peerHash, _ := routerInfo.IdentHash()
+	if !tmux.HasSession(peerHash) {
+		defer tmux.beginDial(peerHash)()
+	}
+
 	if err := tmux.beginSessionAttempt(routerInfo); err != nil {
 		return nil, err
 	}
@@ -586,6 +599,33 @@ func (tmux *TransportMuxer) GetSession(routerInfo router_info.RouterInfo) (s Tra
 
 	// No session established — slot will be released by defer.
 	return nil, tmux.handleSessionFailure(routerInfo, compatibleFound, err)
+}
+
+// beginDial waits until no other attempt to reach the peer is running and returns
+// a function that ends this one.
+func (tmux *TransportMuxer) beginDial(peerHash [32]byte) (end func()) {
+	for {
+		tmux.dialingMu.Lock()
+		other, busy := tmux.dialing[peerHash]
+		if !busy {
+			break
+		}
+		tmux.dialingMu.Unlock()
+		<-other
+	}
+	defer tmux.dialingMu.Unlock()
+
+	done := make(chan struct{})
+	if tmux.dialing == nil {
+		tmux.dialing = make(map[[32]byte]chan struct{})
+	}
+	tmux.dialing[peerHash] = done
+	return func() {
+		tmux.dialingMu.Lock()
+		delete(tmux.dialing, peerHash)
+		tmux.dialingMu.Unlock()
+		close(done)
+	}
 }
 
 // Compatible returns true if there is a transport that we mux that is compatible with this RouterInfo.
