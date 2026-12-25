@@ -71,6 +71,14 @@ func (sr *SessionRegistry) MarkAccepted(peerHash data.Hash, original interface{}
 	return sr.sessions.CompareAndSwap(peerHash, original, marker)
 }
 
+// AdoptAccepted replaces the accepted marker of conn with the session that was
+// built on it. It returns false if the entry no longer belongs to conn.
+func (sr *SessionRegistry) AdoptAccepted(peerHash data.Hash, conn, session interface{}) bool {
+	entry, _ := sr.sessions.Load(peerHash)
+	owner, accepted := AcceptedConnValue(entry)
+	return accepted && owner == conn && sr.sessions.CompareAndSwap(peerHash, entry, session)
+}
+
 // PromoteOptions configures promotion behavior. It carries the callbacks that
 // Promote runs once a raw connection wins the promotion race, so the registry
 // stays transport-agnostic. See also [SessionRegistry.Promote].

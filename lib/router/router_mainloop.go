@@ -271,6 +271,9 @@ func (r *Router) handleNewConnection(conn net.Conn) {
 		// from this session cannot evict a replacement session for the peer.
 		r.addSession(peerHash, session)
 		session.AppendCleanupCallback(func() { r.removeSessionIfCurrent(peerHash, session) })
+		if t := r.getNTCP2Transport(); t != nil {
+			t.AdoptAcceptedSession(peerHash, conn, session)
+		}
 		r.startSessionReader(peerHash, session)
 		sessionLog.Debug("Started monitoring new inbound NTCP2 session")
 
