@@ -402,6 +402,40 @@ func newTrackingOnlySession() *SSU2Session {
 	}
 }
 
+// TestSession_DropsDuplicateMessages verifies that a message the peer sent twice
+// is delivered once.
+func TestSession_DropsDuplicateMessages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping loopback test in short mode")
+	}
+	server, client, cancel := makeTestSession(t)
+	defer cancel()
+	defer server.Close()
+	defer client.Close()
+
+	first, second := newTestI2NPMessage([]byte("first")), newTestI2NPMessage([]byte("second"))
+	for _, msg := range []i2np.Message{first, first, second} {
+		require.NoError(t, server.QueueSendI2NP(msg))
+	}
+	for _, want := range []i2np.Message{first, second} {
+		got, err := client.ReadNextI2NP()
+		require.NoError(t, err)
+		assert.Equal(t, want.MessageID(), got.MessageID())
+	}
+}
+
+// TestIsDuplicate_ForgetsOldMessages verifies how long message IDs are remembered.
+func TestIsDuplicate_ForgetsOldMessages(t *testing.T) {
+	s := newTrackingOnlySession()
+	now := time.Now()
+	assert.False(t, s.isDuplicate(1, now))
+	assert.True(t, s.isDuplicate(1, now.Add(recentMessageAge)))
+
+	assert.False(t, s.isDuplicate(2, now.Add(2*recentMessageAge)))
+	assert.False(t, s.isDuplicate(3, now.Add(4*recentMessageAge)))
+	assert.False(t, s.isDuplicate(1, now.Add(4*recentMessageAge)))
+}
+
 // TestAssignPendingPacketNumbers_Deduplicates verifies duplicate packet
 // numbers do not create duplicate reverse mappings.
 func TestAssignPendingPacketNumbers_Deduplicates(t *testing.T) {
