@@ -913,25 +913,37 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 
 	excludeFailed := p.getAndLogFailedPeers()
 
-	var successCount int
+	var succeeded, noReplyTunnel atomic.Bool
+	var wg sync.WaitGroup
 	for i := 0; i < count; i++ {
-		if p.isContextCancelled(i, count) {
-			return successCount > 0
+		if noReplyTunnel.Load() || p.isContextCancelled(i, count) {
+			break
 		}
 
-		tunnelID, req, err := p.buildSiblingTunnel(excludeFailed)
-		if errors.Is(err, ErrNoReplyTunnel) {
-			return true
-		}
-		if err != nil {
-			continue
-		}
+		done := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			tunnelID, req, err := p.buildSiblingTunnel(excludeFailed)
+			if err == nil {
+				succeeded.Store(true)
+				p.logBuildInitiated(i, tunnelID, req)
+			}
+			if errors.Is(err, ErrNoReplyTunnel) {
+				noReplyTunnel.Store(true)
+			}
+		}()
 
-		p.logBuildInitiated(i, tunnelID, req)
-		successCount++
+		// By then the build has registered its hops, so the next one avoids them.
+		select {
+		case <-done:
+		case <-time.After(slowBuildDelay):
+		}
 	}
+	wg.Wait()
 
-	return successCount > 0
+	return succeeded.Load() || noReplyTunnel.Load()
 }
 
 // buildSiblingTunnel builds one tunnel in a pool, avoiding hops already used by

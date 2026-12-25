@@ -109,6 +109,21 @@ func TestPoolRebuild_ReplacesRemovedTunnel(t *testing.T) {
 	})
 }
 
+func TestPoolBuild_SlowDialDoesNotHoldUpOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, started := rebuildTestPool(t, func(_ *Pool, n int) error {
+			if n == 1 {
+				time.Sleep(20 * time.Second)
+			}
+			return nil
+		})
+		defer pool.Stop()
+
+		time.Sleep(10 * time.Second)
+		assert.Equal(t, []time.Duration{0, time.Second}, started())
+	})
+}
+
 func TestPoolRebuild_BacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool, started := rebuildTestPool(t, func(*Pool, int) error { return assert.AnError })
