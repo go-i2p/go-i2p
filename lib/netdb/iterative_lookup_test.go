@@ -410,6 +410,62 @@ func TestQueryBatchParallel(t *testing.T) {
 	}
 }
 
+// TestIterativeLookup_SilentPeer verifies that a peer that never answers does
+// not hold back an answer, or suggestions, from another peer.
+func TestIterativeLookup_SilentPeer(t *testing.T) {
+	for _, suggest := range []bool{false, true} {
+		db := newMockNetworkDatabase()
+		hashes := make([]common.Hash, 4)
+		ris := make([]router_info.RouterInfo, 4)
+		for i, host := range []string{"1.2.3.4", "2.3.4.5", "3.4.5.6", "4.5.6.7"} {
+			ris[i] = *createTestRouterInfoWithOptions(t, map[string]string{"caps": "fR", "host": host, "port": "12345", "transport": "NTCP2"})
+			h, err := ris[i].IdentHash()
+			if err != nil {
+				t.Fatalf("hash: %v", err)
+			}
+			hashes[i] = h
+		}
+		silent, answering, suggested, target := hashes[0], hashes[1], hashes[2], hashes[3]
+		db.StoreRouterInfo(ris[0])
+		db.StoreRouterInfo(ris[1])
+
+		silentAsked := make(chan struct{})
+		transport := &mockLookupTransport{
+			sendFunc: func(ctx context.Context, peerRI router_info.RouterInfo, lookup *i2np.DatabaseLookup) ([]byte, int, error) {
+				peer, err := peerRI.IdentHash()
+				if err != nil {
+					return nil, 0, err
+				}
+				if peer == answering {
+					<-silentAsked
+				}
+				switch {
+				case peer == silent:
+					close(silentAsked)
+					<-ctx.Done()
+					return nil, 0, ctx.Err()
+				case peer == answering && lookup.Key == target && suggest:
+					payload, err := i2np.NewDatabaseSearchReply(target, answering, []common.Hash{suggested}).MarshalPayload()
+					return payload, i2np.I2NPMessageTypeDatabaseSearchReply, err
+				case lookup.Key == suggested:
+					return marshalRouterInfoStore(t, suggested, ris[2]), i2np.I2NPMessageTypeDatabaseStore, nil
+				default:
+					return marshalRouterInfoStore(t, target, ris[3]), i2np.I2NPMessageTypeDatabaseStore, nil
+				}
+			},
+		}
+
+		resolver := NewKademliaResolverWithTransport(db, nil, transport, common.Hash{1})
+		ri, err := resolver.Lookup(target, 3*time.Second)
+		if err != nil {
+			t.Fatalf("suggest=%v: lookup failed: %v", suggest, err)
+		}
+		if got, _ := ri.IdentHash(); got != target {
+			t.Fatalf("suggest=%v: got %x want %x", suggest, got[:8], target[:8])
+		}
+	}
+}
+
 // TestProcessDatabaseSearchReplyResponse_ReturnsSuggestions verifies that
 // processDatabaseSearchReplyResponse returns a SearchReplyError with suggestions.
 func TestProcessDatabaseSearchReplyResponse_ReturnsSuggestions(t *testing.T) {

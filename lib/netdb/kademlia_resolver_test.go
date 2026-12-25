@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func (m *mockLookupTransport) SendDatabaseLookup(ctx context.Context, peerRI rou
 
 // mockNetworkDatabase implements NetworkDatabase interface for testing
 type mockNetworkDatabase struct {
+	mu          sync.Mutex
 	routerInfos map[common.Hash]router_info.RouterInfo
 	storedRIs   []router_info.RouterInfo
 }
@@ -43,6 +45,8 @@ func newMockNetworkDatabase() *mockNetworkDatabase {
 }
 
 func (m *mockNetworkDatabase) GetRouterInfo(hash common.Hash) chan router_info.RouterInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	ch := make(chan router_info.RouterInfo, 1)
 	if ri, ok := m.routerInfos[hash]; ok {
 		ch <- ri
@@ -52,6 +56,8 @@ func (m *mockNetworkDatabase) GetRouterInfo(hash common.Hash) chan router_info.R
 }
 
 func (m *mockNetworkDatabase) GetAllRouterInfos() []router_info.RouterInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	result := make([]router_info.RouterInfo, 0, len(m.routerInfos))
 	for _, ri := range m.routerInfos {
 		result = append(result, ri)
@@ -60,6 +66,8 @@ func (m *mockNetworkDatabase) GetAllRouterInfos() []router_info.RouterInfo {
 }
 
 func (m *mockNetworkDatabase) StoreRouterInfo(ri router_info.RouterInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.storedRIs = append(m.storedRIs, ri)
 	if hash, err := ri.IdentHash(); err == nil {
 		m.routerInfos[hash] = ri
@@ -71,6 +79,8 @@ func (m *mockNetworkDatabase) Reseed(b bootstrap.Bootstrap, minRouters int) erro
 }
 
 func (m *mockNetworkDatabase) Size() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return len(m.routerInfos)
 }
 
@@ -83,6 +93,8 @@ func (m *mockNetworkDatabase) Ensure() error {
 }
 
 func (m *mockNetworkDatabase) SelectFloodfillRouters(targetHash common.Hash, count int) ([]router_info.RouterInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var floodfills []router_info.RouterInfo
 	for _, ri := range m.routerInfos {
 		if IsFloodfillRouter(ri) {
