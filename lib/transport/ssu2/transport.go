@@ -1487,7 +1487,7 @@ func (t *SSU2Transport) createOutboundSession(routerInfo router_info.RouterInfo,
 		t.logger.WithFields(map[string]interface{}{
 			"router_hash": logutil.HashPrefix(routerHash),
 			"error":       err.Error(),
-		}).Warn("SSU2 outbound dial failed")
+		}).Info("SSU2 outbound dial failed")
 		return nil, WrapSSU2Error(err, "dialing SSU2 connection")
 	}
 

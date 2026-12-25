@@ -128,7 +128,7 @@ func (s *SSU2Session) buildMergedCallbacks(extra *BlockCallbackConfig) ssu2noise
 				return
 			}
 			recordSSU2PeerTermination()
-			s.Logger().WithField("termination_reason", reason).Warn("SSU2 session terminated by peer")
+			s.Logger().WithField("termination_reason", reason).Info("SSU2 session terminated by peer")
 			s.Cancel()
 		},
 		OnDateTime: func(timestamp uint32) error {
