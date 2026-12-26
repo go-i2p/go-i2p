@@ -252,12 +252,13 @@ const (
 	// depth.
 	defaultMessageQueueSize = 100
 
-	// defaultMessageRateLimit is the sustained messages-per-second allowed per
-	// session.
-	defaultMessageRateLimit = 100
+	// defaultMessageRateLimit is how many messages per second a session may
+	// receive from the network. Messages over a limit are lost and slow the
+	// client's streams down, so there is none unless the config sets one.
+	defaultMessageRateLimit = 0
 
-	// defaultMessageRateBurst is how many messages a session may send
-	// instantaneously before the sustained rate applies.
+	// defaultMessageRateBurst is how many messages a session may receive at
+	// once before a limit applies.
 	defaultMessageRateBurst = 200
 
 	// defaultLeaseSetExpirationSeconds is the LeaseSet lifetime the router
