@@ -53,6 +53,27 @@ func TestStartNATDetection_PublicIPDoesNotWaitForPublish(t *testing.T) {
 	close(release)
 }
 
+// TestStartNATDetection_RenewsPublicAddress verifies that a public address that is
+// already known does not expire between two checks.
+func TestStartNATDetection_RenewsPublicAddress(t *testing.T) {
+	tr, cleanup := makeTestTransportWithListener(t)
+	defer cleanup()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer conn.Close()
+	cfg, err := ssu2noise.NewSSU2Config(data.Hash{1}, false)
+	require.NoError(t, err)
+	tr.listener, err = ssu2noise.NewSSU2Listener(publicAddrConn{conn}, cfg.WithStaticKey(make([]byte, 32)))
+	require.NoError(t, err)
+
+	tr.StartNATDetection(nil, nil)
+	tr.natStateCache.updated = time.Now().Add(-natResultTTL + time.Minute)
+	tr.StartNATDetection(nil, nil)
+
+	assert.Equal(t, "8.8.8.8:9000", tr.GetCachedExternalAddr())
+	assert.Less(t, time.Since(tr.natStateCache.updated), time.Minute)
+}
+
 // TestSeedDirectReachability_PrivateBind verifies that a transport bound to a
 // non-public (loopback / RFC1918) address does NOT seed a DIRECT classification
 // and does not produce a locally-derived external address. The test listener

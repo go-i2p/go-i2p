@@ -5,6 +5,7 @@ package ssu2
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -148,6 +149,59 @@ func TestCollectIntroducers_KeepsDistinctRelayTagsForSameRouterHash(t *testing.T
 	require.Len(t, intros, 2)
 	assert.Equal(t, uint32(1111), intros[0].RelayTag)
 	assert.Equal(t, uint32(2222), intros[1].RelayTag)
+}
+
+// TestDialViaIntroducer_FetchesUnknownIntroducers verifies that the network is
+// asked for introducers only if we know none of them.
+func TestDialViaIntroducer_FetchesUnknownIntroducers(t *testing.T) {
+	first, second := data.Hash{1}, data.Hash{2}
+	addrCfg := testutil.RouterAddressConfig{
+		Cost:       3,
+		Expiration: time.Now().Add(24 * time.Hour),
+		Transport:  "SSU2",
+		Options: map[string]string{
+			router_address.INTRODUCER_HASH_PREFIX + "0": i2pbase64.EncodeToString(first[:]),
+			router_address.INTRODUCER_TAG_PREFIX + "0":  "1111",
+			router_address.INTRODUCER_HASH_PREFIX + "1": i2pbase64.EncodeToString(second[:]),
+			router_address.INTRODUCER_TAG_PREFIX + "1":  "2222",
+		},
+	}
+	charlie := testutil.CreateSignedTestRouterInfo(t, nil, &addrCfg)
+
+	for _, tc := range []struct {
+		name    string
+		known   []data.Hash
+		fetched []data.Hash
+	}{
+		{"none known", nil, []data.Hash{first, second}},
+		{"one known", []data.Hash{second}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var fetched []data.Hash
+			tr := testTransportForIntroducerDialAccounting()
+			tr.ctx = t.Context()
+			tr.config.Store(&Config{
+				ListenerAddress: ":0",
+				RouterLookupFunc: func(hash data.Hash) (router_info.RouterInfo, error) {
+					if slices.Contains(tc.known, hash) {
+						return *testutil.CreateSignedTestRouterInfo(t, nil, nil), nil
+					}
+					return router_info.RouterInfo{}, errors.New("not found")
+				},
+				RouterFetchFunc: func(hash data.Hash) (router_info.RouterInfo, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					fetched = append(fetched, hash)
+					return router_info.RouterInfo{}, errors.New("not found")
+				},
+			})
+
+			_, err := tr.dialViaIntroducer(*charlie, data.Hash{3})
+			require.Error(t, err)
+			assert.ElementsMatch(t, tc.fetched, fetched)
+		})
+	}
 }
 
 var _ transport.PeerConnNotifier = (*testPeerConnNotifier)(nil)

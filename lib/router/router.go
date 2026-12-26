@@ -139,6 +139,10 @@ type Router struct {
 	// leaseSetResolver finds LeaseSets missing from the local NetDB.
 	leaseSetResolver *netdb.KademliaResolver
 
+	// routerResolver finds introducers missing from the local NetDB. The SSU2
+	// transport may ask before it is set.
+	routerResolver atomic.Pointer[netdb.KademliaResolver]
+
 	// searchReplyPrefetcher consumes DatabaseSearchReply suggestions and
 	// asynchronously resolves suggested peers into local RouterInfos.
 	searchReplyPrefetcher *netdb.SearchReplyPrefetcher

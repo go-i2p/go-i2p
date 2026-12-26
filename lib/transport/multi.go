@@ -341,7 +341,7 @@ func (tmux *TransportMuxer) tryGetSessionFromTransport(t Transport, routerInfo r
 			"elapsed_ms":      elapsedMs,
 			"impact":          "cannot communicate with this peer via this transport",
 			"addresses":       len(routerInfo.RouterAddresses()),
-		}).Warn("transport session failed, trying next transport")
+		}).Debug("transport session failed, trying next transport")
 		return nil, err
 	}
 
@@ -401,8 +401,8 @@ func (tmux *TransportMuxer) logAllTransportsFailed(routerInfo router_info.Router
 		"address_types":  addressTypes,
 		"cooldown":       cooldown.String(),
 		"impact":         "peer unreachable via all compatible transports",
-		"diagnosis":      "all compatible transport handshakes or dials failed; check individual transport warnings above",
-	}).Warn("failed to get session - all compatible transports failed")
+		"diagnosis":      "all compatible transport handshakes or dials failed; set the log level to debug for each attempt",
+	}).Info("failed to get session - all compatible transports failed")
 }
 
 // isPeerCoolingDown returns true if we recently failed to reach this peer and

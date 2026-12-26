@@ -31,6 +31,10 @@ const maxRetransmitBackoff = 60 * time.Second
 // clock observations (e.g. when lastSendNano is stale).
 const maxRTTSample = 30 * time.Second
 
+// recentMessageAge is how long received message IDs are remembered, at least.
+// Java I2P remembers them for 10 seconds.
+const recentMessageAge = 30 * time.Second
+
 // pendingI2NP tracks an I2NP message that has been written to the conn but
 // has not yet been confirmed delivered (used for session-level retransmission).
 type pendingI2NP struct {
@@ -69,6 +73,11 @@ type SSU2Session struct {
 	// peerTestLimiter enforces a per-session cap on PeerTest (Bob-role) relays.
 	// Burst of 3 with a sustained rate of 1/s (I2P spec allows infrequent tests).
 	peerTestLimiter *rate.Limiter
+
+	// recentMessages and olderMessages hold the IDs of messages received lately.
+	// Only the receive worker uses them.
+	recentMessages, olderMessages map[int]struct{}
+	recentSince                   time.Time
 
 	// peerTerminated is set once the peer has ended the session.
 	peerTerminated atomic.Bool
@@ -128,7 +137,7 @@ func (s *SSU2Session) buildMergedCallbacks(extra *BlockCallbackConfig) ssu2noise
 				return
 			}
 			recordSSU2PeerTermination()
-			s.Logger().WithField("termination_reason", reason).Warn("SSU2 session terminated by peer")
+			s.Logger().WithField("termination_reason", reason).Info("SSU2 session terminated by peer")
 			s.Cancel()
 		},
 		OnDateTime: func(timestamp uint32) error {
@@ -901,10 +910,27 @@ func (s *SSU2Session) dispatchReceived(frame []byte) error {
 		s.Logger().WithError(err).Debug("Failed to parse I2NP message")
 		return nil // non-fatal: skip malformed frame
 	}
+	if s.isDuplicate(msg.MessageID(), time.Now()) {
+		s.Logger().WithField("message_id", msg.MessageID()).Debug("Dropping duplicate I2NP message")
+		return nil
+	}
 	if err := s.checkInboundRateLimit(msg); err != nil {
 		return err
 	}
 	return s.deliverMessage(msg)
+}
+
+// isDuplicate reports whether a message was received before, and remembers it. The
+// peer sends a message again, in a new packet, when our ACK got lost.
+func (s *SSU2Session) isDuplicate(messageID int, now time.Time) bool {
+	if now.Sub(s.recentSince) > recentMessageAge {
+		s.olderMessages, s.recentMessages = s.recentMessages, make(map[int]struct{})
+		s.recentSince = now
+	}
+	_, recent := s.recentMessages[messageID]
+	_, older := s.olderMessages[messageID]
+	s.recentMessages[messageID] = struct{}{}
+	return recent || older
 }
 
 func (s *SSU2Session) checkInboundRateLimit(msg i2np.Message) error {

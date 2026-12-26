@@ -983,7 +983,7 @@ func (t *NTCP2Transport) inboundHandshakeWorker(conn net.Conn) {
 		// Handshake failed. No slot was reserved, so just return.
 		// performInboundHandshake already closes conn; no unreserve needed.
 		t.logger.WithField("remote_addr", remoteAddr).WithError(err).
-			Warn("[DIAG] Handshake worker exiting after performInboundHandshake error")
+			Debug("[DIAG] Handshake worker exiting after performInboundHandshake error")
 		return
 	}
 
@@ -1367,7 +1367,7 @@ func (t *NTCP2Transport) verifyPeerRouterInfoTimestamp(peerRI router_info.Router
 		t.logger.WithFields(map[string]interface{}{
 			"remote_addr": conn.RemoteAddr().String(),
 			"age_seconds": int64(age.Seconds()),
-		}).Warn("Inbound NTCP2: msg3 RouterInfo is too old; aborting handshake")
+		}).Info("Inbound NTCP2: msg3 RouterInfo is too old; aborting handshake")
 		return oops.Errorf("inbound NTCP2: msg3 RouterInfo is too old: published %s ago (max %s)",
 			age.Round(time.Second), msg3RouterInfoMaxAge)
 	}
@@ -2412,12 +2412,12 @@ func (t *NTCP2Transport) logHandshakeFailure(tcpAddrString string, peerHashBytes
 
 	// Handshake rejections (EOF / connection reset during Noise handshake) are
 	// expected when a new router joins the network — remote peers may not
-	// recognise our identity and close immediately. Log at Warn, not Error.
+	// recognise our identity and close immediately.
 	isExpectedRejection := errorType == "handshake_rejected_eof" || errorType == "connection_reset"
 	if isExpectedRejection {
-		t.logger.WithFields(fields).Warn("NTCP2 handshake rejected by peer")
+		t.logger.WithFields(fields).Info("NTCP2 handshake rejected by peer")
 	} else {
-		t.logger.WithFields(fields).Warn("Failed to dial NTCP2 connection")
+		t.logger.WithFields(fields).Info("Failed to dial NTCP2 connection")
 	}
 
 	if isTCPFailure {

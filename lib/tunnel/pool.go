@@ -364,9 +364,11 @@ type Pool struct {
 	peerSelector         PeerSelector
 	tunnelBuilder        BuilderInterface
 	config               PoolConfig
-	clientSessionID      uint16    // Session ID for I2CP client pools; 0 for exploratory pools
-	lastBuildTime        time.Time // Track last build attempt for backoff
-	buildFailures        int       // Consecutive build failures
+	clientSessionID      uint16        // Session ID for I2CP client pools; 0 for exploratory pools
+	lastBuildTime        time.Time     // Track last build attempt for backoff
+	buildFailures        int           // Consecutive build failures
+	activeBatches        atomic.Int32  // Build batches still sending their requests
+	rebuild              chan struct{} // Wakes the maintenance loop to replace a failed build or removed tunnel
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	maintWg              sync.WaitGroup                       // Track maintenance goroutine
@@ -449,7 +451,8 @@ func NewTunnelPoolWithConfig(selector PeerSelector, config PoolConfig) *Pool {
 		tunnels:            make(map[TunnelID]*TunnelState),
 		peerSelector:       selector,
 		config:             config,
-		lastBuildTime:      time.Time{},                     // Zero time
+		lastBuildTime:      time.Time{}, // Zero time
+		rebuild:            make(chan struct{}, 1),
 		failedPeers:        make(map[common.Hash]time.Time), // FIX #5: Track failed connection attempts
 		failedPeerCooldown: make(map[common.Hash]time.Duration),
 		softRejectStreaks:  make(map[common.Hash]softRejectStreak), // L-02: per-peer soft-rejection backoff streaks
@@ -710,7 +713,7 @@ func (p *Pool) InvalidateActiveCache() {
 
 // RemoveTunnel removes a tunnel from the pool.
 // This is called when a tunnel has failed or been explicitly closed, so the
-// pool can replace it during its next maintenance cycle.
+// pool can replace it.
 func (p *Pool) RemoveTunnel(id TunnelID) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -721,6 +724,10 @@ func (p *Pool) RemoveTunnel(id TunnelID) {
 	if existed {
 		ts := tunnel.GetState()
 		tsStr = fmt.Sprintf("%v", ts)
+		// A build that could not be sent is retried by the caller.
+		if ts != TunnelBuilding {
+			p.requestRebuild()
+		}
 	} else {
 		tsStr = "unknown"
 	}
@@ -897,7 +904,8 @@ func (p *Pool) CleanupExpiredTunnels(maxAge time.Duration) {
 
 // attemptBuildTunnelsAsync builds tunnels asynchronously and updates failure count
 
-// attemptBuildTunnels attempts to build the specified number of tunnels
+// attemptBuildTunnels attempts to build the specified number of tunnels. It
+// returns false if the pool should back off before it tries again.
 func (p *Pool) attemptBuildTunnels(count int) bool {
 	if !p.validateTunnelBuilder() {
 		return false
@@ -905,22 +913,37 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 
 	excludeFailed := p.getAndLogFailedPeers()
 
-	var successCount int
+	var succeeded, noReplyTunnel atomic.Bool
+	var wg sync.WaitGroup
 	for i := 0; i < count; i++ {
-		if p.isContextCancelled(i, count) {
-			return successCount > 0
+		if noReplyTunnel.Load() || p.isContextCancelled(i, count) {
+			break
 		}
 
-		tunnelID, req, err := p.buildSiblingTunnel(excludeFailed)
-		if err != nil {
-			continue
-		}
+		done := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			tunnelID, req, err := p.buildSiblingTunnel(excludeFailed)
+			if err == nil {
+				succeeded.Store(true)
+				p.logBuildInitiated(i, tunnelID, req)
+			}
+			if errors.Is(err, ErrNoReplyTunnel) {
+				noReplyTunnel.Store(true)
+			}
+		}()
 
-		p.logBuildInitiated(i, tunnelID, req)
-		successCount++
+		// By then the build has registered its hops, so the next one avoids them.
+		select {
+		case <-done:
+		case <-time.After(slowBuildDelay):
+		}
 	}
+	wg.Wait()
 
-	return successCount > 0
+	return succeeded.Load() || noReplyTunnel.Load()
 }
 
 // buildSiblingTunnel builds one tunnel in a pool, avoiding hops already used by
@@ -1154,6 +1177,9 @@ func (p *Pool) executeBuildWithRetry(req *BuildTunnelRequest) (TunnelID, error) 
 
 		p.recordBuildAttempt()
 		result, err := builder.BuildTunnel(*req)
+		if errors.Is(err, ErrNoReplyTunnel) {
+			return 0, err
+		}
 		if err != nil {
 			lastErr = err
 			if IsGatewayUnreachable(err) {

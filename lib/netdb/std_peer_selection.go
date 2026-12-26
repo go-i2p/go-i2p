@@ -564,6 +564,46 @@ func routerFamilyName(ri router_info.RouterInfo) string {
 // SelectPeers selects a random subset of peers for tunnel building
 // Filters out unreachable routers and excludes specified hashes
 func (db *StdNetDB) SelectPeers(count int, exclude []common.Hash) ([]router_info.RouterInfo, error) {
+	return db.selectPeers(count, exclude, db.selectPreferringConnected)
+}
+
+// SelectClientPeers selects peers for a client tunnel. It prefers those that
+// recently accepted our tunnels, and otherwise works like [StdNetDB.SelectPeers].
+func (db *StdNetDB) SelectClientPeers(count int, exclude []common.Hash) ([]router_info.RouterInfo, error) {
+	return db.selectPeers(count, exclude, db.selectPreferringProven)
+}
+
+// RecordTunnelBuild records whether a peer accepted a tunnel.
+func (db *StdNetDB) RecordTunnelBuild(hash common.Hash, accepted bool) {
+	if db.PeerTracker != nil {
+		db.PeerTracker.RecordTunnelBuild(hash, accepted)
+	}
+}
+
+func (db *StdNetDB) selectPreferringProven(available []router_info.RouterInfo, count int) []router_info.RouterInfo {
+	if db.PeerTracker == nil {
+		return db.selectPreferringConnected(available, count)
+	}
+	proven := db.PeerTracker.ProvenPeers(hashesOf(available))
+	selected := db.selectRandomPeers(partitionByHashes(available, proven, nil), count)
+	if len(selected) >= count {
+		return selected
+	}
+	others := excludeByHash(available, hashesOfSelected(selected))
+	return append(selected, db.selectPreferringConnected(others, count-len(selected))...)
+}
+
+func hashesOf(peers []router_info.RouterInfo) []common.Hash {
+	hashes := make([]common.Hash, 0, len(peers))
+	for _, ri := range peers {
+		if hash, err := ri.IdentHash(); err == nil {
+			hashes = append(hashes, hash)
+		}
+	}
+	return hashes
+}
+
+func (db *StdNetDB) selectPeers(count int, exclude []common.Hash, pick func([]router_info.RouterInfo, int) []router_info.RouterInfo) ([]router_info.RouterInfo, error) {
 	log.WithFields(logger.Fields{
 		"count":   count,
 		"exclude": len(exclude),
@@ -603,7 +643,7 @@ func (db *StdNetDB) SelectPeers(count int, exclude []common.Hash) ([]router_info
 		return available, nil
 	}
 
-	selected := db.selectPreferringConnected(available, count)
+	selected := pick(available, count)
 	log.WithFields(logger.Fields{
 		"at":             "StdNetDB.SelectPeers",
 		"reason":         "selection_complete",

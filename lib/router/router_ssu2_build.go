@@ -96,6 +96,8 @@ func createSSU2TransportInstance(r *Router, ri *router_info.RouterInfo, addr str
 		return ri, nil
 	}
 
+	ssu2Config.RouterFetchFunc = r.lookupRouterFromNetwork
+
 	ssu2Config.RouterStoreFunc = func(data []byte) error {
 		// Parse RouterInfo from SSU2 block payload (raw RouterInfo bytes).
 		ri, _, err := router_info.ReadRouterInfo(data)

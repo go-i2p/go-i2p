@@ -155,23 +155,24 @@ func (ec *entryCache) checkAdmissionLimits(key common.Hash, source *common.Hash,
 	return ec.admission.AllowIntroduction(source, key, current)
 }
 
+// soonestExpiring returns the key with the earliest expiration time, even if that is
+// in the future. The time is zero if no entry has one.
+func (ec *entryCache) soonestExpiring() (soonestKey common.Hash, soonestTime time.Time) {
+	ec.mu.RLock()
+	defer ec.mu.RUnlock()
+	for key, expiry := range ec.expiry {
+		if soonestTime.IsZero() || expiry.Before(soonestTime) {
+			soonestKey, soonestTime = key, expiry
+		}
+	}
+	return soonestKey, soonestTime
+}
+
 // evictSoonestExpiring removes the entry with the earliest expiration time.
 // Evicts even non-expired entries to enforce capacity limits.
 // Returns the evicted key if successful, or zero key if nothing was evicted.
 func (ec *entryCache) evictSoonestExpiring() common.Hash {
-	// Take read lock to scan the expiry map safely
-	ec.mu.RLock()
-	var soonestKey common.Hash
-	var soonestTime time.Time
-
-	// Find the earliest expiration (even if in the future)
-	for key, expiry := range ec.expiry {
-		if soonestTime.IsZero() || expiry.Before(soonestTime) {
-			soonestKey = key
-			soonestTime = expiry
-		}
-	}
-	ec.mu.RUnlock()
+	soonestKey, soonestTime := ec.soonestExpiring()
 
 	// If nothing found with an expiry time, can't evict
 	if soonestTime.IsZero() {

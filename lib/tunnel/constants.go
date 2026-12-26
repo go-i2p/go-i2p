@@ -283,6 +283,14 @@ const (
 	// defaultPoolMaxBuildRetries caps how many times one build is retried.
 	defaultPoolMaxBuildRetries = 3
 
+	// slowBuildDelay is how long a build may take to reach its first hop before
+	// the next one is started alongside it.
+	slowBuildDelay = time.Second
+
+	// buildReplyWait is how long a build may go unanswered before the pool starts
+	// another one. A later reply is still used. Java I2P also waits 5 seconds.
+	buildReplyWait = 5 * time.Second
+
 	// maxBuildBackoff caps how long exponential backoff may grow the retry delay,
 	// so a persistently failing pool still retries rather than stalling.
 	maxBuildBackoff = 5 * time.Minute
