@@ -298,6 +298,9 @@ func (s *Server) checkMonitoringEvent(session *Session, conn net.Conn, sessionID
 		}).Debug("context_cancelled_stopping_tunnel_monitoring")
 		return true
 
+	case <-session.stopCh:
+		return true
+
 	case <-timeout:
 		s.recordTunnelWaitTimeout(session, sessionID)
 		return true

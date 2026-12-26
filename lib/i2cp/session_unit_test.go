@@ -2,6 +2,7 @@ package i2cp
 
 import (
 	"bytes"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -710,6 +711,56 @@ func TestStopTunnelPools(t *testing.T) {
 	if session.outboundPool != nil {
 		t.Error("outboundPool should be nil after StopTunnelPools")
 	}
+}
+
+// slowTunnelBuilder is a builder whose builds don't finish until released.
+type slowTunnelBuilder struct{ started, release chan struct{} }
+
+func (b *slowTunnelBuilder) BuildTunnel(tunnel.BuildTunnelRequest) (*tunnel.BuildTunnelResult, error) {
+	b.started <- struct{}{}
+	<-b.release
+	return nil, errors.New("too slow")
+}
+
+// TestStopTunnelPools_DuringBuild verifies that the session isn't blocked while
+// its pools wait for a build in progress, and that both pools stop at once.
+func TestStopTunnelPools_DuringBuild(t *testing.T) {
+	session := newBaseTestSession()
+	builder := &slowTunnelBuilder{started: make(chan struct{}, 100), release: make(chan struct{})}
+	newPool := func(inbound bool) *tunnel.Pool {
+		pool := tunnel.NewTunnelPoolWithConfig(&mockPeerSelector{}, tunnel.PoolConfig{
+			MinTunnels: 1, MaxTunnels: 1, HopCount: 1, TunnelLifetime: time.Minute, IsInbound: inbound,
+		})
+		pool.SetTunnelBuilder(builder)
+		if err := pool.StartMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+		return pool
+	}
+	session.SetInboundPool(newPool(true))
+	session.SetOutboundPool(newPool(false))
+	<-builder.started
+	<-builder.started
+
+	stopped := make(chan struct{})
+	go func() {
+		session.StopTunnelPools()
+		close(stopped)
+	}()
+	free := make(chan struct{})
+	go func() {
+		for session.InboundPool() != nil || session.OutboundPool() != nil {
+			time.Sleep(time.Millisecond)
+		}
+		close(free)
+	}()
+	select {
+	case <-free:
+	case <-time.After(5 * time.Second):
+		t.Error("session is blocked by a tunnel build")
+	}
+	close(builder.release)
+	<-stopped
 }
 
 func TestStopTunnelPools_NilPools(t *testing.T) {
