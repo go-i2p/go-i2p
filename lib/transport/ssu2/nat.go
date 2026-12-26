@@ -1951,9 +1951,8 @@ func (t *SSU2Transport) StartNATDetection(candidates []router_info.RouterInfo, r
 // This is the public-IP short-circuit: a host with a public, routable address
 // is deterministically classified "direct" without waiting for — or depending
 // on — SSU2 PeerTest, which can silently fail when too few SSU2 peers are
-// available or when probes are dropped. It is idempotent: it only writes when a
-// public address is detected and the cache does not already hold the identical
-// direct classification.
+// available or when probes are dropped. An identical classification in the cache
+// is renewed.
 // Returns true when the host is directly reachable via a public address.
 func (t *SSU2Transport) seedDirectReachability() bool {
 	if t.natStateCache == nil {
@@ -1965,13 +1964,17 @@ func (t *SSU2Transport) seedDirectReachability() bool {
 	}
 	ext := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 
-	// Don't rewrite an identical existing direct classification.
-	if cur, valid := t.natStateCache.get(); valid && ssu2noise.HasPublicIP(cur) &&
-		t.natStateCache.getExternal() == ext {
+	cur, valid := t.natStateCache.get()
+	known := valid && ssu2noise.HasPublicIP(cur) && t.natStateCache.getExternal() == ext
+	if !known {
+		cur = ssu2noise.NATNone
+	}
+	// Also when it is known, or it would expire before the next check.
+	t.natStateCache.set(cur, ext)
+	t.saveNATState()
+	if known {
 		return true
 	}
-	t.natStateCache.set(ssu2noise.NATNone, ext)
-	t.saveNATState()
 	t.logger.WithField("external", ext).Info("NAT detection: public IP bound locally; classified DIRECT (short-circuit)")
 	return true
 }
