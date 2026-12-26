@@ -716,15 +716,15 @@ func TestMaintenanceLoop(t *testing.T) {
 func TestPoolReachesActiveTunnelWithinDeadline(t *testing.T) {
 	selector := &MockPeerSelector{}
 	config := PoolConfig{
-		MinTunnels:        4,
-		MaxTunnels:        8,
-		TunnelLifetime:    11 * time.Minute,
-		RebuildThreshold:  1 * time.Minute,
-		BuildRetryDelay:   10 * time.Millisecond,
-		MaxBuildRetries:   3,
-		HopCount:          3,
+		MinTunnels:          4,
+		MaxTunnels:          8,
+		TunnelLifetime:      11 * time.Minute,
+		RebuildThreshold:    1 * time.Minute,
+		BuildRetryDelay:     10 * time.Millisecond,
+		MaxBuildRetries:     3,
+		HopCount:            3,
 		MaintenanceInterval: 50 * time.Millisecond,
-		IsInbound:         false,
+		IsInbound:           false,
 	}
 	pool := NewTunnelPoolWithConfig(selector, config)
 	defer pool.Stop()
