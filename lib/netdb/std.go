@@ -1224,7 +1224,7 @@ func (db *StdNetDB) storeRouterInfoFromMessageInternal(key common.Hash, data []b
 		return err
 	}
 
-	if err := db.admitRouterInfoIntroduction(key, source); err != nil {
+	if err := db.admitRouterInfoIntroduction(key, ri, source); err != nil {
 		db.routerInfoStoreStats.rejectedAdmissionCount.Add(1)
 		return err
 	}
@@ -1365,18 +1365,36 @@ func verifyRouterInfoNetwork(ri router_info.RouterInfo) error {
 	return tmp.verifyRouterInfoNetwork(ri)
 }
 
-func (db *StdNetDB) admitRouterInfoIntroduction(key common.Hash, source *common.Hash) error {
+func (db *StdNetDB) admitRouterInfoIntroduction(key common.Hash, ri router_info.RouterInfo, source *common.Hash) error {
 	exists, current, max := db.getRouterInfoCacheState(key)
 
 	if exists {
 		return nil
 	}
 
-	if err := db.checkCapacity(current, max); err != nil {
+	if err := db.checkAdmissionLimits(key, source, current); err != nil {
 		return err
 	}
 
-	return db.checkAdmissionLimits(key, source, current)
+	if max > 0 && current >= max && !db.evictOlderRouterInfo(ri) {
+		return oops.Errorf("RouterInfo capacity reached (%d)", max)
+	}
+	return nil
+}
+
+// evictOlderRouterInfo makes room for ri by removing the RouterInfo published
+// longest ago. It returns false if none was published before ri.
+func (db *StdNetDB) evictOlderRouterInfo(ri router_info.RouterInfo) bool {
+	published := ri.Published()
+	if published == nil {
+		return false
+	}
+	oldest, expiry := db.riCache.soonestExpiring()
+	if expiry.IsZero() || !expiry.Before(published.Time().Add(RouterInfoMaxAge)) {
+		return false
+	}
+	db.removeExpiredRouterInfo(oldest)
+	return true
 }
 
 // getRouterInfoCacheState returns the cache state for admission checks.
@@ -1385,14 +1403,6 @@ func (db *StdNetDB) getRouterInfoCacheState(key common.Hash) (exists bool, curre
 	max = db.riCache.getCapacity()
 	_, exists = db.riCache.get(key)
 	return exists, current, max
-}
-
-// checkCapacity checks if the RouterInfo cache has reached capacity.
-func (db *StdNetDB) checkCapacity(current, max int) error {
-	if max > 0 && current >= max {
-		return oops.Errorf("RouterInfo capacity reached (%d)", max)
-	}
-	return nil
 }
 
 // checkAdmissionLimits checks admission rate limits for the RouterInfo introduction.
@@ -1713,6 +1723,7 @@ func (db *StdNetDB) storeRouterInfo(hash common.Hash, ri *router_info.RouterInfo
 	db.riCache.put(hash, Entry{
 		RouterInfo: ri,
 	})
+	db.trackRouterInfoPublishedDate(hash, *ri)
 }
 
 // leaseSetLoadCounts tracks the running totals during LeaseSet loading.
