@@ -93,7 +93,7 @@ func (tm *TunnelManager) handleOutboundReplyTunnel(req *tunnel.BuildTunnelReques
 
 	inbound := tm.inboundPool.SelectTunnel()
 	if inbound == nil {
-		return oops.Errorf("outbound build requires active inbound tunnel for reply routing")
+		return tunnel.ErrNoReplyTunnel
 	}
 
 	req.ReplyTunnelID = inbound.ID
