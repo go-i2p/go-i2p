@@ -525,3 +525,26 @@ func TestCreateBuildRequest_IBGWOBEPFlags(t *testing.T) {
 		}
 	})
 }
+
+type clientPeerSelector struct{ MockPeerSelector }
+
+func (s *clientPeerSelector) SelectClientPeers(int, []common.Hash) ([]router_info.RouterInfo, error) {
+	return make([]router_info.RouterInfo, 3), nil
+}
+
+// TestSelectTunnelPeers_ClientTunnels verifies that only client tunnels use the
+// selector's peers for client tunnels.
+func TestSelectTunnelPeers_ClientTunnels(t *testing.T) {
+	tb, err := NewTunnelBuilder(&clientPeerSelector{})
+	if err != nil {
+		t.Fatalf("NewTunnelBuilder failed: %v", err)
+	}
+
+	peers, err := tb.selectTunnelPeers(BuildTunnelRequest{HopCount: 3, IsClientTunnel: true})
+	if err != nil || len(peers) != 3 {
+		t.Errorf("client tunnel: got %d peers, error %v", len(peers), err)
+	}
+	if _, err = tb.selectTunnelPeers(BuildTunnelRequest{HopCount: 3}); err == nil {
+		t.Error("exploratory tunnel must not use the peers for client tunnels")
+	}
+}

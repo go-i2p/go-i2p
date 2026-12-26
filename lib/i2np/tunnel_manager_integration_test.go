@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -173,4 +174,41 @@ func TestNewTunnelManager_WiresExploratoryReplyTunnelProvider(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, builder.called)
 	assert.Equal(t, replyTunnelID, builder.lastReq.ReplyTunnelID)
+}
+
+type hopRecorder struct {
+	SimpleMockPeerSelector
+	accepted map[common.Hash]bool
+}
+
+func (r *hopRecorder) RecordTunnelBuild(hash common.Hash, accepted bool) {
+	r.accepted[hash] = accepted
+}
+
+// TestTunnelManager_RecordsHopResults verifies that the peer selector learns which
+// hops accepted a tunnel, from a reply and from a build without one.
+func TestTunnelManager_RecordsHopResults(t *testing.T) {
+	recorder := &hopRecorder{accepted: map[common.Hash]bool{}}
+	tm := NewTunnelManager(recorder)
+	hops := []common.Hash{{1}, {2}, {3}}
+	add := func(id int) {
+		tm.GetOutboundPool().AddTunnel(&tunnel.TunnelState{
+			ID: tunnel.TunnelID(id), Hops: hops, State: tunnel.TunnelBuilding, CreatedAt: time.Now(),
+		})
+		tm.pendingBuilds[id] = &buildRequest{tunnelID: tunnel.TunnelID(id), messageID: id, createdAt: time.Now(), hopCount: 3}
+	}
+
+	add(1)
+	records := []BuildResponseRecord{createValidResponseRecord(), createValidResponseRecord(), createValidResponseRecord()}
+	records[1].Reply = TunnelBuildReplyBandwidth
+	tm.updateTunnelStatesFromReply(1, records, assert.AnError)
+	assert.Equal(t, map[common.Hash]bool{{1}: true, {2}: false, {3}: true}, recorder.accepted)
+
+	add(2)
+	tm.handleExpiredRequest(tm.pendingBuilds[2], 2, time.Now())
+	assert.Equal(t, map[common.Hash]bool{{1}: false, {2}: false, {3}: false}, recorder.accepted)
+
+	recorder.accepted = map[common.Hash]bool{}
+	tm.RecordDeadTunnel(hops[:1])
+	assert.Equal(t, map[common.Hash]bool{{1}: false}, recorder.accepted)
 }

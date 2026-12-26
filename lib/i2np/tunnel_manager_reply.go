@@ -3,6 +3,7 @@ package i2np
 import (
 	"time"
 
+	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -373,6 +374,11 @@ func (tm *TunnelManager) createBuildResponses(records []BuildResponseRecord) []t
 func (tm *TunnelManager) updateTunnelBasedOnReply(matchingTunnel *tunnel.TunnelState, messageID int, responses []tunnel.BuildResponse, replyErr error) {
 	matchingTunnel.Responses = responses
 	matchingTunnel.ResponseCount = len(responses)
+	for _, response := range responses {
+		if response.HopIndex >= 0 && response.HopIndex < len(matchingTunnel.Hops) {
+			tm.recordHopResult(matchingTunnel.Hops[response.HopIndex], response.Success)
+		}
+	}
 
 	if replyErr == nil {
 		tm.handleSuccessfulBuild(matchingTunnel, messageID)
@@ -382,6 +388,23 @@ func (tm *TunnelManager) updateTunnelBasedOnReply(matchingTunnel *tunnel.TunnelS
 			pool.MarkFailedHopsFromReply(matchingTunnel.Hops, responses)
 		}
 		tm.handleFailedBuild(matchingTunnel, messageID, replyErr)
+	}
+}
+
+// recordHopResult tells the peer selector whether a hop accepted a tunnel.
+func (tm *TunnelManager) recordHopResult(hop common.Hash, accepted bool) {
+	recorder, ok := tm.peerSelector.(interface {
+		RecordTunnelBuild(hash common.Hash, accepted bool)
+	})
+	if ok {
+		recorder.RecordTunnelBuild(hop, accepted)
+	}
+}
+
+// RecordDeadTunnel counts a tunnel that did not deliver messages against its hops.
+func (tm *TunnelManager) RecordDeadTunnel(hops []common.Hash) {
+	for _, hop := range hops {
+		tm.recordHopResult(hop, false)
 	}
 }
 
@@ -582,6 +605,9 @@ func (tm *TunnelManager) handleExpiredRequest(req *buildRequest, msgID int, now 
 	}
 
 	tunnelState.State = tunnel.TunnelFailed
+	for _, hop := range tunnelState.Hops {
+		tm.recordHopResult(hop, false)
+	}
 	tm.recordBuildExpire(req.isClientTunnel)
 	if req.isInbound {
 		pool.RecordInboundBuildTimeout()
