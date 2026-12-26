@@ -73,6 +73,13 @@ func (t *SSU2Transport) dialViaIntroducer(charlieRI router_info.RouterInfo, char
 		return nil, err
 	}
 
+	lookup := cfg.RouterLookupFunc
+	if known := knownIntroducers(introducers, lookup); len(known) > 0 {
+		introducers = known
+	} else if cfg.RouterFetchFunc != nil {
+		lookup = cfg.RouterFetchFunc
+	}
+
 	// T-2 fix: Apply an overall deadline to the entire introducer phase.
 	ctx, cancel := context.WithTimeout(t.ctx, introducerPhaseTimeout)
 	defer cancel()
@@ -100,7 +107,7 @@ func (t *SSU2Transport) dialViaIntroducer(charlieRI router_info.RouterInfo, char
 					resultCh <- result{err: oops.Errorf("panic in introducer dial: %v", r)}
 				}
 			}()
-			session, err := t.tryOneIntroducerWithContext(ctx, charlieRI, charlieHash, intro)
+			session, err := t.tryOneIntroducerWithContext(ctx, charlieRI, charlieHash, intro, lookup)
 			resultCh <- result{session: session, err: err}
 		}()
 	}
@@ -132,6 +139,18 @@ func (t *SSU2Transport) dialViaIntroducer(charlieRI router_info.RouterInfo, char
 	return nil, err
 }
 
+type routerLookup func(hash data.Hash) (router_info.RouterInfo, error)
+
+func knownIntroducers(introducers []IntroducerAddr, lookup routerLookup) []IntroducerAddr {
+	var known []IntroducerAddr
+	for _, intro := range introducers {
+		if _, err := lookup(intro.RouterHash); err == nil {
+			known = append(known, intro)
+		}
+	}
+	return known
+}
+
 // collectIntroducers gathers all distinct IntroducerAddr entries from all SSU2
 // addresses in charlieRI.
 func (t *SSU2Transport) collectIntroducers(charlieRI router_info.RouterInfo) []IntroducerAddr {
@@ -160,7 +179,7 @@ func (t *SSU2Transport) collectIntroducers(charlieRI router_info.RouterInfo) []I
 // tryOneIntroducerWithContext attempts relay through a single introducer entry
 // with a parent context for cancellation. This is the context-aware version
 // used by concurrent introducer attempts (T-2 fix).
-func (t *SSU2Transport) tryOneIntroducerWithContext(ctx context.Context, charlieRI router_info.RouterInfo, charlieHash data.Hash, intro IntroducerAddr) (transport.TransportSession, error) {
+func (t *SSU2Transport) tryOneIntroducerWithContext(ctx context.Context, charlieRI router_info.RouterInfo, charlieHash data.Hash, intro IntroducerAddr, lookup routerLookup) (transport.TransportSession, error) {
 	// Check if context is already canceled before starting.
 	select {
 	case <-ctx.Done():
@@ -169,7 +188,7 @@ func (t *SSU2Transport) tryOneIntroducerWithContext(ctx context.Context, charlie
 	}
 
 	// Step 1 & 2: Get a session to Bob (the introducer).
-	bobSSU2Session, err := t.establishBobSessionWithContext(ctx, intro)
+	bobSSU2Session, err := t.establishBobSessionWithContext(ctx, intro, lookup)
 	if err != nil {
 		return nil, err
 	}
@@ -187,12 +206,13 @@ func (t *SSU2Transport) tryOneIntroducerWithContext(ctx context.Context, charlie
 
 // establishBobSessionWithContext looks up Bob's RouterInfo and establishes a session to Bob,
 // honoring the parent context for cancellation.
-func (t *SSU2Transport) establishBobSessionWithContext(ctx context.Context, intro IntroducerAddr) (*SSU2Session, error) {
-	// Atomic config snapshot
-	cfg := t.config.Load()
-	bobRI, err := cfg.RouterLookupFunc(intro.RouterHash)
+func (t *SSU2Transport) establishBobSessionWithContext(ctx context.Context, intro IntroducerAddr, lookup routerLookup) (*SSU2Session, error) {
+	bobRI, err := lookup(intro.RouterHash)
 	if err != nil {
 		return nil, oops.Wrapf(err, "Bob (%x...) lookup failed", intro.RouterHash[:logHashPrefixBytes])
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	// Note: GetSession doesn't support context yet, but if the parent context

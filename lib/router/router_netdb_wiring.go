@@ -9,6 +9,7 @@ import (
 	"github.com/go-i2p/logger"
 
 	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/router_info"
 
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/transport"
@@ -172,6 +173,7 @@ func (r *Router) startExplorer() error {
 			r.leaseSetResolver.SetInboundPool(r.tunnelManager.GetInboundPool())
 		}
 		r.netdb.SetLeaseSetNetworkLookup(r.lookupLeaseSetFromNetwork)
+		r.routerResolver.Store(r.leaseSetResolver)
 	}
 
 	log.WithFields(logger.Fields{"at": "startExplorer"}).Debug("NetDB explorer started")
@@ -208,6 +210,19 @@ func (r *Router) lookupLeaseSetFromNetwork(hash common.Hash) bool {
 	defer cancel()
 
 	return r.leaseSetResolver.LookupLeaseSet(ctx, hash) && r.netdb.HasLeaseSetLocal(hash)
+}
+
+// lookupRouterFromNetwork asks floodfills for a RouterInfo we don't have.
+func (r *Router) lookupRouterFromNetwork(hash common.Hash) (router_info.RouterInfo, error) {
+	resolver := r.routerResolver.Load()
+	if resolver == nil {
+		return router_info.RouterInfo{}, oops.Errorf("router lookups have not started")
+	}
+	ri, err := resolver.Lookup(hash, routerLookupTimeout)
+	if err != nil {
+		return router_info.RouterInfo{}, err
+	}
+	return *ri, nil
 }
 
 // startPublisher creates and starts the NetDB publisher for periodic RouterInfo and LeaseSet
