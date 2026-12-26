@@ -494,7 +494,8 @@ func (db *StdNetDB) fetchLeaseSetBytes(
 
 	// Parse and cache for future use
 	if err := parseAndCache(hash, data); err != nil {
-		log.WithError(err).Error("Failed to parse " + typeName + " from file")
+		// Callers try each type in turn, and the file has only one of them.
+		log.WithError(err).Debug("Failed to parse " + typeName + " from file")
 		return nil, oops.Errorf("failed to parse %s: %w", typeName, err)
 	}
 

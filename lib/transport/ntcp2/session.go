@@ -757,7 +757,7 @@ func (s *NTCP2Session) handleNonI2NPBlock(block Block) {
 			"at":          "(NTCP2Session) handleNonI2NPBlock",
 			"reason_code": reason,
 			"reason":      TerminationReasonString(reason),
-		}).Warn("Received Termination block from peer, closing session")
+		}).Info("Received Termination block from peer, closing session")
 		// Close in a goroutine to avoid deadlock: Close() calls wg.Wait(),
 		// and this callback runs inside the receive worker goroutine.
 		safeGo("NTCP2Session.receivedTermination", func() { _ = s.Close() })
@@ -885,17 +885,17 @@ func (s *NTCP2Session) readNextMessageFromBlocks(unframer *BlockUnframer) (i2np.
 
 // handleReceiveError handles errors that occur during message receiving.
 // P2.2: EOF, timeouts, and connection resets are normal peer-churn events;
-// log at Warn instead of Error to avoid flooding logs.
+// they are logged once, when the session ends.
 func (s *NTCP2Session) handleReceiveError(err error) {
 	switch {
 	case errors.Is(err, io.EOF):
 		recordSessionEOFClose()
-		s.Logger().WithError(err).Warn("Connection closed by remote peer (EOF)")
+		s.Logger().WithError(err).Debug("Connection closed by remote peer (EOF)")
 	case errors.Is(err, net.ErrClosed):
 		s.Logger().WithError(err).Warn("Read on closed connection")
 	case isTimeoutOrReset(err):
 		recordSessionTimeoutOrReset()
-		s.Logger().WithError(err).Warn("Connection lost (timeout or reset)")
+		s.Logger().WithError(err).Debug("Connection lost (timeout or reset)")
 	default:
 		s.Logger().WithError(err).Error("Failed to read message from connection")
 	}
@@ -1064,13 +1064,12 @@ func (s *NTCP2Session) setError(err error) {
 	s.lastError = err
 
 	// EOF indicates the remote peer closed the connection — this is normal
-	// peer churn, not an error condition. Log at Warn to avoid flooding
-	// the error log with non-actionable entries.
+	// peer churn, not an error condition.
 	switch {
 	case errors.Is(err, io.EOF):
-		s.Logger().WithError(err).Warn("Session closed by remote peer")
+		s.Logger().WithError(err).Info("Session closed by remote peer")
 	case isTimeoutOrReset(err):
-		s.Logger().WithError(err).Warn("Session closed due to timeout or reset")
+		s.Logger().WithError(err).Info("Session closed due to timeout or reset")
 	default:
 		s.Logger().WithError(err).Error("Session error")
 	}

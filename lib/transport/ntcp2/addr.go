@@ -190,7 +190,7 @@ func logNoValidAddressFound(hashBytes []byte, addressCount int) {
 		"router_hash":     logutil.BytePrefix(hashBytes),
 		"addresses_total": addressCount,
 		"addresses_tried": addressCount,
-	}).Warn("No valid NTCP2 address found in RouterInfo after checking all addresses")
+	}).Debug("No valid NTCP2 address found in RouterInfo after checking all addresses")
 }
 
 // processNTCP2Address resolves TCP address and wraps it with router hash.
@@ -210,7 +210,7 @@ func processNTCP2Address(addr *router_address.RouterAddress, routerInfo router_i
 			"error":         err.Error(),
 			"router_hash":   logutil.HashPrefixPlain(hashBytes),
 			"address_count": len(routerInfo.RouterAddresses()),
-		}).Warn("Failed to resolve TCP address from NTCP2 router address")
+		}).Debug("Failed to resolve TCP address from NTCP2 router address")
 		return nil, oops.Wrapf(err, "failed to resolve TCP address")
 	}
 

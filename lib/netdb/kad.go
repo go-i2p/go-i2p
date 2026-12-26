@@ -562,13 +562,13 @@ func (kr *KademliaResolver) collectLookupResult(resultChan chan *router_info.Rou
 	case err := <-errChan:
 		log.WithFields(logger.Fields{
 			"at": "collectLookupResult",
-		}).WithError(err).Error("Kademlia lookup failed")
+		}).WithError(err).Info("Kademlia lookup failed")
 		return nil, err
 	case <-ctx.Done():
 		log.WithFields(logger.Fields{
 			"at":      "collectLookupResult",
 			"timeout": timeout,
-		}).Error("Kademlia lookup timed out")
+		}).Info("Kademlia lookup timed out")
 		return nil, oops.Errorf("lookup timed out after %s", timeout)
 	}
 }
