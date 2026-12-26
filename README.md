@@ -262,6 +262,14 @@ so a reader never sees a partial write. It is written even when the network
 publish fails, which is what makes a router observable on a network with no
 floodfill routers.
 
+## Address book
+
+The router knows the names in its built-in `hosts.txt`. To add your own, put
+files with the extension `.txt` into `<working_dir>/addressbook/` and restart the
+router. They use the usual format, one `name.i2p=<destination>` per line, and win
+over the built-in names. Files are read in alphabetical order, and the last one
+that has a name wins.
+
 ## I2PControl TLS
 
 `i2pcontrol.use_https` serves I2PControl over HTTPS. With no `cert_file` and no
