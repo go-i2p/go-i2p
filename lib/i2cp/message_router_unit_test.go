@@ -315,7 +315,7 @@ func TestValidateAndSelectTunnelZeroHopRejection(t *testing.T) {
 	destHash := createTestHash()
 
 	// validateAndSelectTunnel should reject the zero-hop tunnel
-	selectedTunnel, err := router.validateAndSelectTunnel(session, destHash)
+	selectedTunnel, _, _, err := router.validateAndSelectTunnel(session, destHash, nil)
 	assert.Error(t, err)
 	assert.Nil(t, selectedTunnel)
 	assert.Contains(t, err.Error(), "zero-hop tunnels are not supported")

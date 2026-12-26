@@ -20,7 +20,7 @@ func sentCloves(t *testing.T, session *Session, dest common.Hash, payload []byte
 		return []byte("encrypted"), nil
 	}
 	router := NewMessageRouter(enc, nil)
-	_, err := router.buildEncryptedGarlicMessage(session, dest, [32]byte{1}, payload, flags)
+	_, _, err := router.buildEncryptedGarlicMessage(session, dest, [32]byte{1}, payload, flags, nil)
 	require.NoError(t, err)
 	return sent
 }

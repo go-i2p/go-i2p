@@ -2,6 +2,8 @@ package i2cp
 
 import (
 	"errors"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -52,7 +54,7 @@ type MessageRouter struct {
 // the inbound-tunnel addressing a tunnel message must carry.
 // *LeaseResolver implements it.
 type DestinationLeaseResolver interface {
-	ResolveLease(destHash common.Hash) (LeaseTarget, error)
+	ResolveLeases(destHash common.Hash) ([]LeaseTarget, error)
 }
 
 // SetLeaseResolver installs the destination lease resolver used to address
@@ -134,35 +136,56 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 		return err
 	}
 
-	selectedTunnel, err := mr.validateAndSelectTunnel(req.Session, req.DestinationHash)
+	leases, leaseErr := mr.resolveDestinationLeases(req.Session, req.DestinationHash)
+	selectedTunnel, target, askAck, err := mr.validateAndSelectTunnel(req.Session, req.DestinationHash, leases)
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusNoTunnels, req.Payload, req.Nonce)
 		return err
 	}
+	if leaseErr != nil {
+		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
+		return leaseErr
+	}
 
-	garlicMsg, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, req.DestinationPubKey, req.Payload, req.Flags)
+	paths := &req.Session.sendPaths
+	var usedPath atomic.Pointer[sendPath]
+	var onAck func()
+	if askAck {
+		onAck = func() {
+			if path := usedPath.Load(); path != nil {
+				paths.acked(req.DestinationHash, *path, time.Now())
+			}
+		}
+	}
+	garlicMsg, ackRequested, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, req.DestinationPubKey, req.Payload, req.Flags, onAck)
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
 		return err
 	}
 
-	err = mr.sendThroughGateway(req.Session, selectedTunnel, req.DestinationHash, garlicMsg)
+	err = mr.sendThroughGateway(req.Session, selectedTunnel, target, req.DestinationHash, garlicMsg)
 	for attempt := 1; errors.Is(err, tunnel.ErrGatewayUnreachable); attempt++ {
 		// Nothing can be sent through this tunnel any more, so try another.
 		req.Session.OutboundPool().RemoveTunnel(selectedTunnel.ID)
 		if attempt == maxTunnelAttempts {
 			break
 		}
-		next, selectErr := mr.validateAndSelectTunnel(req.Session, req.DestinationHash)
+		next, nextTarget, _, selectErr := mr.validateAndSelectTunnel(req.Session, req.DestinationHash, leases)
 		if selectErr != nil {
 			break
 		}
-		selectedTunnel = next
-		err = mr.sendThroughGateway(req.Session, selectedTunnel, req.DestinationHash, garlicMsg)
+		selectedTunnel, target = next, nextTarget
+		err = mr.sendThroughGateway(req.Session, selectedTunnel, target, req.DestinationHash, garlicMsg)
 	}
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
 		return err
+	}
+
+	if askAck {
+		path := newSendPath(selectedTunnel, target)
+		usedPath.Store(&path)
+		paths.sent(req.DestinationHash, path, ackRequested, time.Now())
 	}
 
 	mr.logSuccessfulRouting(req.Session, selectedTunnel, req.DestinationHash, len(req.Payload))
@@ -225,8 +248,10 @@ func notifyStatusCallback(callback MessageStatusCallback, messageID uint32, stat
 	}
 }
 
-// validateAndSelectTunnel validates the session has an outbound pool and selects a tunnel.
-func (mr *MessageRouter) validateAndSelectTunnel(session *Session, destinationHash common.Hash) (*tunnel.TunnelState, error) {
+// validateAndSelectTunnel validates the session has an outbound pool and selects
+// a tunnel and one of the leases to send to, if there are any. It also returns
+// whether the destination should be asked to acknowledge the message.
+func (mr *MessageRouter) validateAndSelectTunnel(session *Session, destinationHash common.Hash, leases []LeaseTarget) (*tunnel.TunnelState, LeaseTarget, bool, error) {
 	outboundPool := session.OutboundPool()
 	if outboundPool == nil {
 		log.WithFields(logger.Fields{
@@ -234,17 +259,22 @@ func (mr *MessageRouter) validateAndSelectTunnel(session *Session, destinationHa
 			"sessionID":   session.ID(),
 			"destination": logutil.HashPrefixPlain(destinationHash),
 		}).Error("no_outbound_pool")
-		return nil, oops.Errorf("outbound tunnel pool required for session %d", session.ID())
+		return nil, LeaseTarget{}, false, oops.Errorf("outbound tunnel pool required for session %d", session.ID())
 	}
 
+	var target LeaseTarget
+	var askAck bool
 	selectedTunnel := outboundPool.SelectTunnel()
+	if tunnels := outboundPool.UsableTunnels(); selectedTunnel != nil && len(tunnels) > 0 && len(leases) > 0 {
+		selectedTunnel, target, askAck = session.sendPaths.choose(destinationHash, tunnels, leases, time.Now())
+	}
 	if selectedTunnel == nil {
 		log.WithFields(logger.Fields{
 			"at":          "i2cp.MessageRouter.validateAndSelectTunnel",
 			"sessionID":   session.ID(),
 			"destination": logutil.HashPrefixPlain(destinationHash),
 		}).Error("no_active_tunnels")
-		return nil, oops.Errorf("insufficient active outbound tunnels for session %d", session.ID())
+		return nil, LeaseTarget{}, false, oops.Errorf("insufficient active outbound tunnels for session %d", session.ID())
 	}
 
 	if len(selectedTunnel.Hops) == 0 {
@@ -260,7 +290,7 @@ func (mr *MessageRouter) validateAndSelectTunnel(session *Session, destinationHa
 		// 2. The destination hash is not a router hash, so transport-level delivery
 		//    would fail anyway since transportSend expects routable router hashes.
 		// This is consistent with lib/netdb/publisher.go which also rejects zero-hop tunnels.
-		return nil, oops.Errorf("zero-hop tunnels are not supported for I2CP client traffic (session %d): anonymity requires at least one hop", session.ID())
+		return nil, LeaseTarget{}, false, oops.Errorf("zero-hop tunnels are not supported for I2CP client traffic (session %d): anonymity requires at least one hop", session.ID())
 	}
 
 	log.WithFields(logger.Fields{
@@ -272,7 +302,7 @@ func (mr *MessageRouter) validateAndSelectTunnel(session *Session, destinationHa
 		"destination": logutil.HashPrefixPlain(destinationHash),
 	}).Debug("tunnel_selected_for_routing")
 
-	return selectedTunnel, nil
+	return selectedTunnel, target, askAck, nil
 }
 
 // buildEncryptedGarlicMessage creates and encrypts a garlic message containing the payload.
@@ -282,7 +312,8 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 	destinationPubKey [32]byte,
 	payload []byte,
 	flags uint16,
-) (i2np.Message, error) {
+	onAck func(),
+) (msg i2np.Message, ackRequested bool, err error) {
 	log.WithFields(logger.Fields{
 		"at":          "i2cp.MessageRouter.buildEncryptedGarlicMessage",
 		"sessionID":   session.ID(),
@@ -294,7 +325,7 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 
 	clovePayloads, err := mr.buildPlaintextGarlicMessage(session, destinationHash, dataMsg)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	if flags&sendFlagNoLeaseSet == 0 && len(payload) <= maxPayloadWithLeaseSet {
@@ -306,9 +337,9 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 		}
 	}
 
-	encryptedGarlic, err := mr.encryptGarlicMessage(session, destinationHash, destinationPubKey, clovePayloads)
+	encryptedGarlic, ackRequested, err := mr.encryptGarlicMessage(session, destinationHash, destinationPubKey, clovePayloads, onAck)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	log.WithFields(logger.Fields{
@@ -319,7 +350,8 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 		"encryptedSize": len(encryptedGarlic),
 	}).Debug("garlic_encrypted_successfully")
 
-	return mr.wrapInGarlicMessage(session, destinationHash, encryptedGarlic)
+	msg, err = mr.wrapInGarlicMessage(session, destinationHash, encryptedGarlic)
+	return msg, ackRequested, err
 }
 
 // buildPlaintextGarlicMessage creates the spec-compliant plaintext garlic clove
@@ -365,20 +397,23 @@ func (mr *MessageRouter) buildPlaintextGarlicMessage(
 }
 
 // encryptGarlicMessage encrypts garlic clove payloads using ECIES-X25519-AEAD.
+// It reports whether the destination was asked to acknowledge the message.
 func (mr *MessageRouter) encryptGarlicMessage(
 	session *Session,
 	destinationHash common.Hash,
 	destinationPubKey [32]byte,
 	clovePayloads [][]byte,
-) ([]byte, error) {
+	onAck func(),
+) ([]byte, bool, error) {
 	var encryptedGarlic []byte
+	var ackRequested bool
 	var err error
 	if mr.garlicSessions != nil {
 		encryptedGarlic, err = mr.garlicSessions.EncryptGarlicMessage(destinationHash, destinationPubKey, clovePayloads)
 	} else {
 		err = session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
 			var err error
-			encryptedGarlic, err = g.EncryptToPeer(destinationHash, destinationPubKey, clovePayloads)
+			encryptedGarlic, ackRequested, err = g.EncryptToPeer(destinationHash, destinationPubKey, clovePayloads, onAck)
 			return err
 		})
 	}
@@ -389,9 +424,9 @@ func (mr *MessageRouter) encryptGarlicMessage(
 			"error":       err,
 			"destination": logutil.HashPrefixPlain(destinationHash),
 		}).Error("failed_to_encrypt_garlic")
-		return nil, oops.Errorf("failed to encrypt garlic message: %w", err)
+		return nil, false, oops.Errorf("failed to encrypt garlic message: %w", err)
 	}
-	return encryptedGarlic, nil
+	return encryptedGarlic, ackRequested, nil
 }
 
 // wrapInGarlicMessage wraps encrypted garlic data in an I2NP Garlic message.
@@ -432,6 +467,7 @@ func (mr *MessageRouter) wrapInGarlicMessage(
 func (mr *MessageRouter) sendThroughGateway(
 	session *Session,
 	selectedTunnel *tunnel.TunnelState,
+	target LeaseTarget,
 	destinationHash common.Hash,
 	garlicMsg i2np.Message,
 ) error {
@@ -439,13 +475,7 @@ func (mr *MessageRouter) sendThroughGateway(
 		return oops.Errorf("transport send function not initialized for session %d", session.ID())
 	}
 
-	// 1. Resolve where the destination can actually be reached.
-	target, err := mr.resolveDestinationLease(session, destinationHash)
-	if err != nil {
-		return err
-	}
-
-	// 2. Get the encryptor for every hop of the outbound tunnel we are sending on.
+	// 1. Get the encryptor for every hop of the outbound tunnel we are sending on.
 	gw, err := selectedTunnel.CreatorGateway()
 	if err != nil {
 		log.WithFields(logger.Fields{
@@ -459,13 +489,13 @@ func (mr *MessageRouter) sendThroughGateway(
 		return oops.Wrapf(err, "outbound tunnel %d cannot encapsulate traffic", selectedTunnel.ID)
 	}
 
-	// 3. Serialize the garlic I2NP message; this byte string is the tunnel payload.
+	// 2. Serialize the garlic I2NP message; this byte string is the tunnel payload.
 	garlicBytes, err := garlicMsg.MarshalBinary()
 	if err != nil {
 		return oops.Wrapf(err, "failed to serialize garlic message for session %d", session.ID())
 	}
 
-	// 4. Build delivery instructions, fragment, and apply every hop's layer.
+	// 3. Build delivery instructions, fragment, and apply every hop's layer.
 	records, err := gw.SendWithDelivery(garlicBytes, tunnel.TunnelDelivery(target.TunnelID, [32]byte(target.GatewayHash)))
 	if err != nil {
 		log.WithFields(logger.Fields{
@@ -479,7 +509,7 @@ func (mr *MessageRouter) sendThroughGateway(
 		return oops.Wrapf(err, "failed to encapsulate message for destination %x", destinationHash[:8])
 	}
 
-	// 5. Hand each record to hop 0. The TunnelData header carries hop 0's own
+	// 4. Hand each record to hop 0. The TunnelData header carries hop 0's own
 	// receive ID, which is the ID hop 0 registered when it accepted our build.
 	hopZero := selectedTunnel.Hops[0]
 	hopReceiveID := gw.HopReceiveTunnelID()
@@ -524,34 +554,35 @@ func sendTunnelRecord(send TransportSendFunc, hop common.Hash, hopReceiveID tunn
 	return send(hop, msg)
 }
 
-// resolveDestinationLease looks up the inbound tunnel that can receive for a
-// destination.
-func (mr *MessageRouter) resolveDestinationLease(session *Session, destinationHash common.Hash) (LeaseTarget, error) {
+// resolveDestinationLeases looks up the inbound tunnels that can receive for a
+// destination. It returns at least one if there is no error.
+func (mr *MessageRouter) resolveDestinationLeases(session *Session, destinationHash common.Hash) ([]LeaseTarget, error) {
 	if mr.leaseResolver == nil {
 		log.WithFields(logger.Fields{
-			"at":        "i2cp.MessageRouter.resolveDestinationLease",
+			"at":        "i2cp.MessageRouter.resolveDestinationLeases",
 			"sessionID": session.ID(),
 		}).Error("lease_resolver_not_configured")
-		return LeaseTarget{}, oops.Errorf("no destination lease resolver configured for session %d", session.ID())
+		return nil, oops.Errorf("no destination lease resolver configured for session %d", session.ID())
 	}
 
-	if target, ok := session.receivedLease(destinationHash); ok {
-		return target, nil
+	if targets, ok := session.receivedLeases(destinationHash); ok {
+		return targets, nil
 	}
-	target, err := mr.leaseResolver.ResolveLease(destinationHash)
+	targets, err := mr.leaseResolver.ResolveLeases(destinationHash)
 	if err != nil {
 		log.WithFields(logger.Fields{
-			"at":          "i2cp.MessageRouter.resolveDestinationLease",
+			"at":          "i2cp.MessageRouter.resolveDestinationLeases",
 			"sessionID":   session.ID(),
 			"destination": logutil.HashPrefixPlain(destinationHash),
 			"error":       err.Error(),
 		}).Debug("destination_lease_unresolved")
-		return LeaseTarget{}, oops.Wrapf(err, "cannot address message to destination %x", destinationHash[:8])
+		return nil, oops.Wrapf(err, "cannot address message to destination %x", destinationHash[:8])
 	}
-	if target.IsZero() {
-		return LeaseTarget{}, oops.Errorf("destination %x has an empty lease", destinationHash[:8])
+	targets = slices.DeleteFunc(targets, LeaseTarget.IsZero)
+	if len(targets) == 0 {
+		return nil, oops.Errorf("destination %x has an empty lease", destinationHash[:8])
 	}
-	return target, nil
+	return targets, nil
 }
 
 // logSuccessfulRouting logs successful message routing.

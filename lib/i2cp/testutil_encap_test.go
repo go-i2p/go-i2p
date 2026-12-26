@@ -76,16 +76,16 @@ func (f *fakeLeaseResolver) add(dest, gateway common.Hash, tunnelID uint32) {
 
 func (f *fakeLeaseResolver) fail(err error) { f.err = err }
 
-func (f *fakeLeaseResolver) ResolveLease(destHash common.Hash) (LeaseTarget, error) {
+func (f *fakeLeaseResolver) ResolveLeases(destHash common.Hash) ([]LeaseTarget, error) {
 	f.calls = append(f.calls, destHash)
 	if f.err != nil {
-		return LeaseTarget{}, f.err
+		return nil, f.err
 	}
 	target, ok := f.targets[destHash]
 	if !ok {
-		return LeaseTarget{}, ErrNoLease
+		return nil, ErrNoLease
 	}
-	return target, nil
+	return []LeaseTarget{target}, nil
 }
 
 // sentRecord is one TunnelData message captured from the transport, parsed into

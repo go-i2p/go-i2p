@@ -16,6 +16,7 @@ package i2cp
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,41 +95,51 @@ func NewLeaseResolver(fetcher LeaseSetFetcher) *LeaseResolver {
 // the classic v1 LeaseSet. Within a set the lease with the latest expiration is
 // chosen, matching the heuristic used by the garlic router.
 func (r *LeaseResolver) ResolveLease(destHash common.Hash) (LeaseTarget, error) {
+	targets, err := r.ResolveLeases(destHash)
+	if err != nil {
+		return LeaseTarget{}, err
+	}
+	return targets[0], nil
+}
+
+// ResolveLeases returns all live leases of destHash, at least one, with those
+// that expire last first.
+func (r *LeaseResolver) ResolveLeases(destHash common.Hash) ([]LeaseTarget, error) {
 	if r == nil || r.fetcher == nil {
-		return LeaseTarget{}, oops.With("destination", logutil.HashPrefixPlain(destHash)).
+		return nil, oops.With("destination", logutil.HashPrefixPlain(destHash)).
 			Errorf("no NetDB accessor configured to resolve destination lease")
 	}
 
 	refresher, canRefresh := r.fetcher.(LeaseSetRefresher)
-	target, err := r.resolveStored(destHash)
+	targets, err := r.resolveStored(destHash)
 	if err == nil {
 		if canRefresh && r.refreshDue(destHash) {
 			go refresher.RefreshLeaseSet(destHash)
 		}
-		return target, nil
+		return targets, nil
 	}
 	if canRefresh && errors.Is(err, errNoLiveLease) && refresher.RefreshLeaseSet(destHash) {
-		if target, err := r.resolveStored(destHash); err == nil {
-			return target, nil
+		if targets, err := r.resolveStored(destHash); err == nil {
+			return targets, nil
 		}
 	}
 
-	return LeaseTarget{}, oops.With("destination", logutil.HashPrefixPlain(destHash)).
+	return nil, oops.With("destination", logutil.HashPrefixPlain(destHash)).
 		Wrapf(ErrNoLease, "destination has no usable lease in LeaseSet2 or LeaseSet")
 }
 
-// resolveStored selects a live lease from the LeaseSet the fetcher holds. It
+// resolveStored returns the live leases of the LeaseSet the fetcher holds. It
 // returns errNoLiveLease if there is one but all its leases have expired.
-func (r *LeaseResolver) resolveStored(destHash common.Hash) (LeaseTarget, error) {
-	target, err2 := r.resolveLeaseSet2(destHash)
+func (r *LeaseResolver) resolveStored(destHash common.Hash) ([]LeaseTarget, error) {
+	targets, err2 := r.resolveLeaseSet2(destHash)
 	if err2 == nil {
-		return target, nil
+		return targets, nil
 	}
-	target, err1 := r.resolveLeaseSet1(destHash)
+	targets, err1 := r.resolveLeaseSet1(destHash)
 	if errors.Is(err2, errNoLiveLease) && err1 != nil {
-		return LeaseTarget{}, err2
+		return nil, err2
 	}
-	return target, err1
+	return targets, err1
 }
 
 // refreshDue reports whether destHash's LeaseSet should be looked up again, and
@@ -154,11 +165,11 @@ func (r *LeaseResolver) refreshDue(destHash common.Hash) bool {
 	return known
 }
 
-// resolveLeaseSet2 reads a LeaseSet2 and selects a live lease from it.
-func (r *LeaseResolver) resolveLeaseSet2(destHash common.Hash) (LeaseTarget, error) {
+// resolveLeaseSet2 reads a LeaseSet2 and returns its live leases.
+func (r *LeaseResolver) resolveLeaseSet2(destHash common.Hash) ([]LeaseTarget, error) {
 	data, err := r.fetcher.GetLeaseSet2Bytes(destHash)
 	if err != nil || len(data) == 0 {
-		return LeaseTarget{}, errNoLeaseSet2
+		return nil, errNoLeaseSet2
 	}
 
 	ls2, _, err := lease_set2.ReadLeaseSet2(data)
@@ -168,20 +179,20 @@ func (r *LeaseResolver) resolveLeaseSet2(destHash common.Hash) (LeaseTarget, err
 			"destination": logutil.HashPrefixPlain(destHash),
 			"error":       err.Error(),
 		}).Debug("failed to parse LeaseSet2")
-		return LeaseTarget{}, errNoLeaseSet2
+		return nil, errNoLeaseSet2
 	}
 	if !ls2.IsValid() {
-		return LeaseTarget{}, errNoLeaseSet2
+		return nil, errNoLeaseSet2
 	}
 
 	return r.selectFromLeases2(ls2.Leases(), destHash)
 }
 
-// resolveLeaseSet1 reads a classic LeaseSet and selects a live lease from it.
-func (r *LeaseResolver) resolveLeaseSet1(destHash common.Hash) (LeaseTarget, error) {
+// resolveLeaseSet1 reads a classic LeaseSet and returns its live leases.
+func (r *LeaseResolver) resolveLeaseSet1(destHash common.Hash) ([]LeaseTarget, error) {
 	data, err := r.fetcher.GetLeaseSetBytes(destHash)
 	if err != nil || len(data) == 0 {
-		return LeaseTarget{}, errNoLeaseSet1
+		return nil, errNoLeaseSet1
 	}
 
 	ls, err := lease_set.ReadLeaseSet(data)
@@ -191,75 +202,56 @@ func (r *LeaseResolver) resolveLeaseSet1(destHash common.Hash) (LeaseTarget, err
 			"destination": logutil.HashPrefixPlain(destHash),
 			"error":       err.Error(),
 		}).Debug("failed to parse LeaseSet")
-		return LeaseTarget{}, errNoLeaseSet1
+		return nil, errNoLeaseSet1
 	}
 	if !ls.IsValid() {
-		return LeaseTarget{}, errNoLeaseSet1
+		return nil, errNoLeaseSet1
 	}
 
 	return r.selectFromLeases1(ls.Leases(), destHash)
 }
 
-// selectFromLeases2 picks the non-expired Lease2 with the latest expiration.
-func (r *LeaseResolver) selectFromLeases2(leases []lease.Lease2, destHash common.Hash) (LeaseTarget, error) {
-	now := r.currentTime()
-	var best *lease.Lease2
-
+// selectFromLeases2 returns the non-expired Lease2s, the latest expiration first.
+func (r *LeaseResolver) selectFromLeases2(leases []lease.Lease2, destHash common.Hash) ([]LeaseTarget, error) {
+	var targets []LeaseTarget
 	for i := range leases {
-		l := leases[i]
-		if l.IsExpired() {
+		if leases[i].IsExpired() {
 			continue
 		}
-		end := time.Unix(int64(l.EndDate()), 0)
-		if end.Before(now) {
-			continue
-		}
-		if best == nil || end.After(time.Unix(int64(best.EndDate()), 0)) {
-			best = &l
-		}
+		targets = append(targets, LeaseTarget{
+			GatewayHash: common.Hash(leases[i].TunnelGateway()),
+			TunnelID:    leases[i].TunnelID(),
+			ExpiresAt:   time.Unix(int64(leases[i].EndDate()), 0),
+		})
 	}
-
-	if best == nil {
-		return LeaseTarget{}, errNoLiveLease
-	}
-	target := LeaseTarget{
-		GatewayHash: common.Hash(best.TunnelGateway()),
-		TunnelID:    best.TunnelID(),
-		ExpiresAt:   time.Unix(int64(best.EndDate()), 0),
-	}
-	logLeaseSelected("LeaseSet2", destHash, target)
-	return target, nil
+	return r.liveTargets("LeaseSet2", targets, destHash)
 }
 
-// selectFromLeases1 picks the non-expired v1 Lease with the latest expiration.
-func (r *LeaseResolver) selectFromLeases1(leases []lease.Lease, destHash common.Hash) (LeaseTarget, error) {
-	now := r.currentTime()
-	var best *lease.Lease
-
+// selectFromLeases1 returns the non-expired v1 Leases, the latest expiration first.
+func (r *LeaseResolver) selectFromLeases1(leases []lease.Lease, destHash common.Hash) ([]LeaseTarget, error) {
+	var targets []LeaseTarget
 	for i := range leases {
-		l := leases[i]
-		if l.IsExpired() {
+		if leases[i].IsExpired() {
 			continue
 		}
-		exp := l.Time()
-		if exp.Before(now) {
-			continue
-		}
-		if best == nil || exp.After(best.Time()) {
-			best = &l
-		}
+		targets = append(targets, LeaseTarget{
+			GatewayHash: common.Hash(leases[i].TunnelGateway()),
+			TunnelID:    leases[i].TunnelID(),
+			ExpiresAt:   leases[i].Time(),
+		})
 	}
+	return r.liveTargets("LeaseSet", targets, destHash)
+}
 
-	if best == nil {
-		return LeaseTarget{}, errNoLiveLease
+func (r *LeaseResolver) liveTargets(kind string, targets []LeaseTarget, destHash common.Hash) ([]LeaseTarget, error) {
+	now := r.currentTime()
+	targets = slices.DeleteFunc(targets, func(t LeaseTarget) bool { return t.ExpiresAt.Before(now) })
+	if len(targets) == 0 {
+		return nil, errNoLiveLease
 	}
-	target := LeaseTarget{
-		GatewayHash: common.Hash(best.TunnelGateway()),
-		TunnelID:    best.TunnelID(),
-		ExpiresAt:   best.Time(),
-	}
-	logLeaseSelected("LeaseSet", destHash, target)
-	return target, nil
+	slices.SortStableFunc(targets, func(a, b LeaseTarget) int { return b.ExpiresAt.Compare(a.ExpiresAt) })
+	logLeaseSelected(kind, destHash, targets[0])
+	return targets, nil
 }
 
 func (r *LeaseResolver) currentTime() time.Time {

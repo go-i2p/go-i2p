@@ -1,0 +1,118 @@
+package i2cp
+
+import (
+	"testing"
+	"time"
+
+	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/go-i2p/lib/tunnel"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func testPathOptions(now time.Time) ([]*tunnel.TunnelState, []LeaseTarget) {
+	tunnels := []*tunnel.TunnelState{{ID: 1}, {ID: 2}, {ID: 3}}
+	leases := []LeaseTarget{
+		{GatewayHash: common.Hash{1}, TunnelID: 10, ExpiresAt: now.Add(8 * time.Minute)},
+		{GatewayHash: common.Hash{2}, TunnelID: 20, ExpiresAt: now.Add(5 * time.Minute)},
+	}
+	return tunnels, leases
+}
+
+func TestSendPaths_KeepsAcknowledgedPath(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+
+	out, lease, ask := paths.choose(dest, tunnels, leases, now)
+	require.True(t, ask)
+	path := newSendPath(out, lease)
+	paths.sent(dest, path, true, now)
+	paths.acked(dest, path, now.Add(time.Second))
+
+	for i := range 10 {
+		at := now.Add(time.Duration(i+1) * time.Second)
+		out, lease, ask = paths.choose(dest, tunnels, leases, at)
+		require.Equal(t, path, newSendPath(out, lease))
+		require.False(t, ask)
+	}
+	out, lease, ask = paths.choose(dest, tunnels, leases, now.Add(time.Second+pathAckInterval))
+	assert.Equal(t, path, newSendPath(out, lease))
+	assert.True(t, ask, "a path in use must be checked again")
+}
+
+func TestSendPaths_LeavesUnacknowledgedPath(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+
+	tried := make(map[sendPath]bool)
+	for range len(tunnels) * len(leases) {
+		out, lease, _ := paths.choose(dest, tunnels, leases, now)
+		path := newSendPath(out, lease)
+		require.False(t, tried[path], "chose a failed path again")
+		tried[path] = true
+		paths.sent(dest, path, true, now)
+		now = now.Add(pathAckTimeout)
+	}
+
+	out, _, _ := paths.choose(dest, tunnels, leases, now)
+	assert.NotNil(t, out, "some path must be used when all have failed")
+}
+
+func TestSendPaths_SpreadsMessagesWithoutAcknowledgements(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+
+	used := make(map[sendPath]bool)
+	for range 200 {
+		out, lease, _ := paths.choose(dest, tunnels, leases, now)
+		path := newSendPath(out, lease)
+		used[path] = true
+		paths.sent(dest, path, false, now)
+	}
+	assert.Len(t, used, len(tunnels)*len(leases))
+}
+
+func TestSendPaths_ReplacesPathWhoseTunnelIsGone(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+
+	out, lease, _ := paths.choose(dest, tunnels, leases, now)
+	path := newSendPath(out, lease)
+	paths.sent(dest, path, true, now)
+	paths.acked(dest, path, now)
+
+	var otherTunnels []*tunnel.TunnelState
+	for _, other := range tunnels {
+		if other != out {
+			otherTunnels = append(otherTunnels, other)
+		}
+	}
+	next, _, ask := paths.choose(dest, otherTunnels, leases, now)
+	assert.NotEqual(t, out.ID, next.ID)
+	assert.True(t, ask)
+
+	var otherLeases []LeaseTarget
+	for _, other := range leases {
+		if other != lease {
+			otherLeases = append(otherLeases, other)
+		}
+	}
+	_, nextLease, _ := paths.choose(dest, tunnels, otherLeases, now)
+	assert.NotEqual(t, lease, nextLease)
+}
+
+func TestSendPaths_PrefersLeasesThatLast(t *testing.T) {
+	now := time.Now()
+	tunnels, leases := testPathOptions(now)
+	leases[1].ExpiresAt = now.Add(leaseExpiryMargin / 2)
+
+	for i := range 50 {
+		var paths sendPaths
+		_, lease, _ := paths.choose(common.Hash{byte(i)}, tunnels, leases, now)
+		require.Equal(t, leases[0], lease)
+	}
+}

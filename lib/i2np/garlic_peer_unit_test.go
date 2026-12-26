@@ -30,7 +30,7 @@ func (p garlicPeer) encryptTo(t *testing.T, to garlicPeer, payload string) []byt
 	require.NoError(t, builder.AddLocalDeliveryClove(NewDataMessage([]byte(payload)), 1))
 	cloves, err := builder.BuildClovePayloads()
 	require.NoError(t, err)
-	msg, err := p.EncryptToPeer(to.dest, to.GetPublicKey(), cloves)
+	msg, _, err := p.EncryptToPeer(to.dest, to.GetPublicKey(), cloves, nil)
 	require.NoError(t, err)
 	return msg
 }
@@ -126,4 +126,38 @@ func TestEncryptToPeer_PeerRestarts(t *testing.T) {
 	bob = start()
 	assert.True(t, alice.receive(t, bob.encryptTo(t, alice, "I am back"), "I am back"))
 	bob.receive(t, alice.encryptTo(t, bob, "welcome back"), "welcome back")
+}
+
+func TestEncryptToPeer_ReportsAcknowledgedMessages(t *testing.T) {
+	alice, bob := newGarlicPeer(t, "alice"), newGarlicPeer(t, "bob")
+	acked := make(map[string]int)
+	send := func(from, to garlicPeer, text string) (msg []byte, requested bool) {
+		builder, err := NewGarlicBuilderWithDefaults()
+		require.NoError(t, err)
+		require.NoError(t, builder.AddLocalDeliveryClove(NewDataMessage([]byte(text)), 1))
+		cloves, err := builder.BuildClovePayloads()
+		require.NoError(t, err)
+		msg, requested, err = from.EncryptToPeer(to.dest, to.GetPublicKey(), cloves, func() { acked[text]++ })
+		require.NoError(t, err)
+		return msg, requested
+	}
+
+	msg, requested := send(alice, bob, "open")
+	assert.False(t, requested, "a New Session message cannot ask")
+	bob.receive(t, msg, "open")
+	msg, requested = send(bob, alice, "answer")
+	assert.False(t, requested, "a New Session Reply cannot ask")
+	alice.receive(t, msg, "answer")
+
+	msg, requested = send(alice, bob, "from alice")
+	assert.True(t, requested)
+	bob.receive(t, msg, "from alice")
+	_, requested = send(alice, bob, "lost")
+	assert.True(t, requested)
+	msg, requested = send(bob, alice, "from bob")
+	assert.True(t, requested)
+	alice.receive(t, msg, "from bob")
+	bob.receive(t, alice.encryptTo(t, bob, "done"), "done")
+
+	assert.Equal(t, map[string]int{"from alice": 1, "from bob": 1}, acked)
 }

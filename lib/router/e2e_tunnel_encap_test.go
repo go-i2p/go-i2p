@@ -248,14 +248,14 @@ type encapLeaseResolver struct {
 	blankTarget bool
 }
 
-func (s *encapLeaseResolver) ResolveLease(_ common.Hash) (i2cp.LeaseTarget, error) {
+func (s *encapLeaseResolver) ResolveLeases(_ common.Hash) ([]i2cp.LeaseTarget, error) {
 	if s.err != nil {
-		return i2cp.LeaseTarget{}, s.err
+		return nil, s.err
 	}
 	if s.blankTarget {
-		return i2cp.LeaseTarget{}, nil
+		return []i2cp.LeaseTarget{{}}, nil
 	}
-	return s.target, nil
+	return []i2cp.LeaseTarget{s.target}, nil
 }
 
 // TestE2E_I2CPBytesCrossRealTunnelRelays is the honest version of the outbound

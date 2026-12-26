@@ -25,9 +25,9 @@ func peerLeaseSet(t *testing.T) (common.Hash, []byte) {
 
 type unusedResolver struct{ t *testing.T }
 
-func (r unusedResolver) ResolveLease(common.Hash) (LeaseTarget, error) {
-	r.t.Error("looked up the lease in the NetDB")
-	return LeaseTarget{}, ErrNoLease
+func (r unusedResolver) ResolveLeases(common.Hash) ([]LeaseTarget, error) {
+	r.t.Error("looked up the leases in the NetDB")
+	return nil, ErrNoLease
 }
 
 func (r unusedResolver) ResolveDestination(common.Hash) ([32]byte, error) {
@@ -48,9 +48,9 @@ func TestReceivedLeaseSetIsUsed(t *testing.T) {
 
 	router := NewMessageRouter(nil, nil)
 	router.SetLeaseResolver(unusedResolver{t})
-	target, err := router.resolveDestinationLease(session, hash)
+	targets, err := router.resolveDestinationLeases(session, hash)
 	require.NoError(t, err)
-	assert.Equal(t, ls.Leases()[0].TunnelID(), target.TunnelID)
+	assert.Equal(t, ls.Leases()[0].TunnelID(), targets[0].TunnelID)
 
 	server := &Server{}
 	server.SetDestinationResolver(unusedResolver{t})

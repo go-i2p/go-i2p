@@ -1306,7 +1306,7 @@ func (p *Pool) logBuildFailure(err error, retry, maxRetries int, req *BuildTunne
 // preferring the first or last tunnel.
 func (p *Pool) SelectTunnel() *TunnelState {
 	// Lock-free read of cached active tunnels
-	active := p.withoutExpired(p.getActiveTunnels())
+	active := p.UsableTunnels()
 	if len(active) == 0 {
 		log.WithFields(logger.Fields{
 			"at":          "(Pool) SelectTunnel",
@@ -1323,6 +1323,11 @@ func (p *Pool) SelectTunnel() *TunnelState {
 	// panics for n >= 1, which the len check above guarantees.
 	index := rand.UintN(uint(len(active)))
 	return active[index]
+}
+
+// UsableTunnels returns the active tunnels that have not reached their lifetime.
+func (p *Pool) UsableTunnels() []*TunnelState {
+	return p.withoutExpired(p.getActiveTunnels())
 }
 
 // withoutExpired leaves out tunnels past their lifetime, which their hops have
