@@ -592,9 +592,10 @@ func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msg
 
 	var payloads [][]byte
 	var leaseSets []*i2np.DatabaseStore
+	var sender *[32]byte
 	err := session.WithGarlicSessions(func(decryptor *i2np.GarlicSessionManager) error {
 		var err error
-		payloads, leaseSets, err = i2np.ExtractInboundGarlic(decryptor, inner.GetData())
+		payloads, leaseSets, sender, err = i2np.ExtractInboundGarlic(decryptor, inner.GetData())
 		return err
 	})
 	if err != nil {
@@ -607,7 +608,7 @@ func (h *InboundMessageHandler) extractClientPayloads(session *i2cp.Session, msg
 	}
 
 	for _, store := range leaseSets {
-		if err := session.StoreReceivedLeaseSet(store.GetStoreKey(), store.GetStoreData()); err != nil {
+		if err := session.StoreReceivedLeaseSet(store.GetStoreKey(), store.GetStoreData(), sender); err != nil {
 			log.WithError(err).WithField("session_id", sessionID).Debug("ignoring LeaseSet sent by a peer")
 		}
 	}

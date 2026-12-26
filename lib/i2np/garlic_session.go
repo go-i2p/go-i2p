@@ -3,7 +3,9 @@ package i2np
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -237,6 +239,32 @@ func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]
 	return msg, true
 }
 
+var errNoCloves = errors.New("ratchet payload contains no GarlicClove block")
+
+// maxReplyDelay is when we give up on a reply that could not be sent.
+const maxReplyDelay = 10 * time.Second
+
+// OverdueReplies returns the peers that wait for a reply which the client has
+// not sent in time.
+func (sm *GarlicSessionManager) OverdueReplies() []noiseratchet.ResponseOwed {
+	return slices.DeleteFunc(sm.inner.SweepResponses(), func(r noiseratchet.ResponseOwed) bool {
+		return r.OverdueBy > maxReplyDelay
+	})
+}
+
+// EncryptEmptyReply encrypts a reply without any cloves.
+func (sm *GarlicSessionManager) EncryptEmptyReply(to noiseratchet.ResponseOwed) ([]byte, error) {
+	padding := noiseratchet.NewPaddingBlock(rand.Intn(16))
+	payload, err := noiseratchet.NSReplyPayloadBuilder().AddBlock(padding).Build()
+	if err != nil {
+		return nil, oops.Wrapf(err, "failed to build empty reply")
+	}
+	if msg, ok := sm.replyOnce(to.PeerHash, payload); ok {
+		return msg, nil
+	}
+	return sm.inner.EncryptGarlicMessage(to.PeerHash, to.PeerKey, payload)
+}
+
 // noteNewSession allows another reply once a New Session replaces the old one.
 func (sm *GarlicSessionManager) noteNewSession(peerHash [32]byte) {
 	sm.repliedMu.Lock()
@@ -416,7 +444,7 @@ func extractGarlicFromPayload(payload []byte) ([][]byte, error) {
 	}
 
 	if len(cloves) == 0 {
-		return nil, oops.Errorf("ratchet payload contains no GarlicClove block")
+		return nil, errNoCloves
 	}
 
 	log.WithFields(logger.Fields{
@@ -594,7 +622,7 @@ func WrapInGarlicMessage(encryptedGarlic []byte) (*BaseI2NPMessage, error) {
 // per Data clove found. Non-Data cloves (e.g. status/delivery cloves) are
 // skipped. Returns an error if decryption fails or no Data clove is present.
 func ExtractDataPayloadsFromInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) ([][]byte, error) {
-	payloads, _, err := ExtractInboundGarlic(sm, encryptedGarlic)
+	payloads, _, _, err := ExtractInboundGarlic(sm, encryptedGarlic)
 	if err == nil && len(payloads) == 0 {
 		err = oops.Errorf("inbound garlic contained no Data cloves")
 	}
@@ -602,31 +630,34 @@ func ExtractDataPayloadsFromInboundGarlic(sm *GarlicSessionManager, encryptedGar
 }
 
 // ExtractInboundGarlic decrypts a garlic message for a client and returns the
-// payloads of its Data cloves and the LeaseSets the sender attached.
-func ExtractInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) ([][]byte, []*DatabaseStore, error) {
+// payloads of its Data cloves and the LeaseSets the sender attached. sender is
+// the hash of the sender's key if the message opened a garlic session.
+func ExtractInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) (payloads [][]byte, leaseSets []*DatabaseStore, sender *[32]byte, err error) {
 	if sm == nil {
-		return nil, nil, oops.Errorf("nil garlic session manager")
+		return nil, nil, nil, oops.Errorf("nil garlic session manager")
 	}
 	if len(encryptedGarlic) == 0 {
-		return nil, nil, oops.Errorf("empty garlic ciphertext")
+		return nil, nil, nil, oops.Errorf("empty garlic ciphertext")
 	}
 
 	ciphertext, err := stripGarlicLengthPrefixIfPresent(encryptedGarlic, 0)
 	if err != nil {
-		return nil, nil, oops.Wrapf(err, "failed to strip garlic length prefix")
+		return nil, nil, nil, oops.Wrapf(err, "failed to strip garlic length prefix")
 	}
 
-	decrypted, _, _, err := sm.DecryptGarlicMessage(ciphertext)
+	decrypted, _, sender, err := sm.DecryptGarlicMessage(ciphertext)
+	if errors.Is(err, errNoCloves) {
+		// The peer only acknowledged something or replaced a key.
+		return nil, nil, nil, nil
+	}
 	if err != nil {
-		return nil, nil, oops.Wrapf(err, "failed to decrypt inbound garlic")
+		return nil, nil, nil, oops.Wrapf(err, "failed to decrypt inbound garlic")
 	}
 
 	// Each decrypted entry is a single spec-compliant clove payload
 	// (DeliveryInstructions + 9-byte short I2NP header + body-to-end), one per
 	// type-11 GarlicClove block, so it is parsed with parseECIESGarlicClove —
 	// the same code path used by the production garlic processor.
-	var payloads [][]byte
-	var leaseSets []*DatabaseStore
 	for _, cloveBytes := range decrypted {
 		garlic, err := ParseECIESGarlicClove(cloveBytes)
 		if err != nil {
@@ -644,9 +675,9 @@ func ExtractInboundGarlic(sm *GarlicSessionManager, encryptedGarlic []byte) ([][
 	}
 
 	if len(payloads) == 0 && len(leaseSets) == 0 {
-		return nil, nil, oops.Errorf("inbound garlic contained no Data or LeaseSet cloves")
+		return nil, nil, nil, oops.Errorf("inbound garlic contained no Data or LeaseSet cloves")
 	}
-	return payloads, leaseSets, nil
+	return payloads, leaseSets, sender, nil
 }
 
 func extractLeaseSetClove(clove GarlicClove) (*DatabaseStore, bool) {
