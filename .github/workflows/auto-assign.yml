@@ -2,7 +2,8 @@ name: Auto Assign
 on:
   issues:
     types: [opened]
-  pull_request:
+  # pull_request gives PRs from forks a read-only token. Never check out PR code here.
+  pull_request_target:
     types: [opened]
 jobs:
   run:
