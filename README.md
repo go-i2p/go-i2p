@@ -262,6 +262,32 @@ so a reader never sees a partial write. It is written even when the network
 publish fails, which is what makes a router observable on a network with no
 floodfill routers.
 
+## HTTP proxy
+
+The router has an HTTP proxy for web browsers. It is off by default:
+
+```shell
+go-i2p --httpproxy.enabled
+```
+
+```yaml
+# or in $HOME/.go-i2p/config.yaml
+httpproxy:
+  enabled: true
+  address: "localhost:4444"
+  # outproxy: "outproxy.example.i2p"
+```
+
+Set `localhost:4444` as the HTTP and HTTPS proxy of the browser. Requests to
+`.i2p` sites go straight to them, all other sites are opened through the
+outproxy, or refused if there is none. Headers that tell something about the
+user, such as the browser's name and language, are removed or replaced like Java
+I2P does. With HTTPS the proxy can't see or change them. Use a browser made for
+privacy, a normal one can be recognized in other ways.
+
+The proxy has no password, so leave it on a loopback address. It needs I2CP over
+TCP, which is the default.
+
 ## I2PControl TLS
 
 `i2pcontrol.use_https` serves I2PControl over HTTPS. With no `cert_file` and no

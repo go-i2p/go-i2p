@@ -178,3 +178,20 @@ func TestBindAllRejectsUnregisteredFlag(t *testing.T) {
 	require.Error(t, err, "binding a nonexistent flag must error")
 	assert.Contains(t, err.Error(), "not registered")
 }
+
+// TestHTTPProxyFlagsReachTheirViperKeys proves the --httpproxy flags are bound to
+// the keys lib/config reads.
+func TestHTTPProxyFlagsReachTheirViperKeys(t *testing.T) {
+	cmd := &cobra.Command{Use: "go-i2p-test"}
+	v := viper.New()
+	RegisterAll(cmd)
+	require.NoError(t, BindAll(cmd, v))
+	assert.False(t, v.GetBool("httpproxy.enabled"))
+
+	require.NoError(t, cmd.PersistentFlags().Set("httpproxy.enabled", "true"))
+	require.NoError(t, cmd.PersistentFlags().Set("httpproxy.address", "127.0.0.1:4445"))
+	require.NoError(t, cmd.PersistentFlags().Set("httpproxy.outproxy", "outproxy.i2p"))
+	assert.True(t, v.GetBool("httpproxy.enabled"))
+	assert.Equal(t, "127.0.0.1:4445", v.GetString("httpproxy.address"))
+	assert.Equal(t, "outproxy.i2p", v.GetString("httpproxy.outproxy"))
+}

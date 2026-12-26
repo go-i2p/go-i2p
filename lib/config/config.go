@@ -77,6 +77,7 @@ func setDefaults() {
 	setBootstrapDefaults(defaults)
 	setI2CPDefaults(defaults)
 	setI2PControlDefaults(defaults)
+	setHTTPProxyDefaults(defaults)
 	setTunnelDefaults(defaults)
 	setTransportDefaults(defaults)
 	setPerformanceDefaults(defaults)
@@ -189,6 +190,15 @@ func setI2PControlDefaults(defaults ConfigDefaults) {
 	})
 }
 
+// setHTTPProxyDefaults configures HTTP proxy viper defaults.
+func setHTTPProxyDefaults(defaults ConfigDefaults) {
+	applyViperDefaults([]viperDefault{
+		{"httpproxy.enabled", defaults.HTTPProxy.Enabled},
+		{"httpproxy.address", defaults.HTTPProxy.Address},
+		{"httpproxy.outproxy", defaults.HTTPProxy.Outproxy},
+	})
+}
+
 // setTunnelDefaults configures tunnel management viper defaults.
 func setTunnelDefaults(defaults ConfigDefaults) {
 	applyViperDefaults([]viperDefault{
@@ -278,6 +288,7 @@ func NewRouterConfigFromViper() (*RouterConfig, error) {
 		Bootstrap:                 bootstrap,
 		I2CP:                      buildI2CPConfig(),
 		I2PControl:                buildI2PControlConfig(),
+		HTTPProxy:                 buildHTTPProxyConfig(),
 		MaxBandwidth:              viper.GetUint64("router.max_bandwidth"),
 		MaxBandwidthIn:            viper.GetUint64("router.max_bandwidth_in"),
 		MaxBandwidthOut:           viper.GetUint64("router.max_bandwidth_out"),
@@ -310,6 +321,7 @@ func CurrentConfig() ConfigDefaults {
 		Bootstrap:   currentBootstrapConfig(),
 		I2CP:        currentI2CPConfig(),
 		I2PControl:  currentI2PControlConfig(),
+		HTTPProxy:   *buildHTTPProxyConfig(),
 		Tunnel:      *buildTunnelConfig(),
 		Transport:   *buildTransportConfig(),
 		Performance: *buildPerformanceConfig(),
@@ -461,6 +473,15 @@ func buildI2PControlConfig() *I2PControlConfig {
 		AllowPlaintextNonLoopback:       viper.GetBool("i2pcontrol.allow_plaintext_non_loopback"),
 		AllowDefaultPasswordNonLoopback: viper.GetBool("i2pcontrol.allow_default_password_non_loopback"),
 		CORSAllowedOrigins:              viper.GetStringSlice("i2pcontrol.cors_allowed_origins"),
+	}
+}
+
+// buildHTTPProxyConfig creates an HTTPProxyConfig from current viper settings.
+func buildHTTPProxyConfig() *HTTPProxyConfig {
+	return &HTTPProxyConfig{
+		Enabled:  viper.GetBool("httpproxy.enabled"),
+		Address:  viper.GetString("httpproxy.address"),
+		Outproxy: viper.GetString("httpproxy.outproxy"),
 	}
 }
 

@@ -106,6 +106,12 @@ func (r *Router) mainloop() {
 	r.startIntroducerSelector()
 	log.WithField("at", "mainloop").Debug("step 7c: starting reachability loop")
 	r.startReachabilityLoop()
+	log.WithField("at", "mainloop").Debug("step 7d: starting HTTP proxy")
+	if err := r.startHTTPProxy(); err != nil {
+		r.startupErr <- oops.Wrapf(err, "HTTP proxy startup failed")
+		r.Stop()
+		return
+	}
 
 	// Signal Start() that all startup-critical initialization succeeded
 	log.WithField("at", "mainloop").Debug("signaling startup success")

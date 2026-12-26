@@ -42,12 +42,16 @@ github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f h1:6krw9lSJVgl
 github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f/go.mod h1:i1aSJTkQPPIXK0+i9IjyIsaVLeG63v7uXkXKFlRO/z4=
 github.com/go-i2p/elgamal v0.1.70001 h1:VJhHyf2k6wXAUvxTGKp+79RdT6XckcldHeXaOks4f9E=
 github.com/go-i2p/elgamal v0.1.70001/go.mod h1:rLYRtKMa6JbkiYzSkJhfu8kYe+Xadq/l4Hr4tryEE8M=
+github.com/go-i2p/go-i2cp v0.1.70002-0.20261226185610-03659634144c h1:p1YBv/qhRcBA95+4SlWvw/AsPl2zors+ZCjC7LWdQ/o=
+github.com/go-i2p/go-i2cp v0.1.70002-0.20261226185610-03659634144c/go.mod h1:lWbXBJp4My+u6l50dzLAi3P7wj5tzP+cGV/BPrDnYgI=
 github.com/go-i2p/go-i2pcontrol v0.1.9-0.20260607233455-950087a3858f h1:FJJXgN8/jrNptI5wz9MX7axrgQxq8/z+FSeoMt0ipAA=
 github.com/go-i2p/go-i2pcontrol v0.1.9-0.20260607233455-950087a3858f/go.mod h1:+jmWmXsfpg9fVmNmaLFCykYyxkYphdrLRD54UwNw2Qs=
 github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928 h1:VgfHe1UIY/Vz7bK+jFkBKYEIho1Hi22rBUxV5GIoW80=
 github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928/go.mod h1:Kx7NH+iZ8aZyasAxczkjd8pwZP3hwKN0ZgRgB0rQ6Ac=
 github.com/go-i2p/go-noise v0.1.70002-0.20261226113558-97cbd3191edc h1:sBfRvhgcVCb10+4Hb8Iu/VAEQplu7aw3qpk8bwtPsuA=
 github.com/go-i2p/go-noise v0.1.70002-0.20261226113558-97cbd3191edc/go.mod h1:mefGfK8aTacVvVe/LaGf1UX7SkJpXVDaxqH92pgncqQ=
+github.com/go-i2p/go-streaming v0.1.70002-0.20261226210337-c04d92ce1acd h1:Avami3GX3v7gUWTDa+PQLJfl5+AtksTjyoidlbbMbSM=
+github.com/go-i2p/go-streaming v0.1.70002-0.20261226210337-c04d92ce1acd/go.mod h1:n4XnlKoFcMADOhO6d3SQSNybOXOZlWeYSlqE+EFzzwU=
 github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07 h1:rkMmmGV2n/jiu4ryYQHKVsirVeT8o3xy0MyDz+jj6so=
 github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07/go.mod h1:ect8EyQRJWQNjUG4kM+OOlXzSzvsoTcpoE6p0/0EGc4=
 github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991 h1:5qIE8+MPRvoq2yQUwBgEdyWR5VhSbxmRYBGbLVNDxfY=

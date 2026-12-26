@@ -21,6 +21,7 @@ func RegisterAll(cmd *cobra.Command) {
 	registerBootstrapFlags(cmd)
 	registerI2CPFlags(cmd)
 	registerI2PControlFlags(cmd)
+	registerHTTPProxyFlags(cmd)
 	registerTransportFlags(cmd)
 	registerTunnelFlags(cmd)
 	registerPerformanceFlags(cmd)
@@ -37,6 +38,7 @@ func BindAll(cmd *cobra.Command, v *viper.Viper) error {
 		bindBootstrapFlags,
 		bindI2CPFlags,
 		bindI2PControlFlags,
+		bindHTTPProxyFlags,
 		bindTransportFlags,
 		bindTunnelFlags,
 		bindPerformanceFlags,
@@ -234,6 +236,16 @@ func registerI2PControlFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Duration("i2pcontrol.token-expiration",
 		defaultCfg.TokenExpiration,
 		"How long authentication tokens remain valid")
+}
+
+func registerHTTPProxyFlags(cmd *cobra.Command) {
+	defaultCfg := config.DefaultHTTPProxyConfig()
+	cmd.PersistentFlags().Bool("httpproxy.enabled", defaultCfg.Enabled,
+		"Enable HTTP proxy for web browsers")
+	cmd.PersistentFlags().String("httpproxy.address", defaultCfg.Address,
+		"HTTP proxy listen address (host:port)")
+	cmd.PersistentFlags().String("httpproxy.outproxy", defaultCfg.Outproxy,
+		"The .i2p host of the proxy for sites outside of I2P (default: only .i2p sites)")
 }
 
 func registerTransportFlags(cmd *cobra.Command) {
@@ -464,6 +476,14 @@ func bindI2PControlFlags(cmd *cobra.Command, v *viper.Viper) error {
 		{"i2pcontrol.cert_file", "i2pcontrol.cert-file"},
 		{"i2pcontrol.key_file", "i2pcontrol.key-file"},
 		{"i2pcontrol.token_expiration", "i2pcontrol.token-expiration"},
+	})
+}
+
+func bindHTTPProxyFlags(cmd *cobra.Command, v *viper.Viper) error {
+	return bindPairs(cmd, v, [][2]string{
+		{"httpproxy.enabled", "httpproxy.enabled"},
+		{"httpproxy.address", "httpproxy.address"},
+		{"httpproxy.outproxy", "httpproxy.outproxy"},
 	})
 }
 

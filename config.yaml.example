@@ -226,6 +226,17 @@ i2cp:
   # Maximum time to wait for client writes
   write_timeout: 30s
 
+# HTTP Proxy Configuration
+# Proxy for web browsers. Needs I2CP to be enabled, with network "tcp"
+httpproxy:
+  # Enable the HTTP proxy
+  enabled: false
+  # Listen address. The proxy has no password, so keep it on loopback
+  address: "localhost:4444"
+  # The .i2p host of the proxy for sites outside of I2P
+  # Leave empty to open only .i2p sites
+  outproxy: ""
+
 # I2PControl RPC Server Configuration
 # I2PControl provides a JSON-RPC 2.0 API for monitoring router status
 # Useful for development, debugging, and integration with monitoring tools

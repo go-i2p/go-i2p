@@ -13,6 +13,7 @@ import (
 	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/crypto/types"
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/httpproxy"
 	"github.com/go-i2p/go-i2p/lib/i2cp"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/keys"
@@ -90,6 +91,10 @@ type Router struct {
 
 	// i2pcontrolServer provides RPC monitoring interface
 	i2pcontrolServer I2PControlServer
+
+	// httpProxy is the proxy for web browsers, and httpProxyClient its I2CP client
+	httpProxy       *httpproxy.Server
+	httpProxyClient *httpproxy.Client
 
 	// bandwidthTracker tracks bandwidth usage and calculates rolling averages
 	bandwidthTracker *BandwidthTracker

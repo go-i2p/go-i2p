@@ -33,6 +33,7 @@ func logShutdownStep(step int, reason, message string) {
 
 // stopAllSubsystems shuts down all router subsystems in the correct order.
 func (r *Router) stopAllSubsystems() {
+	r.stopHTTPProxy()
 	r.stopTunnelManager()
 	r.stopBandwidthTracker()
 	r.stopCongestionMonitor()

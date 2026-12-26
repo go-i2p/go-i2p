@@ -34,6 +34,9 @@ type ConfigDefaults struct {
 	// I2PControl RPC server defaults
 	I2PControl I2PControlDefaults
 
+	// HTTP proxy defaults
+	HTTPProxy HTTPProxyConfig
+
 	// Tunnel defaults
 	Tunnel TunnelDefaults
 
@@ -486,6 +489,7 @@ func Defaults() ConfigDefaults {
 		Bootstrap:   buildBootstrapDefaults(workingDir),
 		I2CP:        buildI2CPDefaults(),
 		I2PControl:  buildI2PControlDefaults(),
+		HTTPProxy:   DefaultHTTPProxyConfig(),
 		Tunnel:      buildTunnelDefaults(),
 		Transport:   buildTransportDefaults(),
 		Performance: buildPerformanceDefaults(),
@@ -662,6 +666,7 @@ func runConfigValidators(cfg ConfigDefaults) error {
 		func() error { return validateBootstrap(cfg.Bootstrap) },
 		func() error { return validateI2CP(cfg.I2CP) },
 		func() error { return validateI2PControl(cfg.I2PControl) },
+		func() error { return validateHTTPProxy(cfg) },
 		func() error { return validateTunnel(cfg.Tunnel) },
 		func() error { return validateTransport(cfg.Transport) },
 		func() error { return validatePerformance(cfg.Performance) },

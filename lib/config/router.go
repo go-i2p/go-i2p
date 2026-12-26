@@ -87,6 +87,8 @@ type RouterConfig struct {
 	I2CP *I2CPConfig
 	// I2PControl RPC server configuration
 	I2PControl *I2PControlConfig
+	// HTTP proxy configuration
+	HTTPProxy *HTTPProxyConfig
 	// MaxBandwidth is the maximum bandwidth limit in bytes per second.
 	// Default: 1048576 (1 MB/s). Set to 0 for unlimited.
 	MaxBandwidth uint64
@@ -217,6 +219,7 @@ var defaultRouterConfig = &RouterConfig{
 	Bootstrap:                 &DefaultBootstrapConfig,
 	I2CP:                      &DefaultI2CPConfig,
 	I2PControl:                defaultI2PControlConfigPtr(),
+	HTTPProxy:                 defaultHTTPProxyConfigPtr(),
 	BaseDir:                   defaultBase(),
 	WorkingDir:                defaultConfig(),
 	RouterInfoFile:            defaultRouterInfoFilePath(),
@@ -235,6 +238,12 @@ var defaultRouterConfig = &RouterConfig{
 
 func defaultI2PControlConfigPtr() *I2PControlConfig {
 	cfg := DefaultI2PControlConfig()
+	return &cfg
+}
+
+// defaultHTTPProxyConfigPtr returns a pointer to a fresh default HTTPProxyConfig.
+func defaultHTTPProxyConfigPtr() *HTTPProxyConfig {
+	cfg := DefaultHTTPProxyConfig()
 	return &cfg
 }
 
@@ -343,6 +352,7 @@ func copyNestedConfigs(dst, src *RouterConfig) {
 	dst.Bootstrap = copyBootstrapConfig(src.Bootstrap)
 	dst.I2CP = copyPtr(src.I2CP)
 	dst.I2PControl = copyPtr(src.I2PControl)
+	dst.HTTPProxy = copyPtr(src.HTTPProxy)
 	dst.Tunnel = copyPtr(src.Tunnel)
 	dst.Transport = copyPtr(src.Transport)
 	dst.Performance = copyPtr(src.Performance)
