@@ -116,3 +116,36 @@ func TestSendPaths_PrefersLeasesThatLast(t *testing.T) {
 		require.Equal(t, leases[0], lease)
 	}
 }
+
+func TestSendPaths_StaysWithRouterThatAnswers(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+	key, otherKey := [32]byte{1}, [32]byte{2}
+	otherLeases := []LeaseTarget{{GatewayHash: common.Hash{3}, TunnelID: 30, ExpiresAt: now.Add(9 * time.Minute)}}
+
+	got, gotKey := paths.sameRouter(dest, key, leases, now)
+	require.Equal(t, leases, got)
+	require.Equal(t, key, gotKey)
+	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now)
+	require.Equal(t, otherLeases, got, "a router that has not answered is not kept")
+	require.Equal(t, otherKey, gotKey)
+
+	paths.sameRouter(dest, key, leases, now)
+	out, lease, _ := paths.choose(dest, tunnels, leases, now)
+	path := newSendPath(out, lease)
+	paths.sent(dest, path, true, now)
+	paths.acked(dest, path, now)
+
+	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now)
+	assert.Equal(t, leases, got)
+	assert.Equal(t, key, gotKey)
+
+	got, _ = paths.sameRouter(dest, otherKey, otherLeases, now.Add(6*time.Minute))
+	assert.Equal(t, leases[:1], got, "expired leases must not be used")
+
+	paths.sent(dest, path, true, now)
+	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now.Add(pathAckTimeout))
+	assert.Equal(t, otherLeases, got, "a router that stops answering is not kept")
+	assert.Equal(t, otherKey, gotKey)
+}

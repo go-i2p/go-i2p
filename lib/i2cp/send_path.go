@@ -2,6 +2,7 @@ package i2cp
 
 import (
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,6 +40,9 @@ func newSendPath(t *tunnel.TunnelState, lease LeaseTarget) sendPath {
 
 // destinationPath is the path in use to a destination.
 type destinationPath struct {
+	key      [32]byte      // encryption key of the router we talk to
+	leases   []LeaseTarget // leases of that router
+	answered bool          // whether that router acknowledges messages
 	path     sendPath
 	kept     bool                   // whether path is to be used again
 	ackedAt  time.Time              // last acknowledgement on path
@@ -54,6 +58,37 @@ type sendPaths struct {
 	dests map[common.Hash]*destinationPath
 }
 
+// sameRouter returns the leases to choose from and the encryption key that goes
+// with them. A multihomed destination has several routers, which publish
+// different LeaseSets. The one that acknowledges our messages is kept while it
+// has live leases, because the others don't know our connections.
+func (s *sendPaths) sameRouter(dest common.Hash, key [32]byte, leases []LeaseTarget, now time.Time) ([]LeaseTarget, [32]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	d := s.destination(dest, now)
+	d.checkAck(now)
+	if d.key != key && d.answered {
+		live := slices.DeleteFunc(slices.Clone(d.leases), func(l LeaseTarget) bool { return !l.ExpiresAt.After(now) })
+		if len(live) > 0 {
+			return live, d.key
+		}
+	}
+	if d.key != key {
+		d.key, d.answered = key, false
+	}
+	d.leases = leases
+	return leases, key
+}
+
+// checkAck gives up the path in use if an acknowledgement is overdue.
+func (d *destinationPath) checkAck(now time.Time) {
+	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= pathAckTimeout {
+		d.failed[d.path] = now
+		d.kept, d.answered = false, false
+	}
+}
+
 // choose returns the tunnel and lease for the next message to dest, and whether
 // dest should acknowledge it. Neither list may be empty.
 func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leases []LeaseTarget, now time.Time) (*tunnel.TunnelState, LeaseTarget, bool) {
@@ -61,10 +96,7 @@ func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leas
 	defer s.mu.Unlock()
 
 	d := s.destination(dest, now)
-	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= pathAckTimeout {
-		d.failed[d.path] = now
-		d.kept = false
-	}
+	d.checkAck(now)
 	if d.kept {
 		for _, t := range tunnels {
 			for _, lease := range leases {
@@ -160,5 +192,6 @@ func (s *sendPaths) acked(dest common.Hash, path sendPath, now time.Time) {
 	delete(d.failed, path)
 	if d.path == path {
 		d.ackedAt, d.askedAt = now, time.Time{}
+		d.answered = true
 	}
 }
