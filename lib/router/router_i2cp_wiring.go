@@ -1,6 +1,8 @@
 package router
 
 import (
+	"path/filepath"
+
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/go-i2p/lib/i2cp"
 	"github.com/go-i2p/go-i2p/lib/i2np"
@@ -135,6 +137,9 @@ func (r *Router) configureI2CPPeerSelector(server *i2cp.Server) {
 	log.WithFields(logger.Fields{"at": "configureI2CPServerInfrastructure"}).Debug("I2CP server: peer selector configured")
 }
 
+// addressBookDir is where users put their own hosts.txt files, in the working directory.
+const addressBookDir = "addressbook"
+
 // configureI2CPHostnameResolver creates and sets the hostname resolver for I2CP.
 func (r *Router) configureI2CPHostnameResolver(server *i2cp.Server) {
 	hostResolver, err := naming.NewHostsTxtResolver()
@@ -150,6 +155,10 @@ func (r *Router) configureI2CPHostnameResolver(server *i2cp.Server) {
 	// alongside #55.
 	if r.netdb != nil {
 		hostResolver.SetNetDB(r.netdb)
+	}
+
+	if err := hostResolver.LoadAddressBooksFromDir(filepath.Join(r.cfg.WorkingDir, addressBookDir)); err != nil {
+		log.WithError(err).Warn("Failed to load address books")
 	}
 
 	server.SetHostnameResolver(hostResolver)

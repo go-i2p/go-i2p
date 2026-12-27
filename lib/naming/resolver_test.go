@@ -317,6 +317,20 @@ func TestAddHostsFile_NotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestAddHostsFile_Properties verifies that the properties address book servers
+// put after a destination don't make the entry invalid.
+func TestAddHostsFile_Properties(t *testing.T) {
+	r, err := NewHostsTxtResolver()
+	require.NoError(t, err)
+	path := t.TempDir() + "/hosts.txt"
+	require.NoError(t, os.WriteFile(path, []byte("host1.i2p=AAAA#!date=1700000000#sig=abc\n"), 0o644))
+	require.NoError(t, r.AddHostsFile(path))
+
+	dest, err := r.ResolveHostname("host1.i2p")
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0, 0, 0}, dest)
+}
+
 func TestLoadAddressBooksFromDir(t *testing.T) {
 	r, err := NewHostsTxtResolver()
 	require.NoError(t, err)

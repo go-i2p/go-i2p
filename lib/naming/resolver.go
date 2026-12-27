@@ -101,7 +101,9 @@ func parseHostsLine(line string) (string, []byte, error) {
 	}
 
 	hostname := strings.TrimSpace(line[:idx])
-	b64dest := strings.TrimSpace(line[idx+1:])
+	// Address book servers add properties after the destination: name=dest#!key=value
+	b64dest, _, _ := strings.Cut(line[idx+1:], "#!")
+	b64dest = strings.TrimSpace(b64dest)
 
 	if hostname == "" {
 		return "", nil, oops.Errorf("empty hostname")

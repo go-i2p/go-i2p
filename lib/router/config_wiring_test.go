@@ -11,9 +11,12 @@
 package router
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/i2cp"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,4 +82,21 @@ func TestWireParticipantManager_UsesOperatorConfig(t *testing.T) {
 
 	assert.Equal(t, 777, r.participantManager.MaxParticipants(),
 		"participant manager must use the operator's max_participating_tunnels, not the default 15000")
+}
+
+// TestAddressBookWiring verifies that I2CP clients can look up names from hosts
+// files in the working directory.
+func TestAddressBookWiring(t *testing.T) {
+	r := &Router{cfg: &config.RouterConfig{WorkingDir: t.TempDir()}}
+	dir := filepath.Join(r.cfg.WorkingDir, "addressbook")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "hosts.txt"), []byte("mine.i2p=AAAA\n"), 0o644))
+
+	server, err := i2cp.NewServer(i2cp.DefaultServerConfig())
+	require.NoError(t, err)
+	r.configureI2CPHostnameResolver(server)
+
+	dest, err := server.HostnameResolver().ResolveHostname("mine.i2p")
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0, 0, 0}, dest)
 }
