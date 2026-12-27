@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strings"
 	"time"
 
+	"github.com/go-i2p/common/base32"
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/destination"
 	"github.com/go-i2p/common/encrypted_leaseset"
@@ -824,11 +826,31 @@ func logHostLookupRequest(sessionID uint16, lookupMsg *HostLookupPayload) {
 	}).Debug("host_lookup_requested")
 }
 
+// hashFromB32Address returns the destination hash that a .b32.i2p address stands
+// for. The longer addresses of encrypted LeaseSets don't contain one.
+func hashFromB32Address(address string) (hash common.Hash, ok bool) {
+	name, ok := strings.CutSuffix(strings.ToLower(strings.TrimSpace(address)), ".b32.i2p")
+	if !ok {
+		return hash, false
+	}
+	decoded, err := base32.DecodeStringSafeNoPadding(strings.TrimRight(name, "="))
+	if err != nil || len(decoded) != len(hash) {
+		return hash, false
+	}
+	return common.Hash(decoded), true
+}
+
 // handleHostnameLookup handles hostname lookup type.
 // If a HostnameResolver is configured, the hostname is resolved via the resolver.
 // Otherwise returns HostReplyFailure: the spec has no "feature not implemented"
 // code for hostname lookups, and codes 2-7 each mean something a client acts on.
 func (s *Server) handleHostnameLookup(lookupMsg *HostLookupPayload) *HostReplyPayload {
+	if destHash, ok := hashFromB32Address(lookupMsg.Query); ok {
+		byHash := *lookupMsg
+		byHash.Hash = destHash[:]
+		return s.lookupDestinationByHash(&byHash)
+	}
+
 	if s.hostnameResolver == nil {
 		log.WithFields(logger.Fields{
 			"at":        "i2cp.Server.handleHostLookup",

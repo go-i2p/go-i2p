@@ -23,8 +23,10 @@ package i2cp
 import (
 	"encoding/binary"
 	"net"
+	"strings"
 	"testing"
 
+	"github.com/go-i2p/common/base32"
 	"github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/destination"
 	"github.com/go-i2p/common/lease_set2"
@@ -390,4 +392,25 @@ func destinationBytesForTest(t *testing.T, session *Session) []byte {
 	destBytes, err := session.destination.Bytes()
 	require.NoError(t, err)
 	return destBytes
+}
+
+// TestHostLookupB32Address asserts that a .b32.i2p address sent as a hostname
+// finds a destination that publishes a LeaseSet2.
+func TestHostLookupB32Address(t *testing.T) {
+	session, ls2Bytes := createTestSessionWithLeaseSet(t)
+	defer session.Stop()
+	server, destHash := newHostLookupTestServer(t, session, ls2Bytes)
+
+	name := base32.EncodeToStringNoPadding(destHash[:])
+	for _, query := range []string{name + ".b32.i2p", strings.ToUpper(name) + ".B32.I2P", name + "====.b32.i2p"} {
+		for _, lookupType := range []uint16{HostLookupTypeHostname, HostLookupTypeHostnameWithOptions} {
+			reply := server.handleHostnameLookup(&HostLookupPayload{RequestID: 5, LookupType: lookupType, Query: query})
+			assert.Equal(t, HostReplySuccess, reply.ResultCode, query)
+			assert.Equal(t, destinationBytesForTest(t, session), reply.Destination, query)
+		}
+	}
+	for _, query := range []string{"site.i2p", "abc.b32.i2p", strings.Repeat("a", 56) + ".b32.i2p"} {
+		_, ok := hashFromB32Address(query)
+		assert.False(t, ok, query)
+	}
 }
