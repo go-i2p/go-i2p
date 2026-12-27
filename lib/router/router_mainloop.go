@@ -302,6 +302,9 @@ func (r *Router) handleNewConnection(conn net.Conn) {
 		// transport's and the muxer's session slots. Close the connection as the
 		// router received it too, or the pool fills up with dead entries.
 		session.AppendCleanupCallback(func() { r.closeInboundConnectionAsync(conn) })
+		if t := r.getSSU2Transport(); t != nil {
+			t.AdoptAcceptedSession(peerHash, session)
+		}
 		r.startSessionReader(peerHash, session)
 		sessionLog.Debug("Started monitoring new inbound SSU2 session")
 

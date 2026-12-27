@@ -998,8 +998,27 @@ func (t *SSU2Transport) trackInboundConnection(conn net.Conn) (net.Conn, bool) {
 		t.maybeAutoInitiatePeerTest(ssu2Conn.RemoteAddr())
 	}
 	return transport.NewTrackedConn(conn, func() {
-		t.sessionRegistry.Remove(peerHash)
+		t.removeInboundConnection(peerHash, conn)
 	}), true // Mark as fresh
+}
+
+// removeInboundConnection removes the registry entry of an inbound connection,
+// unless a session has taken it over: that one removes itself when it closes.
+func (t *SSU2Transport) removeInboundConnection(peerHash data.Hash, conn net.Conn) {
+	entry, _ := t.sessionRegistry.Load(peerHash)
+	if owner, accepted := transport.AcceptedConnValue(entry); entry == conn || accepted && owner == conn {
+		t.sessionRegistry.RemoveIfSession(peerHash, entry)
+	}
+}
+
+// AdoptAcceptedSession registers the session the router built on a connection
+// from Accept, so that GetSession reuses it and peer tests find it.
+func (t *SSU2Transport) AdoptAcceptedSession(peerHash data.Hash, session *SSU2Session) {
+	session.AppendCleanupCallback(func() { t.sessionRegistry.RemoveIfSession(peerHash, session) })
+	if t.sessionRegistry.AdoptAccepted(peerHash, net.Conn(session.Conn()), session) && session.GetContext().Err() != nil {
+		// It closed before the callback was in place.
+		t.sessionRegistry.RemoveIfSession(peerHash, session)
+	}
 }
 
 func (t *SSU2Transport) extractPeerHash(conn net.Conn) data.Hash {
