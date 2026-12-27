@@ -456,6 +456,17 @@ func TestIsFloodfillRouter(t *testing.T) {
 	})
 }
 
+// BenchmarkIsFloodfillRouter benchmarks floodfill detection
+func BenchmarkIsFloodfillRouter(b *testing.B) {
+	ri := testutil.CreateSignedTestRouterInfo(b, map[string]string{"caps": "fR"}, nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = IsFloodfillRouter(*ri)
+	}
+}
+
 // BenchmarkCalculateBucket benchmarks bucket calculation
 func BenchmarkCalculateBucket(b *testing.B) {
 	strategy := NewAdaptiveStrategy(common.Hash{})
