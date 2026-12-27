@@ -38,7 +38,8 @@ func newSessionWithLeaseSet(t *testing.T) *Session {
 }
 
 // TestLeaseSetAttachedToMessage verifies that a destination gets our LeaseSet
-// with the first message, as a LOCAL DatabaseStore under our destination hash.
+// with the first message, as a LOCAL DatabaseStore under our destination hash. It
+// has to come before the data, as peers that don't have it yet can't answer.
 func TestLeaseSetAttachedToMessage(t *testing.T) {
 	session := newSessionWithLeaseSet(t)
 	dest, _ := createTestDestAndPubKey()
@@ -46,7 +47,7 @@ func TestLeaseSetAttachedToMessage(t *testing.T) {
 	cloves := sentCloves(t, session, dest, []byte("hello"), 0)
 	require.Len(t, cloves, 2)
 
-	garlic, err := i2np.ParseECIESGarlicClove(cloves[1])
+	garlic, err := i2np.ParseECIESGarlicClove(cloves[0])
 	require.NoError(t, err)
 	assert.Equal(t, byte(0), garlic.Cloves[0].DeliveryInstructions.Flag)
 	assert.Equal(t, i2np.I2NPMessageTypeDatabaseStore, garlic.Cloves[0].Message.Type())
@@ -56,7 +57,7 @@ func TestLeaseSetAttachedToMessage(t *testing.T) {
 	store := i2np.NewDatabaseStore(key, session.CurrentLeaseSet(), i2np.DatabaseStoreTypeLeaseSet2)
 	want, err := store.MarshalPayload()
 	require.NoError(t, err)
-	assert.Equal(t, want, cloves[1][1+i2np.ShortI2NPHeaderSize:])
+	assert.Equal(t, want, cloves[0][1+i2np.ShortI2NPHeaderSize:])
 
 	assert.Len(t, sentCloves(t, session, dest, []byte("again"), 0), 1, "same LeaseSet is not repeated right away")
 

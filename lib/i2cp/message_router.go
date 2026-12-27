@@ -333,7 +333,8 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 		if err != nil {
 			log.WithError(err).WithField("sessionID", session.ID()).Warn("sending message without our LeaseSet")
 		} else if clove != nil {
-			clovePayloads = append(clovePayloads, clove)
+			// Peers handle the cloves in order, and need the LeaseSet to answer.
+			clovePayloads = append([][]byte{clove}, clovePayloads...)
 		}
 	}
 
