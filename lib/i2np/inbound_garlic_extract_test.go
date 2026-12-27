@@ -4,6 +4,7 @@ package i2np
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/go-i2p/crypto/types"
 	"github.com/stretchr/testify/assert"
@@ -118,10 +119,37 @@ func TestExtractInboundGarlic_LeaseSet(t *testing.T) {
 	garlicMsg, err := WrapInGarlicMessage(ciphertext)
 	require.NoError(t, err)
 
-	payloads, leaseSets, err := ExtractInboundGarlic(receiverSM, garlicMsg.GetData())
+	payloads, leaseSets, _, err := ExtractInboundGarlic(receiverSM, garlicMsg.GetData())
 	require.NoError(t, err)
 	assert.Equal(t, [][]byte{[]byte("payload")}, payloads)
 	require.Len(t, leaseSets, 1)
 	assert.Equal(t, store.Key, leaseSets[0].GetStoreKey())
 	assert.Equal(t, []byte("lease set"), leaseSets[0].GetStoreData())
+}
+
+// TestEmptyReply verifies that a peer gets a reply when the client has nothing to
+// send, and that the peer does not take it for a broken message.
+func TestEmptyReply(t *testing.T) {
+	senderSM, receiverSM, receiverPubKey := setupGarlicSenderReceiver(t)
+	builder, err := NewGarlicBuilderWithDefaults()
+	require.NoError(t, err)
+	require.NoError(t, builder.AddLocalDeliveryClove(NewDataMessage([]byte("payload")), 1))
+	ciphertext, err := EncryptGarlicWithBuilder(senderSM, builder, types.SHA256(receiverPubKey[:]), receiverPubKey)
+	require.NoError(t, err)
+	_, _, sender, err := ExtractInboundGarlic(receiverSM, ciphertext)
+	require.NoError(t, err)
+	require.NotNil(t, sender)
+
+	require.Empty(t, receiverSM.OverdueReplies())
+	require.Eventually(t, func() bool { return len(receiverSM.OverdueReplies()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	owed := receiverSM.OverdueReplies()[0]
+	assert.Equal(t, *sender, owed.PeerHash)
+
+	reply, err := receiverSM.EncryptEmptyReply(owed)
+	require.NoError(t, err)
+	assert.Empty(t, receiverSM.OverdueReplies())
+	payloads, leaseSets, _, err := ExtractInboundGarlic(senderSM, reply)
+	require.NoError(t, err)
+	assert.Empty(t, payloads)
+	assert.Empty(t, leaseSets)
 }

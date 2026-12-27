@@ -368,6 +368,9 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go s.acceptLoop()
 
+	s.wg.Add(1)
+	go s.overdueReplyLoop()
+
 	// Start session timeout cleanup goroutine if timeout is configured
 	if s.config.SessionTimeout > 0 {
 		s.wg.Add(1)

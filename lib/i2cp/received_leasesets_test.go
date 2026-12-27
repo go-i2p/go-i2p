@@ -42,7 +42,7 @@ func TestReceivedLeaseSetIsUsed(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Stop()
 	hash, leaseSet := peerLeaseSet(t)
-	require.NoError(t, session.StoreReceivedLeaseSet(hash, leaseSet))
+	require.NoError(t, session.StoreReceivedLeaseSet(hash, leaseSet, nil))
 	ls, _, err := lease_set2.ReadLeaseSet2(leaseSet)
 	require.NoError(t, err)
 
@@ -68,11 +68,11 @@ func TestStoreReceivedLeaseSetRejects(t *testing.T) {
 	defer session.Stop()
 	key, leaseSet := peerLeaseSet(t)
 
-	assert.Error(t, session.StoreReceivedLeaseSet(common.Hash{1}, leaseSet), "wrong key")
-	assert.Error(t, session.StoreReceivedLeaseSet(key, leaseSet[:40]), "truncated")
+	assert.Error(t, session.StoreReceivedLeaseSet(common.Hash{1}, leaseSet, nil), "wrong key")
+	assert.Error(t, session.StoreReceivedLeaseSet(key, leaseSet[:40], nil), "truncated")
 	forged := append([]byte(nil), leaseSet...)
 	forged[len(forged)-1] ^= 1
-	assert.Error(t, session.StoreReceivedLeaseSet(key, forged), "bad signature")
+	assert.Error(t, session.StoreReceivedLeaseSet(key, forged, nil), "bad signature")
 
 	_, ok := session.receivedKey(key)
 	assert.False(t, ok)
@@ -87,7 +87,7 @@ func TestReceivedLeaseSetsMakeRoom(t *testing.T) {
 
 	var received receivedLeaseSets
 	for i := range maxReceivedLeaseSets + 10 {
-		received.add(common.Hash{byte(i), byte(i >> 8)}, ls)
+		received.add(common.Hash{byte(i), byte(i >> 8)}, ls, nil)
 	}
 	assert.Len(t, received.sets, maxReceivedLeaseSets)
 	last := maxReceivedLeaseSets + 9
