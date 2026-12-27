@@ -488,13 +488,14 @@ func (tmux *TransportMuxer) cleanupExpiredPeersSafe() {
 
 // get a transport session given a RouterInfo
 // return session and nil if successful
-// findCompatibleSession tries each registered transport in order and returns
-// the first successfully established session. Returns the session, whether any
+// findCompatibleSession tries each registered transport in order, those with an
+// open session first, and returns the first session. Returns the session, whether any
 // compatible transport was found, whether a slot was consumed, and
 // ErrConnectionPoolFull if a compatible transport had no room.
 func (tmux *TransportMuxer) findCompatibleSession(routerInfo router_info.RouterInfo) (TransportSession, bool, bool, error) {
 	var poolErr error
-	for i, t := range tmux.trans {
+	peerHash, _ := routerInfo.IdentHash()
+	for i, t := range tmux.openSessionsFirst(peerHash) {
 		if !t.Compatible(routerInfo) {
 			continue
 		}
@@ -505,7 +506,6 @@ func (tmux *TransportMuxer) findCompatibleSession(routerInfo router_info.RouterI
 			}
 			continue
 		}
-		peerHash, _ := routerInfo.IdentHash()
 		tmux.clearPeerFailures(peerHash)
 		return s, true, true, nil
 	}
@@ -516,6 +516,21 @@ func (tmux *TransportMuxer) findCompatibleSession(routerInfo router_info.RouterI
 		}
 	}
 	return nil, false, false, nil
+}
+
+// openSessionsFirst returns the transports, those with a session to the peer first.
+// Otherwise a message would wait for another transport to connect or fail.
+func (tmux *TransportMuxer) openSessionsFirst(peerHash common.Hash) []Transport {
+	open := make([]Transport, 0, len(tmux.trans))
+	var others []Transport
+	for _, t := range tmux.trans {
+		if t.HasSession(peerHash) {
+			open = append(open, t)
+		} else {
+			others = append(others, t)
+		}
+	}
+	return append(open, others...)
 }
 
 func (tmux *TransportMuxer) beginSessionAttempt(routerInfo router_info.RouterInfo) error {
