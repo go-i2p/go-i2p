@@ -194,9 +194,9 @@ const leaseSetNetworkLookupTimeout = 10 * time.Second
 // NetDB read paths (I2CP HostLookup, naming resolver).
 func (r *Router) lookupLeaseSetFromNetwork(hash common.Hash) bool {
 	r.runMux.RLock()
-	running, routerCtx := r.running, r.ctx
+	running, routerCtx, db := r.running, r.ctx, r.netdb
 	r.runMux.RUnlock()
-	if !running || routerCtx == nil || r.netdb == nil || r.leaseSetResolver == nil {
+	if !running || routerCtx == nil || db == nil || r.leaseSetResolver == nil {
 		return false
 	}
 
@@ -209,7 +209,7 @@ func (r *Router) lookupLeaseSetFromNetwork(hash common.Hash) bool {
 	ctx, cancel := context.WithTimeout(routerCtx, leaseSetNetworkLookupTimeout)
 	defer cancel()
 
-	return r.leaseSetResolver.LookupLeaseSet(ctx, hash) && r.netdb.HasLeaseSetLocal(hash)
+	return r.leaseSetResolver.LookupLeaseSet(ctx, hash) && db.HasLeaseSetLocal(hash)
 }
 
 // lookupRouterFromNetwork asks floodfills for a RouterInfo we don't have.

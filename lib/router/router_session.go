@@ -191,10 +191,11 @@ func (r *Router) retrieveRouterInfoWithTimeout(hash common.Hash) (*router_info.R
 
 // getRouterInfoChannel initiates a RouterInfo lookup and returns the result channel.
 func (r *Router) getRouterInfoChannel(hash common.Hash) (<-chan router_info.RouterInfo, error) {
-	if r.netdb == nil {
+	db := r.GetNetDB()
+	if db == nil {
 		return nil, oops.Errorf("router NetDB not available")
 	}
-	routerInfoChan := r.netdb.GetRouterInfo(hash)
+	routerInfoChan := db.GetRouterInfo(hash)
 	if routerInfoChan == nil {
 		return nil, oops.Errorf("no RouterInfo found for peer %x", hash[:8])
 	}
