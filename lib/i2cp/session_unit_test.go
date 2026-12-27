@@ -669,6 +669,25 @@ func TestLeaseSetRegenerationThreshold(t *testing.T) {
 	}
 }
 
+// TestQueueIncomingMessage_FastDownload verifies that a client that keeps up gets
+// every message, however fast they arrive.
+func TestQueueIncomingMessage_FastDownload(t *testing.T) {
+	session, err := NewSession(1, nil, nil)
+	if err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+	defer session.Stop()
+
+	for i := range 1000 {
+		if err := session.QueueIncomingMessage([]byte("data")); err != nil {
+			t.Fatalf("message %d lost: %v", i, err)
+		}
+		if msg, err := session.ReceiveMessage(); err != nil || msg == nil {
+			t.Fatalf("ReceiveMessage() = %v, %v", msg, err)
+		}
+	}
+}
+
 func TestStopTunnelPools(t *testing.T) {
 	session, err := NewSession(1, nil, nil)
 	if err != nil {

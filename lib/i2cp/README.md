@@ -1397,7 +1397,7 @@ type SessionConfig struct {
 
 	// Message queue configuration
 	MessageQueueSize     int // Incoming message queue buffer size (default: 100)
-	MessageRateLimit     int // Maximum messages per second (default: 100, 0 = unlimited)
+	MessageRateLimit     int // Maximum incoming messages per second (default: 0 = unlimited)
 	MessageRateBurstSize int // Maximum burst size for rate limiting (default: 200)
 
 	// Message delivery semantics (per I2CP spec)
