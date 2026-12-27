@@ -740,25 +740,23 @@ func (s *Session) SetOutboundPool(pool *tunnel.Pool) {
 // This is called before rebuilding pools during reconfiguration.
 func (s *Session) StopTunnelPools() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	pools := []*tunnel.Pool{s.inboundPool, s.outboundPool}
+	s.inboundPool, s.outboundPool = nil, nil
+	s.mu.Unlock()
 
-	if s.inboundPool != nil {
-		s.inboundPool.Stop()
-		s.inboundPool = nil
-		log.WithFields(logger.Fields{
-			"at":        "i2cp.Session.StopTunnelPools",
-			"sessionID": s.id,
-		}).Debug("inbound_tunnel_pool_stopped")
+	// Stop waits for tunnel builds in progress, which can take a while. Neither
+	// the session nor the other pool should wait for that.
+	var wg sync.WaitGroup
+	for _, pool := range pools {
+		if pool != nil {
+			wg.Go(pool.Stop)
+		}
 	}
-
-	if s.outboundPool != nil {
-		s.outboundPool.Stop()
-		s.outboundPool = nil
-		log.WithFields(logger.Fields{
-			"at":        "i2cp.Session.StopTunnelPools",
-			"sessionID": s.id,
-		}).Debug("outbound_tunnel_pool_stopped")
-	}
+	wg.Wait()
+	log.WithFields(logger.Fields{
+		"at":        "i2cp.Session.StopTunnelPools",
+		"sessionID": s.id,
+	}).Debug("tunnel_pools_stopped")
 }
 
 // SetLeaseSetPublisher configures the publisher for distributing LeaseSets to the network.

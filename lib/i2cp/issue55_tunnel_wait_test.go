@@ -128,3 +128,24 @@ func TestIssue55_MonitorReturnsReasonOnTimeout(t *testing.T) {
 	assert.Equal(t, uint64(1), server.GetSessionTunnelWaitTimeouts(),
 		"a timed-out wait must be counted")
 }
+
+// TestMonitorStopsWithSession verifies that waiting for tunnels ends when the
+// client closes the session, and isn't counted as a timeout.
+func TestMonitorStopsWithSession(t *testing.T) {
+	server := newTestI2CPServer(t, "")
+	session := newBaseTestSession()
+	session.stopCh = make(chan struct{})
+	session.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.monitorTunnelsAndRequestLeaseSet(session, nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for tunnels of a closed session")
+	}
+	assert.Zero(t, server.GetSessionTunnelWaitTimeouts())
+}
