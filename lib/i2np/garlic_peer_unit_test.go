@@ -128,6 +128,23 @@ func TestEncryptToPeer_PeerRestarts(t *testing.T) {
 	bob.receive(t, alice.encryptTo(t, bob, "welcome back"), "welcome back")
 }
 
+// The routers of a multihomed destination have different keys.
+func TestEncryptToPeer_Multihomed(t *testing.T) {
+	alice := newGarlicPeer(t, "alice")
+	routers := []garlicPeer{newGarlicPeer(t, "bob"), newGarlicPeer(t, "bob")}
+	for _, bob := range routers {
+		assert.True(t, bob.receive(t, alice.encryptTo(t, bob, "hello"), "hello"))
+		alice.receive(t, bob.encryptTo(t, alice, "reply"), "reply")
+		assert.False(t, bob.receive(t, alice.encryptTo(t, bob, "confirm"), "confirm"))
+	}
+	for i := range 10 {
+		text := fmt.Sprint("message ", i)
+		bob := routers[i%2]
+		assert.False(t, bob.receive(t, alice.encryptTo(t, bob, text), text))
+		assert.False(t, alice.receive(t, bob.encryptTo(t, alice, text), text))
+	}
+}
+
 func TestEncryptToPeer_ReportsAcknowledgedMessages(t *testing.T) {
 	alice, bob := newGarlicPeer(t, "alice"), newGarlicPeer(t, "bob")
 	acked := make(map[string]int)

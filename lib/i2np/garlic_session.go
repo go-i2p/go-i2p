@@ -176,8 +176,10 @@ func (sm *GarlicSessionManager) encryptGarlicMessage(
 }
 
 // EncryptToPeer encrypts garlic cloves for a destination, continuing whichever
-// garlic session it has with us. Sessions we opened are stored under the
-// destination hash, and sessions the peer opened under the hash of its key.
+// garlic session it has with us. Sessions we opened are stored under the hash of
+// the destination and its key, and sessions the peer opened under the hash of its
+// key. The routers of a multihomed destination have different keys, and none can
+// read messages for a session with another.
 //
 // With onAck the peer is asked to acknowledge the message, and onAck is called
 // when it does. This is only possible once the session is established, so
@@ -212,7 +214,8 @@ func (sm *GarlicSessionManager) EncryptToPeer(
 	if msg, requested, err := sm.inner.EncryptGarlicMessageWithAck(peerHash, destinationPubKey, payload, onAck); err == nil {
 		return msg, requested, nil
 	}
-	return sm.encryptGarlicMessage(destinationHash, destinationPubKey, cloves, onAck)
+	ownHash := types.SHA256(append(destinationHash[:], destinationPubKey[:]...))
+	return sm.encryptGarlicMessage(ownHash, destinationPubKey, cloves, onAck)
 }
 
 func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]byte, bool) {

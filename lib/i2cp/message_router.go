@@ -137,6 +137,10 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 	}
 
 	leases, leaseErr := mr.resolveDestinationLeases(req.Session, req.DestinationHash)
+	key := req.DestinationPubKey
+	if leaseErr == nil {
+		leases, key = req.Session.sendPaths.sameRouter(req.DestinationHash, key, leases, time.Now())
+	}
 	selectedTunnel, target, askAck, err := mr.validateAndSelectTunnel(req.Session, req.DestinationHash, leases)
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusNoTunnels, req.Payload, req.Nonce)
@@ -157,7 +161,7 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 			}
 		}
 	}
-	garlicMsg, ackRequested, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, req.DestinationPubKey, req.Payload, req.Flags, onAck)
+	garlicMsg, ackRequested, err := mr.buildEncryptedGarlicMessage(req.Session, req.DestinationHash, key, req.Payload, req.Flags, onAck)
 	if err != nil {
 		notifyStatusCallback(req.StatusCallback, req.MessageID, MessageStatusFailure, req.Payload, req.Nonce)
 		return err
