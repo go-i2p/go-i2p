@@ -103,7 +103,7 @@ func (s *Server) Start() error {
 // Stop closes the port and all connections.
 func (s *Server) Stop() {
 	s.cancel()
-	s.server.Close()
+	_ = s.server.Close()
 	s.transport.CloseIdleConnections()
 }
 
@@ -256,8 +256,8 @@ func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request) {
 
 // askOutproxy has the outproxy connect to target.
 func askOutproxy(conn net.Conn, reader *bufio.Reader, target string) error {
-	conn.SetDeadline(time.Now().Add(answerTimeout))
-	defer conn.SetDeadline(time.Time{})
+	_ = conn.SetDeadline(time.Now().Add(answerTimeout))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	if _, err := io.WriteString(conn, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n"); err != nil {
 		return oops.Wrapf(err, "failed to send request to outproxy")
 	}
@@ -284,11 +284,11 @@ func joinBrowser(w http.ResponseWriter, site net.Conn, fromSite io.Reader) {
 	}
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(site, buffered)
+		_, _ = io.Copy(site, buffered)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(browser, fromSite)
+		_, _ = io.Copy(browser, fromSite)
 		done <- struct{}{}
 	}()
 	<-done

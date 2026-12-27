@@ -113,13 +113,13 @@ func (c *Client) runSession() error {
 	if err := client.Connect(startCtx); err != nil {
 		return oops.Wrapf(err, "failed to connect")
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	manager, err := streaming.NewStreamManager(client)
 	if err != nil {
 		return oops.Wrapf(err, "failed to create stream manager")
 	}
-	defer manager.Close()
+	defer func() { _ = manager.Close() }()
 	configureSession(manager.Session().Config())
 
 	failed := make(chan error, 1)
@@ -264,7 +264,7 @@ func (c *Client) Dial(ctx context.Context, host string, port uint16) (net.Conn, 
 	case <-ctx.Done():
 		go func() {
 			if r := <-dialed; r.err == nil {
-				r.conn.Close()
+				_ = r.conn.Close()
 			}
 		}()
 		return nil, ctx.Err()
