@@ -174,6 +174,14 @@ func initNATManagers(t *SSU2Transport) error {
 	return nil
 }
 
+// getPeerTestManager returns the current peer test manager, or nil after
+// stopNATManagers.
+func (t *SSU2Transport) getPeerTestManager() *ssu2noise.PeerTestManager {
+	t.natManagerMu.RLock()
+	defer t.natManagerMu.RUnlock()
+	return t.peerTestManager
+}
+
 // stopNATManagers stops all NAT managers and cancels the per-generation NAT context
 // to signal NAT goroutines (cleanup, port mapping) to exit. .
 // Must be called before initNATManagers in SetIdentity.
@@ -723,9 +731,7 @@ func extractSenderHash(session *SSU2Session) data.Hash {
 func (t *SSU2Transport) handlePeerTestBlock(block *ssu2noise.SSU2Block, session *SSU2Session) error {
 	// Acquire read lock to safely read peerTestManager.
 	// SetIdentity can modify this pointer, so we must hold the lock for consistency.
-	t.natManagerMu.RLock()
-	mgr := t.peerTestManager
-	t.natManagerMu.RUnlock()
+	mgr := t.getPeerTestManager()
 
 	if mgr == nil {
 		return nil
@@ -1747,19 +1753,21 @@ func (t *SSU2Transport) sendEncodedRelayResponse(bobSession *SSU2Session, resp *
 // InitiateNATDetection starts a peer-test as Alice against the specified Bob
 // address. Returns the test nonce so the caller can correlate the result.
 func (t *SSU2Transport) InitiateNATDetection(bobAddr *net.UDPAddr) (uint32, error) {
-	if t.peerTestManager == nil {
+	mgr := t.getPeerTestManager()
+	if mgr == nil {
 		return 0, ErrTransportNotStarted
 	}
-	return t.peerTestManager.InitiatePeerTest(bobAddr)
+	return mgr.InitiatePeerTest(bobAddr)
 }
 
 // GetNATType returns the NAT type determined from the most recent peer-test
 // result for the given address. Returns NATUnknown if no result is available.
 func (t *SSU2Transport) GetNATType(peerAddr *net.UDPAddr) ssu2noise.NATType {
-	if t.peerTestManager == nil {
+	mgr := t.getPeerTestManager()
+	if mgr == nil {
 		return ssu2noise.NATUnknown
 	}
-	result := t.peerTestManager.GetResult(peerAddr)
+	result := mgr.GetResult(peerAddr)
 	if result == nil {
 		return ssu2noise.NATUnknown
 	}
@@ -1849,10 +1857,11 @@ func (t *SSU2Transport) DirectPublicExternalAddr() string {
 // GetExternalAddr returns the external UDP address detected from the most
 // recent peer-test result. Returns nil if no result is available.
 func (t *SSU2Transport) GetExternalAddr(peerAddr *net.UDPAddr) *net.UDPAddr {
-	if t.peerTestManager == nil {
+	mgr := t.getPeerTestManager()
+	if mgr == nil {
 		return nil
 	}
-	result := t.peerTestManager.GetResult(peerAddr)
+	result := mgr.GetResult(peerAddr)
 	if result == nil {
 		return nil
 	}
@@ -2294,7 +2303,11 @@ func (t *SSU2Transport) scheduleNATDetectionRetry(backoff time.Duration) {
 // checkPeerTestComplete checks if the peer test is complete and processes the result.
 // Returns true if the test is complete (success or failure), false if still pending.
 func (t *SSU2Transport) checkPeerTestComplete(nonce uint32, candidates []router_info.RouterInfo, republish func()) bool {
-	test := t.peerTestManager.GetTest(nonce)
+	mgr := t.getPeerTestManager()
+	if mgr == nil {
+		return false
+	}
+	test := mgr.GetTest(nonce)
 	if test == nil || test.State != ssu2noise.TestComplete {
 		return false
 	}
@@ -2350,8 +2363,8 @@ func (t *SSU2Transport) classifyNATType(test *ssu2noise.PeerTest) ssu2noise.NATT
 	}
 	// Fall back to the full stored result, which preserves the probe-success
 	// flags DetermineNATType requires.
-	if t.peerTestManager != nil {
-		if result := t.peerTestManager.GetResult(test.ExternalAddr); result != nil {
+	if mgr := t.getPeerTestManager(); mgr != nil {
+		if result := mgr.GetResult(test.ExternalAddr); result != nil {
 			return ssu2noise.DetermineNATType(result)
 		}
 	}
@@ -2524,7 +2537,7 @@ func (t *SSU2Transport) shouldInitiatePeerTest() bool {
 	// port variance on Restricted/Symmetric NAT. With 5 tests, confirmation is
 	// achievable even if 2 tests fail/timeout.
 	const startupPeerTestMax = 5
-	if t.peerTestManager == nil {
+	if t.getPeerTestManager() == nil {
 		return false
 	}
 	// Atomic CAS loop: only increment if we're below the cap.
@@ -2584,7 +2597,11 @@ func (t *SSU2Transport) launchPeerTest(udpAddr *net.UDPAddr) {
 		default:
 		}
 
-		if _, err := t.peerTestManager.InitiatePeerTest(udpAddr); err != nil {
+		mgr := t.getPeerTestManager()
+		if mgr == nil {
+			return
+		}
+		if _, err := mgr.InitiatePeerTest(udpAddr); err != nil {
 			t.logger.WithField("error", err).Debug("startup PeerTest initiation failed (non-fatal)")
 		}
 	}()
