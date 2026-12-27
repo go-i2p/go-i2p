@@ -235,6 +235,9 @@ func NewSSU2Transport(identity router_info.RouterInfo, config *Config, keystore 
 		return nil, err
 	}
 
+	t.wg.Add(1)
+	go t.closeIdleSessions()
+
 	l.WithField("address", t.Addr().String()).Info("SSU2 transport initialized")
 	return t, nil
 }
@@ -1479,7 +1482,7 @@ func (t *SSU2Transport) promoteInboundConnection(conn net.Conn, original interfa
 }
 
 func (t *SSU2Transport) createOutboundSession(routerInfo router_info.RouterInfo, routerHash data.Hash) (transport.TransportSession, error) {
-	if err := t.checkSessionLimit(); err != nil {
+	if err := t.reserveOutboundSlot(); err != nil {
 		return nil, err
 	}
 
@@ -1770,7 +1773,7 @@ func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerH
 	// If a Close() happens between StartWorkers and SetCleanupCallback, the
 	// session would be orphaned in the map because cleanup is not installed yet.
 	session.SetCleanupCallback(func() {
-		t.removeSession(routerHash)
+		t.removeSession(routerHash, session)
 	})
 
 	session.StartWorkers()
@@ -2058,12 +2061,14 @@ func (t *SSU2Transport) unreserveSessionSlot() {
 
 // removeSession removes a session from the session map (called by session cleanup callback).
 // SA-2 fix: During shutdown, cleanup callbacks skip removeSession to avoid double-decrement.
-func (t *SSU2Transport) removeSession(routerHash data.Hash) {
+func (t *SSU2Transport) removeSession(routerHash data.Hash, session *SSU2Session) {
 	// A-4 fix: No longer gate on isShuttingDown. Let cleanup callbacks
 	// always decrement properly, even during shutdown. Close() reconciliation
 	// will only decrement truly-stale sessions (those that weren't cleaned up).
 	// This makes shutdown accounting deterministic.
-	t.sessionRegistry.Remove(routerHash)
+	//
+	// The peer may have a newer session by now, which has to stay.
+	t.sessionRegistry.RemoveIfSession(routerHash, session)
 }
 
 // findSessionByAddr iterates all active sessions and returns the first

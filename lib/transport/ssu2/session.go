@@ -69,6 +69,7 @@ type SSU2Session struct {
 	pendingSeqNext  uint64            // incremented atomically
 	maxRetransmit   int
 	lastSendNano    int64 // atomic unix-nano of most recent Write call
+	lastUsedNano    int64 // atomic unix-nano of the last message sent or received
 
 	// peerTestLimiter enforces a per-session cap on PeerTest (Bob-role) relays.
 	// Burst of 3 with a sustained rate of 1/s (I2P spec allows infrequent tests).
@@ -109,6 +110,7 @@ func NewSSU2SessionDeferred(conn *ssu2noise.SSU2Conn, ctx context.Context, logge
 		pendingMsgs:     make(map[uint64]*pendingI2NP),
 		packetToPending: make(map[uint32]uint64),
 		maxRetransmit:   DefaultMaxRetransmissions,
+		lastUsedNano:    time.Now().UnixNano(),
 	}
 	s.peerTestLimiter = rate.NewLimiter(rate.Limit(perSessionPeerTestRateLimit), perSessionPeerTestBurst)
 	s.wireDataHandlerCallbacks()
@@ -339,7 +341,18 @@ func (s *SSU2Session) WriteBlocks(blocks []*ssu2noise.SSU2Block) error {
 	if conn == nil {
 		return ErrSessionClosed
 	}
+	s.markUsed()
 	return conn.WriteBlocks(blocks)
+}
+
+func (s *SSU2Session) markUsed() {
+	atomic.StoreInt64(&s.lastUsedNano, time.Now().UnixNano())
+}
+
+// idleFor returns the time since the session last sent or received a message.
+// Keepalives don't count: they would keep an unused session open forever.
+func (s *SSU2Session) idleFor(now time.Time) time.Duration {
+	return now.Sub(time.Unix(0, atomic.LoadInt64(&s.lastUsedNano)))
 }
 
 func (s *SSU2Session) drainSendQueue() {
@@ -596,6 +609,7 @@ func (s *SSU2Session) sendTrackedBlocks(data []byte, blocks []*ssu2noise.SSU2Blo
 // updateSendStats updates bandwidth and congestion control stats after a successful send.
 func (s *SSU2Session) updateSendStats(n int) {
 	atomic.StoreInt64(&s.lastSendNano, time.Now().UnixNano())
+	s.markUsed()
 	s.AddToBytesSent(uint64(n))
 	s.congestionCtrl.OnPacketSent(n)
 }
@@ -899,6 +913,7 @@ func classifyReceiveError(err error) receiveAction {
 // conn.Read(), whether the original message was fragmented or not.
 func (s *SSU2Session) dispatchReceived(frame []byte) error {
 	recvAt := time.Now()
+	s.markUsed()
 	s.AddToBytesReceived(uint64(len(frame)))
 
 	s.updateRTTEstimate(recvAt)
