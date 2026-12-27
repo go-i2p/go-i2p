@@ -656,7 +656,8 @@ func (tmux *TransportMuxer) HasSession(peerHash common.Hash) bool {
 // It listens on ALL transports via a persistent accept loop and returns the first connection.
 // Returns the connection and nil on success.
 // Returns nil and ErrNoTransportAvailable if no transports are configured.
-// Returns nil and ErrConnectionPoolFull if the connection limit has been reached.
+// Returns nil and ErrConnectionPoolFull if it had to refuse a connection because the
+// connection limit has been reached.
 func (tmux *TransportMuxer) Accept() (net.Conn, error) {
 	tmux.logMuxerMethod("Accept", logger.Fields{
 		"reason":          "awaiting_connection",
@@ -664,10 +665,6 @@ func (tmux *TransportMuxer) Accept() (net.Conn, error) {
 	}, "debug", "accepting connection from all transports")
 
 	if err := tmux.validateTransports(); err != nil {
-		return nil, err
-	}
-
-	if err := tmux.checkConnectionLimit(); err != nil {
 		return nil, err
 	}
 
@@ -683,7 +680,6 @@ func (tmux *TransportMuxer) waitForAcceptedConnection() (net.Conn, error) {
 	case res, ok := <-tmux.acceptChan:
 		return tmux.handleAcceptResultCommon(res, ok, "Accept")
 	case <-tmux.acceptDone:
-		atomic.AddInt32(&tmux.activeSessionCount, -1)
 		return nil, oops.Errorf("transport muxer closed")
 	}
 }
@@ -703,6 +699,8 @@ func (tmux *TransportMuxer) Addr() net.Addr {
 // enabling graceful shutdown of session monitoring loops.
 // Returns the connection and nil on success.
 // Returns nil and context.DeadlineExceeded if the timeout expires.
+// Returns nil and ErrConnectionPoolFull if it had to refuse a connection because the
+// connection limit has been reached.
 // Returns nil and any other error from the underlying transport Accept().
 func (tmux *TransportMuxer) AcceptWithTimeout(timeout time.Duration) (net.Conn, error) {
 	tmux.logMuxerMethod("AcceptWithTimeout", logger.Fields{
@@ -712,10 +710,6 @@ func (tmux *TransportMuxer) AcceptWithTimeout(timeout time.Duration) (net.Conn, 
 	}, "debug", "accepting connection with timeout from all transports")
 
 	if err := tmux.validateTransports(); err != nil {
-		return nil, err
-	}
-
-	if err := tmux.checkConnectionLimit(); err != nil {
 		return nil, err
 	}
 
@@ -734,13 +728,11 @@ func (tmux *TransportMuxer) waitForConnection(timeout time.Duration) (net.Conn, 
 	case res, ok := <-tmux.acceptChan:
 		return tmux.handleAcceptResultCommon(res, ok, "AcceptWithTimeout")
 	case <-timer.C:
-		atomic.AddInt32(&tmux.activeSessionCount, -1)
 		tmux.logMuxerMethod("AcceptWithTimeout", logger.Fields{
 			"reason": "timeout_exceeded",
 		}, "debug", "accept timed out")
 		return nil, context.DeadlineExceeded
 	case <-tmux.acceptDone:
-		atomic.AddInt32(&tmux.activeSessionCount, -1)
 		return nil, oops.Errorf("transport muxer closed")
 	}
 }
@@ -748,12 +740,15 @@ func (tmux *TransportMuxer) waitForConnection(timeout time.Duration) (net.Conn, 
 // handleAcceptResultCommon processes a result from the accept channel.
 func (tmux *TransportMuxer) handleAcceptResultCommon(res acceptResult, ok bool, methodName string) (net.Conn, error) {
 	if !ok {
-		atomic.AddInt32(&tmux.activeSessionCount, -1)
 		return nil, oops.Errorf("transport muxer closed")
 	}
 	if res.err != nil {
-		atomic.AddInt32(&tmux.activeSessionCount, -1)
 		return nil, res.err
+	}
+	if err := tmux.checkConnectionLimit(); err != nil {
+		// Closing an SSU2 connection waits for the peer's answer.
+		safeGo("TransportMuxer.refuseConnection", func() { _ = res.conn.Close() })
+		return nil, err
 	}
 	tmux.logMuxerMethod(methodName, logger.Fields{
 		"reason":          "connection_accepted",

@@ -602,12 +602,6 @@ func (t *SSU2Transport) Accept() (net.Conn, error) {
 
 	t.startInboundAcceptRunner()
 
-	// Fast-path reject if the pool is already full, so a caller checking
-	// capacity is not made to wait on a connection that cannot arrive.
-	if t.isSessionLimitReached() {
-		return nil, ErrConnectionPoolFull
-	}
-
 	select {
 	case conn, ok := <-t.pendingConns:
 		if !ok {
@@ -2009,17 +2003,6 @@ func (t *SSU2Transport) GetTotalBandwidth() (totalBytesSent, totalBytesReceived 
 		return true
 	})
 	return totalBytesSent, totalBytesReceived
-}
-
-// isSessionLimitReached returns true if the session pool is at or above capacity.
-// This is a non-reserving check used for fail-fast rejection in Accept().
-// Use checkSessionLimit() when you need to atomically reserve a slot.
-func (t *SSU2Transport) isSessionLimitReached() bool {
-	// Atomic config snapshot
-	cfg := t.config.Load()
-	current := t.sessionRegistry.Count()
-	maxSessions := cfg.GetMaxSessions()
-	return int(current) >= maxSessions
 }
 
 func (t *SSU2Transport) checkSessionLimit() error {
