@@ -386,18 +386,16 @@ const routerInfoFloodRequestedMask = 0x01
 // ──────────────────────────────────────────────────────────────────────────────
 
 // Checking whether a u-coordinate has order dividing 8 is done by multiplying it
-// by 8 on the Montgomery ladder. The scalar is fixed, and its bit width is the
-// field's, so the loop always runs the same number of passes; only the bit for 8
-// itself ever triggers a swap.
+// by 8 on the Montgomery ladder. The keys checked are public, so the ladder can
+// start at the highest set bit; the zero bits above it do not change the result.
 //
 // Moved from: curve_validation.go
 const (
 	// smallOrderScalar is the group order divisor the check tests against.
 	smallOrderScalar = 8
 
-	// curve25519TopBit is the highest bit index of a Curve25519 field element,
-	// which is 2^255-19 wide.
-	curve25519TopBit = 254
+	// smallOrderTopBit is the index of the highest set bit of smallOrderScalar.
+	smallOrderTopBit = 3
 )
 
 // ──────────────────────────────────────────────────────────────────────────────

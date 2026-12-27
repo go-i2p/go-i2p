@@ -42,7 +42,7 @@ import (
 var (
 	curve25519P     = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
 	curve25519A     = big.NewInt(486662)
-	curve25519A24   = big.NewInt(121666)
+	curve25519A24   = big.NewInt(121665)                           // (A-2)/4
 	largeSubgroupP  = new(big.Int).Sub(curve25519P, big.NewInt(1)) // p-1
 	largeSubgroupP2 = new(big.Int).Sub(curve25519P, big.NewInt(2)) // p-2
 )
@@ -116,8 +116,7 @@ func isCurve25519SmallOrder(u *big.Int) bool {
 	x2, z2 := big.NewInt(1), new(big.Int)
 	x3, z3 := new(big.Int).Set(u), big.NewInt(1)
 
-	// Scalar 8: fixed pass over bits 254..0; only bit 3 triggers a swap.
-	for t := curve25519TopBit; t >= 0; t-- {
+	for t := smallOrderTopBit; t >= 0; t-- {
 		swap := (smallOrderScalar >> t) & 1
 		if swap == 1 {
 			x2, z2, x3, z3 = x3, z3, x2, z2
