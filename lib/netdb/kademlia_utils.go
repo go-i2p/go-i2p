@@ -55,12 +55,13 @@ func CompareXORDistances(dist1, dist2 []byte) bool {
 	return false // Equal distances
 }
 
+var capsKey, _ = common.ToI2PString("caps")
+
 // IsFloodfillRouter checks if a RouterInfo represents a floodfill router.
 // Returns true if the router's "caps" option contains 'f'.
 // This is the canonical implementation — all floodfill detection should use this.
 func IsFloodfillRouter(ri router_info.RouterInfo) bool {
 	options := ri.Options()
-	capsKey, _ := common.ToI2PString("caps")
 	capsValue := options.Values().Get(capsKey)
 	caps, _ := capsValue.Data()
 	return strings.Contains(caps, "f")
