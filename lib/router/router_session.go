@@ -226,11 +226,11 @@ func (r *Router) waitForRouterInfo(ch <-chan router_info.RouterInfo, hash common
 
 // establishOutboundSession creates a new transport session to a peer.
 func (r *Router) establishOutboundSession(hash common.Hash, routerInfo *router_info.RouterInfo) (i2np.I2NPTransportSession, error) {
+	muxer := r.transports.Load()
 	if err := r.validateTransportMuxer(hash); err != nil {
 		return nil, err
 	}
 
-	muxer := r.transports.Load()
 	transportSession, err := muxer.GetSession(*routerInfo)
 	if err != nil {
 		r.logSessionEstablishmentFailure(hash, routerInfo, err)

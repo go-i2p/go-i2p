@@ -121,6 +121,7 @@ func TestPoolBuild_SlowDialDoesNotHoldUpOthers(t *testing.T) {
 
 		time.Sleep(10 * time.Second)
 		assert.Equal(t, []time.Duration{0, time.Second}, started())
+		time.Sleep(10 * time.Second)
 	})
 }
 

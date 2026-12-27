@@ -939,9 +939,21 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 		select {
 		case <-done:
 		case <-time.After(slowBuildDelay):
+		case <-p.ctx.Done():
 		}
 	}
-	wg.Wait()
+
+	// A stopped pool doesn't wait for builds that are still dialing a peer. They
+	// end when the transports close.
+	built := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(built)
+	}()
+	select {
+	case <-built:
+	case <-p.ctx.Done():
+	}
 
 	return succeeded.Load() || noReplyTunnel.Load()
 }
