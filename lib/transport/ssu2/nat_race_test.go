@@ -5,6 +5,7 @@
 package ssu2
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,4 +88,34 @@ func TestShouldInitiatePeerTest_NilManager(t *testing.T) {
 	// Counter should not have been incremented
 	count := atomic.LoadInt32(&transport.startupPeerTestCount)
 	assert.Equal(t, int32(0), count, "Expected counter to remain 0 when manager is nil")
+}
+
+// TestPeerTestManager_StopWhileInUse verifies that the transport can stop while
+// peer tests are being started and read. Run with -race.
+func TestPeerTestManager_StopWhileInUse(t *testing.T) {
+	tr, cleanup := makeTestTransportWithListener(t)
+	defer cleanup()
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
+
+	started := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 1000 {
+			_, _ = tr.InitiateNATDetection(peer)
+			tr.GetNATType(peer)
+			tr.shouldInitiatePeerTest()
+			tr.checkPeerTestComplete(1, nil, nil)
+			if i == 0 {
+				close(started)
+			}
+		}
+	}()
+	<-started
+	stopNATManagers(tr)
+	wg.Wait()
+
+	_, err := tr.InitiateNATDetection(peer)
+	assert.ErrorIs(t, err, ErrTransportNotStarted)
 }
