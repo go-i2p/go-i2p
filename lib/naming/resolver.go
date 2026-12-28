@@ -6,7 +6,6 @@ import (
 	"embed"
 	"encoding/base32"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -39,11 +38,15 @@ const leaseSetLookupTimeout = 10 * time.Second
 // loaded from a hosts.txt file. The default embedded hosts.txt is
 // from the Java I2P router distribution.
 //
+// Names in the user's address book win over these, and names from its
+// subscriptions are only used when neither has them.
+//
 // For .b32.i2p addresses, if a NetDB is configured, the resolver will
 // look up the destination in the NetDB and return the full destination bytes.
 type HostsTxtResolver struct {
 	mu    sync.RWMutex
 	hosts map[string][]byte // hostname -> decoded destination bytes
+	book  addressBook       // optional: the user's names and subscriptions
 	netdb LeaseSetLookup    // optional: for resolving .b32.i2p addresses
 }
 
@@ -159,10 +162,12 @@ func (r *HostsTxtResolver) ResolveHostname(hostname string) ([]byte, error) {
 		return dest, nil
 	}
 
+	r.reloadAddressBook()
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	dest, ok := r.hosts[hostname]
+	dest, ok := r.lookupName(hostname)
 	if !ok {
 		return nil, oops.Errorf("hostname not found: %s", hostname)
 	}
@@ -177,7 +182,13 @@ func (r *HostsTxtResolver) ResolveHostname(hostname string) ([]byte, error) {
 func (r *HostsTxtResolver) Size() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.hosts)
+	names := make(map[string]struct{}, len(r.hosts)+len(r.book.subscribed))
+	for _, hosts := range []map[string][]byte{r.hosts, r.book.user, r.book.subscribed} {
+		for name := range hosts {
+			names[name] = struct{}{}
+		}
+	}
+	return len(names)
 }
 
 // HasNetDB reports whether a NetDB is wired for .b32.i2p lookups.
@@ -219,29 +230,9 @@ func (r *HostsTxtResolver) addHostsData(data []byte, source string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	added := 0
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		hostname, destBytes, err := parseHostsLine(line)
-		if err != nil {
-			log.WithFields(logger.Fields{
-				"at":     "naming.addHostsData",
-				"source": source,
-				"line":   line[:min(len(line), maxLoggedHostsLineLength)],
-				"error":  err.Error(),
-			}).Warn("skipping_invalid_hosts_line")
-			continue
-		}
-		r.hosts[hostname] = destBytes
-		added++
-	}
-
-	if err := scanner.Err(); err != nil {
-		return oops.Wrapf(err, "failed to scan hosts data from %s", source)
+	added, err := readHosts(r.hosts, data, source)
+	if err != nil {
+		return err
 	}
 
 	log.WithFields(logger.Fields{
@@ -254,38 +245,33 @@ func (r *HostsTxtResolver) addHostsData(data []byte, source string) error {
 	return nil
 }
 
-// LoadAddressBooksFromDir loads all hosts.txt files from a directory.
-// Files are loaded in alphabetical order, with later files overriding
-// earlier entries for the same hostname.
-func (r *HostsTxtResolver) LoadAddressBooksFromDir(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			log.WithFields(logger.Fields{
-				"at":  "naming.LoadAddressBooksFromDir",
-				"dir": dir,
-			}).Debug("address_book_directory_not_found")
-			return nil // Not an error if directory doesn't exist
-		}
-		return oops.Wrapf(err, "failed to read address book directory %s", dir)
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".txt") {
+// readHosts adds the entries of hosts.txt content to hosts and returns how many there were.
+func readHosts(hosts map[string][]byte, data []byte, source string) (int, error) {
+	added := 0
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		if err := r.AddHostsFile(path); err != nil {
+		hostname, destBytes, err := parseHostsLine(line)
+		if err != nil {
 			log.WithFields(logger.Fields{
-				"at":    "naming.LoadAddressBooksFromDir",
-				"path":  path,
-				"error": err.Error(),
-			}).Warn("failed_to_load_address_book_file")
-			// Continue loading other files
+				"at":     "naming.readHosts",
+				"source": source,
+				"line":   line[:min(len(line), maxLoggedHostsLineLength)],
+				"error":  err.Error(),
+			}).Warn("skipping_invalid_hosts_line")
+			continue
 		}
+		hosts[hostname] = destBytes
+		added++
 	}
 
-	return nil
+	if err := scanner.Err(); err != nil {
+		return added, oops.Wrapf(err, "failed to scan hosts data from %s", source)
+	}
+	return added, nil
 }
 
 // b32Encoding is the base32 encoding used for .b32.i2p addresses.

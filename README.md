@@ -264,11 +264,20 @@ floodfill routers.
 
 ## Address book
 
-The router knows the names in its built-in `hosts.txt`. To add your own, put
-files with the extension `.txt` into `<working_dir>/addressbook/` and restart the
-router. They use the usual format, one `name.i2p=<destination>` per line, and win
-over the built-in names. Files are read in alphabetical order, and the last one
-that has a name wins.
+The address book is the folder `<working_dir>/addressbook/`. Changes to it count
+at the next lookup, without a restart. A name is looked up in this order:
+
+1. Your own names, in files with the extension `.txt`. They use the usual format,
+   one `name.i2p=<destination>` per line. Files are read in alphabetical order, and
+   the last one that has a name wins.
+2. The names in the router's built-in `hosts.txt`.
+3. The lists that the address book subscribes to. The first one that has a name wins.
+
+Put the addresses of the lists into `subscriptions.txt`, one per line. Without
+this file the router uses the lists of `reg.i2p`, `stats.i2p` and `notbob.i2p`. An
+empty file turns subscriptions off. Downloads need an HTTP client that connects
+over I2P, so they are done by programs that embed the router, such as
+`go-sam-bridge`, every 12 hours.
 
 ## I2PControl TLS
 
