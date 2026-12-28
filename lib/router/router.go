@@ -240,7 +240,7 @@ func initializeNetDBAndTransports(r *Router, ri *router_info.RouterInfo, cfg *co
 		return err
 	}
 
-	tmux := transport.Mux(transports...)
+	tmux := transport.MuxWithLimit(maxConnections(transports), transports...)
 	// Wire transport-layer connection feedback to NetDB PeerTracker so that
 	// dial attempts and handshake outcomes update peer reputation in real time.
 	// This prevents reachable peers from being marked stale after a single
@@ -275,6 +275,18 @@ func initializeNetDBAndTransports(r *Router, ri *router_info.RouterInfo, cfg *co
 	tmux.SetSessionHandler(r.readDialedSession)
 	r.transports.Store(tmux)
 	return nil
+}
+
+// maxConnections returns the connection limit for all transports together. It
+// leaves room for the limits set for each of them.
+func maxConnections(transports []transport.Transport) int {
+	total := 0
+	for _, t := range transports {
+		if limited, ok := t.(interface{ GetMaxSessions() int }); ok {
+			total += limited.GetMaxSessions()
+		}
+	}
+	return max(total, transport.DefaultMaxConnections)
 }
 
 func validateCreateRouterConfig(cfg *config.RouterConfig) error {
