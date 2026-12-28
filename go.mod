@@ -6,7 +6,7 @@ require (
 	github.com/beevik/ntp v1.5.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/go-i2p/common v0.1.70002-0.20261227123651-625c81bfb487
+	github.com/go-i2p/common v0.1.70002-0.20261228061122-011121490e38
 	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
 	github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928
 	github.com/go-i2p/go-noise v0.1.70002-0.20261226131309-2e3fe70125dc
