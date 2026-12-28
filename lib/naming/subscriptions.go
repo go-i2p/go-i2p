@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-i2p/common/destination"
@@ -51,18 +52,24 @@ func SubscriptionsDue(dir string) bool {
 }
 
 // UpdateSubscriptions downloads the lists that are due into the address book in
-// dir. Resolvers that use the address book notice the new names by themselves.
+// dir, all at once so that an unreachable server doesn't delay the other lists.
+// Resolvers that use the address book notice the new names by themselves.
 // The client must connect over I2P.
 func UpdateSubscriptions(ctx context.Context, dir string, client *http.Client) error {
-	var errs []error
-	for _, url := range subscriptionURLs(dir) {
+	urls := subscriptionURLs(dir)
+	errs := make([]error, len(urls))
+	var wg sync.WaitGroup
+	for i, url := range urls {
 		if !subscriptionDue(dir, url) {
 			continue
 		}
-		if err := updateSubscription(ctx, dir, url, client); err != nil {
-			errs = append(errs, oops.Wrapf(err, "failed to update %s", url))
-		}
+		wg.Go(func() {
+			if err := updateSubscription(ctx, dir, url, client); err != nil {
+				errs[i] = oops.Wrapf(err, "failed to update %s", url)
+			}
+		})
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

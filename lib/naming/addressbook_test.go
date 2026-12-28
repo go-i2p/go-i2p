@@ -177,6 +177,36 @@ func TestUpdateSubscriptions_KeepsListOnFailure(t *testing.T) {
 	}
 }
 
+func TestUpdateSubscriptions_SlowServer(t *testing.T) {
+	list, saved := "one.i2p="+builtinHosts(t)["zzz.i2p"]+"\n", make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/slow" {
+			select {
+			case <-saved:
+			case <-req.Context().Done():
+			}
+			return
+		}
+		_, _ = w.Write([]byte(list))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	subscribe(t, dir, server.URL+"/slow", server.URL+"/fast")
+	r := addressBookResolver(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- UpdateSubscriptions(ctx, dir, server.Client()) }()
+
+	assert.Eventually(t, func() bool {
+		_, err := r.ResolveHostname("one.i2p")
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "a slow server must not delay the other list")
+	close(saved)
+	assert.Error(t, <-done)
+}
+
 func TestSubscriptions_Settings(t *testing.T) {
 	dir := t.TempDir()
 	assert.Equal(t, DefaultSubscriptions, subscriptionURLs(dir))
