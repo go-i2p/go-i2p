@@ -23,30 +23,33 @@ type transportBuildReplyForwarder struct {
 }
 
 // sendToRouter sends msg to a router, looking the router up first if needed.
+// Failures that show up later are logged.
 func (f *transportBuildReplyForwarder) sendToRouter(routerHash common.Hash, msg i2np.Message) error {
-	send := func() error {
-		session, err := f.sessionProvider.GetSessionByHash(routerHash)
-		if err != nil {
-			return oops.Wrapf(err, "failed to get session")
-		}
-		return session.QueueSendI2NP(msg)
+	logFailure := func(err error) {
+		log.WithError(err).WithFields(logger.Fields{
+			"at":   "sendToRouter",
+			"peer": logutil.HashPrefix(routerHash),
+		}).Debug("failed to relay build message")
 	}
-	err := send()
-	if err == nil || f.lookup == nil {
+	lookUp := func(err error) error {
+		if f.lookup != nil && f.lookup(routerHash, func() {
+			if err := sendToPeer(f.sessionProvider, routerHash, msg, logFailure); err != nil {
+				logFailure(err)
+			}
+		}) {
+			return nil
+		}
 		return err
 	}
-	started := f.lookup(routerHash, func() {
-		if err := send(); err != nil {
-			log.WithError(err).WithFields(logger.Fields{
-				"at":   "sendToRouter",
-				"peer": logutil.HashPrefix(routerHash),
-			}).Debug("failed to relay build message after looking up the router")
+	err := sendToPeer(f.sessionProvider, routerHash, msg, func(err error) {
+		if err := lookUp(err); err != nil {
+			logFailure(err)
 		}
 	})
-	if started {
-		return nil
+	if err != nil {
+		return lookUp(err)
 	}
-	return err
+	return nil
 }
 
 // ForwardBuildReplyToRouter forwards a build reply message directly to a router.

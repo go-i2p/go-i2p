@@ -79,6 +79,9 @@ type Router struct {
 	// Bounded and self-expiring; see connectingTracker.
 	connecting *connectingTracker
 
+	// pendingSends holds messages that wait for a connection to their peer.
+	pendingSends pendingSends
+
 	// I2CP server for client applications
 	i2cpServer *i2cp.Server
 
