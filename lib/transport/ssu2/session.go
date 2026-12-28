@@ -81,6 +81,9 @@ type SSU2Session struct {
 
 	// peerTerminated is set once the peer has ended the session.
 	peerTerminated atomic.Bool
+
+	// closing is set once CloseWithReason has started.
+	closing atomic.Bool
 }
 
 // NewSSU2Session creates a new SSU2 session and starts background workers.
@@ -263,11 +266,18 @@ func (s *SSU2Session) Close() error {
 	return s.CloseWithReason(ssu2noise.TerminationNormalClose)
 }
 
+// IsAlive reports whether the session can still carry traffic. Closing can take
+// seconds, and messages sent meanwhile would be lost.
+func (s *SSU2Session) IsAlive() bool {
+	return !s.closing.Load() && s.SessionCore.IsAlive()
+}
+
 // CloseWithReason closes the session with the specified termination reason code.
 // A termination block is sent to the remote peer before closing the connection.
 func (s *SSU2Session) CloseWithReason(reason ssu2noise.TerminationReason) error {
 	var err error
 	s.CloseOnce().Do(func() {
+		s.closing.Store(true)
 		s.Logger().WithField("reason", reason.String()).Info("Closing SSU2 session")
 		// Reset pendingMsgs to free resources held by the retransmission tracker.
 		// Any unconfirmed messages are dropped at this point since the session
