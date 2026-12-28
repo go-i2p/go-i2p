@@ -291,13 +291,27 @@ func (r *Router) registerTypedSession(hash common.Hash, session sessionRegistere
 	//    this session: a dead session closing late must not evict the
 	//    replacement the router already established with the same peer.
 	if muxer != nil {
-		session.AppendCleanupCallback(func() { muxer.ReleaseSession() })
+		r.keepSessionSlot(session, muxer)
 	}
 	if !r.startSessionReader(hash, session) {
 		return
 	}
 	session.AppendCleanupCallback(func() { r.removeSessionIfCurrent(hash, session) })
 	log.WithField("peer_hash", logutil.HashPrefix(hash)).Debugf("Established and registered new outbound %s session", transportName)
+}
+
+// keepSessionSlot holds the transport pool slot of a dial until session closes.
+// Dials to the same peer at the same time all get the same session, which needs
+// only one slot, so the slots of the others are released.
+func (r *Router) keepSessionSlot(session sessionRegisterer, muxer *transport.TransportMuxer) {
+	if _, held := r.sessionSlots.LoadOrStore(session, struct{}{}); held {
+		muxer.ReleaseSession()
+		return
+	}
+	session.AppendCleanupCallback(func() {
+		r.sessionSlots.Delete(session)
+		muxer.ReleaseSession()
+	})
 }
 
 // startSessionReader starts the goroutine that reads messages from session. It

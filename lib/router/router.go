@@ -71,6 +71,8 @@ type Router struct {
 	sessionMutex sync.RWMutex
 	// sessionReaders holds the sessions that have a running reader goroutine.
 	sessionReaders sync.Map
+	// sessionSlots holds the dialed sessions that have a transport pool slot.
+	sessionSlots sync.Map
 
 	// connecting tracks peers whose outbound transport dial is in flight, i.e.
 	// started but not yet handshaked. activeSessions only receives a peer after
