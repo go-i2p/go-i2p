@@ -477,3 +477,18 @@ func newSilentSessionRequest(t testing.TB, addr string) {
 	_, err = socket.WriteTo(wire, udpAddr)
 	require.NoError(t, err, "sending a SessionRequest must succeed")
 }
+
+// TestAccept_DeliversLastConnection verifies that the connection that fills the
+// pool is still delivered.
+func TestAccept_DeliversLastConnection(t *testing.T) {
+	tr, _ := newBoundSSU2TransportWith(t, func(c *Config) { c.MaxSessions = 1 })
+	last := newUnestablishedSSU2Conn(t, "127.0.0.1:9001")
+	require.NoError(t, tr.checkSessionLimit())
+	tr.pendingConns <- last
+
+	conn, err := tr.Accept()
+
+	require.NoError(t, err)
+	assert.Same(t, last, conn)
+	tr.unreserveSessionSlot()
+}

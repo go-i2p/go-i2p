@@ -7,9 +7,11 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_info"
@@ -115,3 +117,35 @@ func (*noopSession) ReadNextI2NP() (i2np.Message, error) {
 	return nil, nil
 }
 func (*noopSession) Close() error { return nil }
+
+// TestAcceptWithTimeout_FullPoolWaits verifies that a full pool doesn't make
+// Accept return at once, over and over, while no peer is connecting.
+func TestAcceptWithTimeout_FullPoolWaits(t *testing.T) {
+	muxer := MuxWithLimit(1, newSlowAcceptTransport(time.Hour, nil))
+	require.NoError(t, muxer.checkConnectionLimit())
+
+	start := time.Now()
+	_, err := muxer.AcceptWithTimeout(100 * time.Millisecond)
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
+	assert.Equal(t, 1, muxer.ActiveSessionCount())
+}
+
+// TestAcceptWithTimeout_FullPoolRefusesPeer verifies that a connection that finds
+// the pool full is closed.
+func TestAcceptWithTimeout_FullPoolRefusesPeer(t *testing.T) {
+	conn := newTrackingMockConn()
+	muxer := MuxWithLimit(1, newSlowAcceptTransport(10*time.Millisecond, conn))
+	require.NoError(t, muxer.checkConnectionLimit())
+
+	_, err := muxer.AcceptWithTimeout(5 * time.Second)
+
+	assert.ErrorIs(t, err, ErrConnectionPoolFull)
+	select {
+	case <-conn.closeChan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused connection was not closed")
+	}
+	assert.Equal(t, 1, muxer.ActiveSessionCount())
+}
