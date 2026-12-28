@@ -97,6 +97,7 @@ type SessionCore struct {
 	// callbackMu to prevent concurrent mutation.
 	callbackMu      sync.Mutex
 	cleanupCallback func()
+	cleanedUp       bool
 	cleanupOnce     sync.Once
 
 	// Per-session inbound I2NP rate limiter: 256 msg/s sustained, burst 512.
@@ -203,7 +204,8 @@ func (sc *SessionCore) SetCleanupCallback(callback func()) {
 }
 
 // AppendCleanupCallback appends a callback to the existing cleanup chain.
-// Callbacks are invoked in registration order when cleanup runs.
+// Callbacks are invoked in registration order when cleanup runs. If cleanup has
+// already run, the callback is invoked at once.
 // Thread-safe: protected by callbackMu.
 func (sc *SessionCore) AppendCleanupCallback(callback func()) {
 	if callback == nil {
@@ -211,6 +213,11 @@ func (sc *SessionCore) AppendCleanupCallback(callback func()) {
 	}
 
 	sc.callbackMu.Lock()
+	if sc.cleanedUp {
+		sc.callbackMu.Unlock()
+		callback()
+		return
+	}
 	existing := sc.cleanupCallback
 	if existing == nil {
 		sc.cleanupCallback = callback
@@ -228,6 +235,7 @@ func (sc *SessionCore) AppendCleanupCallback(callback func()) {
 func (sc *SessionCore) CallCleanupCallback() {
 	sc.cleanupOnce.Do(func() {
 		sc.callbackMu.Lock()
+		sc.cleanedUp = true
 		cb := sc.cleanupCallback
 		sc.callbackMu.Unlock()
 		if cb != nil {
