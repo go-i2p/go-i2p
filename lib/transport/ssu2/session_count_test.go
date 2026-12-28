@@ -30,7 +30,7 @@ func TestRegisterSession_PeerAlreadyConnected(t *testing.T) {
 			_, _ = tr.registerCharlieSession(newUnestablishedSSU2Conn(t, "127.0.0.1:9002"), peer)
 
 			assert.EqualValues(t, 1, tr.GetSessionCount())
-			tr.removeSession(peer)
+			tr.sessionRegistry.Remove(peer)
 			assert.Zero(t, tr.GetSessionCount())
 		})
 	}
