@@ -571,7 +571,10 @@ func (r *Router) GetCongestionMonitor() CongestionStateProvider {
 // GetNetDB returns the router's underlying network database instance.
 // The NetDB holds the RouterInfos of other routers and is the source of
 // truth for peer selection and floodfill replication.
+// Returns nil once the router is closed.
 func (r *Router) GetNetDB() *netdb.StdNetDB {
+	r.runMux.RLock()
+	defer r.runMux.RUnlock()
 	return r.netdb
 }
 

@@ -76,39 +76,9 @@ func createSSU2TransportInstance(r *Router, ri *router_info.RouterInfo, addr str
 	// RouterInfo, overriding auto-detection (for NAT/Docker with port
 	// forwarding and no gateway/public interface).
 	ssu2Config.ExternalAddress = r.cfg.ExternalAddress
-	ssu2Config.RouterLookupFunc = func(hash common.Hash) (router_info.RouterInfo, error) {
-		ch := r.netdb.GetRouterInfo(hash)
-		if ch == nil {
-			// Definitive not-found: fast-fail rather than waiting out the
-			// lookup timeout on a nil channel.
-			return router_info.RouterInfo{}, oops.Errorf("router %x not found in netdb", hash[:4])
-		}
-		var ri router_info.RouterInfo
-		var ok bool
-		select {
-		case ri, ok = <-ch:
-			if !ok {
-				return router_info.RouterInfo{}, oops.Errorf("router %x not found in netdb", hash[:4])
-			}
-		case <-time.After(routerLookupTimeout):
-			return router_info.RouterInfo{}, oops.Errorf("router %x lookup timeout after %v", hash[:4], routerLookupTimeout)
-		}
-		return ri, nil
-	}
-
+	ssu2Config.RouterLookupFunc = r.lookupRouterInNetDB
 	ssu2Config.RouterFetchFunc = r.lookupRouterFromNetwork
-
-	ssu2Config.RouterStoreFunc = func(data []byte) error {
-		// Parse RouterInfo from SSU2 block payload (raw RouterInfo bytes).
-		ri, _, err := router_info.ReadRouterInfo(data)
-		if err != nil {
-			return oops.Wrapf(err, "failed to parse RouterInfo from SSU2 block")
-		}
-		if err := r.netdb.StoreRouterInfoWithError(ri); err != nil {
-			return oops.Wrapf(err, "failed to store RouterInfo in NetDB")
-		}
-		return nil
-	}
+	ssu2Config.RouterStoreFunc = r.storeRouterFromSSU2
 
 	ssu2Transport, err := ssu2.NewSSU2Transport(*ri, ssu2Config, r.keystore)
 	if err != nil {
@@ -121,6 +91,46 @@ func createSSU2TransportInstance(r *Router, ri *router_info.RouterInfo, addr str
 
 	log.WithFields(logger.Fields{"at": "buildSSU2Transport"}).Debug("SSU2 transport created successfully")
 	return ssu2Transport, nil
+}
+
+// lookupRouterInNetDB returns a RouterInfo we have. A dial can outlive the
+// router, whose NetDB is gone after Close.
+func (r *Router) lookupRouterInNetDB(hash common.Hash) (router_info.RouterInfo, error) {
+	db := r.GetNetDB()
+	if db == nil {
+		return router_info.RouterInfo{}, oops.Errorf("router NetDB not available")
+	}
+	ch := db.GetRouterInfo(hash)
+	if ch == nil {
+		// Definitive not-found: fast-fail rather than waiting out the
+		// lookup timeout on a nil channel.
+		return router_info.RouterInfo{}, oops.Errorf("router %x not found in netdb", hash[:4])
+	}
+	select {
+	case ri, ok := <-ch:
+		if !ok {
+			return router_info.RouterInfo{}, oops.Errorf("router %x not found in netdb", hash[:4])
+		}
+		return ri, nil
+	case <-time.After(routerLookupTimeout):
+		return router_info.RouterInfo{}, oops.Errorf("router %x lookup timeout after %v", hash[:4], routerLookupTimeout)
+	}
+}
+
+// storeRouterFromSSU2 stores the raw RouterInfo of an SSU2 block.
+func (r *Router) storeRouterFromSSU2(data []byte) error {
+	ri, _, err := router_info.ReadRouterInfo(data)
+	if err != nil {
+		return oops.Wrapf(err, "failed to parse RouterInfo from SSU2 block")
+	}
+	db := r.GetNetDB()
+	if db == nil {
+		return oops.Errorf("router NetDB not available")
+	}
+	if err := db.StoreRouterInfoWithError(ri); err != nil {
+		return oops.Wrapf(err, "failed to store RouterInfo in NetDB")
+	}
+	return nil
 }
 
 // publishSSU2Address adds the SSU2 address to RouterInfo and re-signs it.

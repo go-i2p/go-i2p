@@ -191,10 +191,11 @@ func (r *Router) retrieveRouterInfoWithTimeout(hash common.Hash) (*router_info.R
 
 // getRouterInfoChannel initiates a RouterInfo lookup and returns the result channel.
 func (r *Router) getRouterInfoChannel(hash common.Hash) (<-chan router_info.RouterInfo, error) {
-	if r.netdb == nil {
+	db := r.GetNetDB()
+	if db == nil {
 		return nil, oops.Errorf("router NetDB not available")
 	}
-	routerInfoChan := r.netdb.GetRouterInfo(hash)
+	routerInfoChan := db.GetRouterInfo(hash)
 	if routerInfoChan == nil {
 		return nil, oops.Errorf("no RouterInfo found for peer %x", hash[:8])
 	}
@@ -226,11 +227,11 @@ func (r *Router) waitForRouterInfo(ch <-chan router_info.RouterInfo, hash common
 
 // establishOutboundSession creates a new transport session to a peer.
 func (r *Router) establishOutboundSession(hash common.Hash, routerInfo *router_info.RouterInfo) (i2np.I2NPTransportSession, error) {
+	muxer := r.transports.Load()
 	if err := r.validateTransportMuxer(hash); err != nil {
 		return nil, err
 	}
 
-	muxer := r.transports.Load()
 	transportSession, err := muxer.GetSession(*routerInfo)
 	if err != nil {
 		r.logSessionEstablishmentFailure(hash, routerInfo, err)

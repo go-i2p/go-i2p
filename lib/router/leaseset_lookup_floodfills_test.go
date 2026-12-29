@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +52,7 @@ func TestLeaseSetLookupAsksFloodfillsThatStoreIt(t *testing.T) {
 		keystore:         keystore,
 		leaseSetResolver: netdb.NewKademliaResolverWithTransport(db, nil, netdb.NewDatabaseLookupClient(peers), common.Hash{}),
 		running:          true,
+		ctx:              context.Background(),
 	}
 
 	closest := func(key common.Hash) (hashes []common.Hash) {
@@ -71,4 +73,48 @@ func TestLeaseSetLookupAsksFloodfillsThatStoreIt(t *testing.T) {
 
 	assert.False(t, r.lookupLeaseSetFromNetwork(dest))
 	assert.ElementsMatch(t, closest(netdb.RoutingKey(dest, time.Now())), peers.dialed)
+}
+
+// slowDialer never gets a session within the time a test takes.
+type slowDialer struct {
+	dialing chan struct{}
+	once    sync.Once
+}
+
+func (d *slowDialer) GetSession(router_info.RouterInfo) (netdb.I2NPSender, error) {
+	d.once.Do(func() { close(d.dialing) })
+	time.Sleep(5 * time.Second)
+	return nil, oops.Errorf("not connected")
+}
+
+func (d *slowDialer) ReleaseSession() {}
+
+// TestLeaseSetLookupEndsWithRouter verifies that a lookup doesn't hold up a
+// router that is stopping.
+func TestLeaseSetLookupEndsWithRouter(t *testing.T) {
+	db := netdb.NewStdNetDB(t.TempDir())
+	require.NoError(t, db.Ensure())
+	db.StoreRouterInfo(*testutil.CreateSignedTestRouterInfo(t, map[string]string{"caps": "Of", "netId": "2"}, nil))
+	keystore, err := keys.NewRouterInfoKeystore(t.TempDir(), "test-router")
+	require.NoError(t, err)
+	peers := &slowDialer{dialing: make(chan struct{})}
+	r := &Router{
+		netdb:            db,
+		keystore:         keystore,
+		leaseSetResolver: netdb.NewKademliaResolverWithTransport(db, nil, netdb.NewDatabaseLookupClient(peers), common.Hash{}),
+		running:          true,
+	}
+	r.initializeLifecycleContext()
+
+	done := make(chan bool)
+	go func() { done <- r.lookupLeaseSetFromNetwork(common.Hash{1}) }()
+	<-peers.dialing
+	r.cancelRouterContext()
+
+	select {
+	case found := <-done:
+		assert.False(t, found)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the lookup outlived the router")
+	}
 }

@@ -56,10 +56,11 @@ func (r *Router) getSSU2Transport() *ssu2.SSU2Transport {
 // collectSSU2Candidates gathers SSU2-capable RouterInfos for NAT detection.
 // Skips our own RouterInfo and routers without dialable SSU2 addresses.
 func (r *Router) collectSSU2Candidates() []router_info.RouterInfo {
-	if r.netdb == nil {
+	db := r.GetNetDB()
+	if db == nil {
 		return nil
 	}
-	allRIs := r.netdb.GetAllRouterInfos()
+	allRIs := db.GetAllRouterInfos()
 	ourHash, ourHashErr := r.getOurRouterHash()
 
 	var candidates []router_info.RouterInfo
