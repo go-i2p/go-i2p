@@ -5,6 +5,7 @@ import (
 	"net"
 
 	"github.com/go-i2p/go-i2p/lib/i2np"
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 )
@@ -48,8 +49,9 @@ func FrameI2NPMessageAsBlock(msg i2np.Message) ([]byte, error) {
 // I2NP messages. It handles all block types per the NTCP2 spec.
 type BlockUnframer struct {
 	conn           net.Conn
-	bytesRead      int // Track bytes read in last operation
-	totalBytesRead int // Track cumulative bytes read
+	frames         frameReader // nil when conn does not return whole frames
+	bytesRead      int         // Track bytes read in last operation
+	totalBytesRead int         // Track cumulative bytes read
 	// bufferedMsgs holds I2NP messages extracted from multi-block frames
 	bufferedMsgs []i2np.Message
 	// pendingEOFCause records the error to return once bufferedMsgs is drained
@@ -69,6 +71,7 @@ type BlockUnframer struct {
 func NewBlockUnframer(conn net.Conn) *BlockUnframer {
 	return &BlockUnframer{
 		conn:         conn,
+		frames:       asFrameReader(conn),
 		bufferedMsgs: nil,
 	}
 }
@@ -205,16 +208,39 @@ func (u *BlockUnframer) processBlock(block Block) (msg i2np.Message, terminated 
 // Since NTCP2Conn.Read() returns decrypted payload data, we need to read
 // whatever is available in a single read operation.
 func (u *BlockUnframer) readFrame() ([]byte, error) {
-	// NTCP2Conn.Read() returns decrypted frame payload
-	// Max frame payload is ~64KB, allocate a buffer for it
-	buf := make([]byte, maxFrameReadBufferSize)
-	n, err := u.conn.Read(buf)
+	var payload []byte
+	var err error
+	if u.frames != nil {
+		payload, err = u.frames.ReadFrame()
+	} else {
+		payload = make([]byte, maxFrameReadBufferSize)
+		var n int
+		n, err = u.conn.Read(payload)
+		payload = payload[:n]
+	}
 	if err != nil {
 		return nil, err
 	}
-	u.bytesRead = n
-	u.totalBytesRead += n
-	return buf[:n], nil
+	u.bytesRead = len(payload)
+	u.totalBytesRead += len(payload)
+	return payload, nil
+}
+
+// frameReader is implemented by [ntcp2.Conn]. It returns a buffer of the size of
+// the frame, so an idle session does not hold one for the largest frame.
+type frameReader interface {
+	ReadFrame() ([]byte, error)
+}
+
+// asFrameReader looks for a frameReader inside the wrappers of an accepted
+// connection. It returns nil when there is none.
+func asFrameReader(conn net.Conn) frameReader {
+	conn = transport.UnwrapTrackedConn(conn)
+	if tracked, ok := conn.(*trackedConn); ok {
+		conn = tracked.Conn
+	}
+	fr, _ := conn.(frameReader)
+	return fr
 }
 
 // parseI2NPBlock parses an I2NP message from block data using short header format.
