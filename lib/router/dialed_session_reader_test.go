@@ -92,3 +92,34 @@ func TestLookupReplyOnDialedSession(t *testing.T) {
 	_, err = r.getSessionByHash(peerHash)
 	assert.Error(t, err, "closed session should be gone")
 }
+
+// TestDialedSessionHoldsOneSlot verifies that a session several callers dialed
+// at the same time takes one slot of the connection limit, until it closes.
+func TestDialedSessionHoldsOneSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	local, peer := net.Pipe()
+	defer peer.Close()
+	session := ntcp.NewNTCP2Session(local, ctx, logger.WithField("test", t.Name()))
+
+	r := &Router{ctx: ctx, running: true, activeSessions: make(map[common.Hash]transport.TransportSession)}
+	muxer := transport.Mux(&singleSessionTransport{session: session})
+	r.transports.Store(muxer)
+
+	peerRI, _, err := router_info.ReadRouterInfo(ssu2IntegBuildSSU2RouterInfo(t, make([]byte, 32), "127.0.0.1", 12345))
+	require.NoError(t, err)
+	peerHash, err := peerRI.IdentHash()
+	require.NoError(t, err)
+
+	for range 3 {
+		dialed, err := r.establishOutboundSession(peerHash, &peerRI)
+		require.NoError(t, err)
+		r.registerNewSession(peerHash, dialed, muxer)
+	}
+	assert.Equal(t, 1, muxer.ActiveSessionCount())
+
+	require.NoError(t, session.Close())
+	r.wg.Wait()
+	assert.Equal(t, 0, muxer.ActiveSessionCount())
+}
