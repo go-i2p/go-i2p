@@ -100,3 +100,40 @@ func TestLeaseSetAttachmentsDue(t *testing.T) {
 	assert.True(t, a.due(dest, []byte("two"), now.Add(2*time.Second)))
 	assert.True(t, a.due(dest, []byte("two"), now.Add(2*time.Second+leaseSetAttachInterval)))
 }
+
+// TestLeaseSetAttachedUntilAnswered verifies that every message carries our
+// LeaseSet until the destination answers, as any of them may get lost.
+func TestLeaseSetAttachedUntilAnswered(t *testing.T) {
+	session := newSessionWithLeaseSet(t)
+	peer, err := i2np.GenerateGarlicSessionManager()
+	require.NoError(t, err)
+	dest := createTestHash()
+	router := NewMessageRouter(nil, nil)
+
+	// send routes a message and returns how many LeaseSets the peer finds in it.
+	send := func() int {
+		msg, _, err := router.buildEncryptedGarlicMessage(session, dest, peer.GetPublicKey(), []byte("hi"), 0, func() {})
+		require.NoError(t, err)
+		_, leaseSets, _, err := i2np.ExtractInboundGarlic(peer, msg.(*i2np.BaseI2NPMessage).GetData())
+		require.NoError(t, err)
+		return len(leaseSets)
+	}
+	for range 3 {
+		assert.Equal(t, 1, send())
+	}
+
+	cloves, err := router.buildPlaintextGarlicMessage(session, common.Hash{}, i2np.NewDataMessage([]byte("answer")))
+	require.NoError(t, err)
+	err = session.WithGarlicSessions(func(ours *i2np.GarlicSessionManager) error {
+		answer, _, err := peer.EncryptToPeer(common.Hash{1}, ours.GetPublicKey(), cloves, nil)
+		if err != nil {
+			return err
+		}
+		_, _, _, err = i2np.ExtractInboundGarlic(ours, answer)
+		return err
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, send(), "the last message may have been lost too")
+	assert.Equal(t, 0, send())
+}
