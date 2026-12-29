@@ -14,7 +14,7 @@ func TestNewHostsTxtResolver(t *testing.T) {
 	r, err := NewHostsTxtResolver()
 	require.NoError(t, err)
 	require.NotNil(t, r)
-	assert.Equal(t, 68, r.Size(), "expected 68 entries from default hosts.txt")
+	assert.Equal(t, 69, r.Size(), "expected 69 entries from default hosts.txt")
 }
 
 func TestResolveKnownHostname(t *testing.T) {
