@@ -1880,10 +1880,13 @@ func (t *SSU2Transport) RegisterIntroducer(intro *ssu2noise.RegisteredIntroducer
 // GetIntroducers returns the current set of registered introducers that
 // should be published in the router's RouterInfo.
 func (t *SSU2Transport) GetIntroducers() []*ssu2noise.RegisteredIntroducer {
-	if t.introducerRegistry == nil {
+	t.natManagerMu.RLock()
+	registry := t.introducerRegistry
+	t.natManagerMu.RUnlock()
+	if registry == nil {
 		return nil
 	}
-	return t.introducerRegistry.GetIntroducers()
+	return registry.GetIntroducers()
 }
 
 // RemoveIntroducerByAddr removes a previously-registered introducer by its

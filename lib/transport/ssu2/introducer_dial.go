@@ -471,7 +471,7 @@ func (t *SSU2Transport) establishCharlieSession(charlieRI router_info.RouterInfo
 // registerCharlieSession registers or reuses a session for Charlie, handling session limit checks.
 // Closes the connection and returns error if session limit is exceeded.
 func (t *SSU2Transport) registerCharlieSession(conn *ssu2noise.SSU2Conn, charlieHash data.Hash) (transport.TransportSession, error) {
-	if err := t.checkSessionLimit(); err != nil {
+	if err := t.reserveOutboundSlot(); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
