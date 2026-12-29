@@ -63,3 +63,48 @@ func TestOverdueReplyIsSent(t *testing.T) {
 	router.sendOverdueReplies(session)
 	assert.Len(t, *records, 1, "one reply is enough")
 }
+
+// TestOverdueReplyOnOurSession verifies that a peer also gets a reply on a
+// garlic session that we opened.
+func TestOverdueReplyOnOurSession(t *testing.T) {
+	session, _, transportSend, records, _ := setupMessageRouterTest(t)
+	router := NewMessageRouter(nil, transportSend)
+	router.SetLeaseResolver(unusedResolver{t})
+
+	peer, err := NewSession(2, nil, nil)
+	require.NoError(t, err)
+	defer peer.Stop()
+	setupSessionInboundPool(t, peer)
+	peerLS, err := peer.CreateLeaseSet()
+	require.NoError(t, err)
+	peerHash, err := leaseSetPublicationKey(LeaseSetStoreTypeLeaseSet2, peerLS)
+	require.NoError(t, err)
+	require.NoError(t, session.StoreReceivedLeaseSet(peerHash, peerLS, nil))
+
+	send := func(from, to *Session, dest common.Hash) {
+		cloves, err := router.buildPlaintextGarlicMessage(from, dest, i2np.NewDataMessage([]byte("hello")))
+		require.NoError(t, err)
+		var msg []byte
+		var key [32]byte
+		require.NoError(t, to.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+			key = g.GetPublicKey()
+			return nil
+		}))
+		require.NoError(t, from.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+			msg, _, err = g.EncryptToPeer(dest, key, cloves, nil)
+			return err
+		}))
+		require.NoError(t, to.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+			_, err := i2np.ExtractDataPayloadsFromInboundGarlic(g, msg)
+			return err
+		}))
+	}
+	send(session, peer, peerHash)
+	send(peer, session, common.Hash{1})
+
+	time.Sleep(1100 * time.Millisecond)
+	router.sendOverdueReplies(session)
+	assert.Len(t, *records, 1)
+	router.sendOverdueReplies(session)
+	assert.Len(t, *records, 1, "one reply is enough")
+}
