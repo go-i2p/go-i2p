@@ -522,6 +522,7 @@ func (s *Server) checkMessageAuthentication(conn net.Conn, msg *Message) bool {
 // that final response written before the socket closes (DestroySession's
 // DisconnectMessage, i2cp.rst:803). Every other terminal error is silent.
 func (s *Server) processAndRespond(conn net.Conn, msg *Message, sessionPtr **Session) bool {
+	previous := *sessionPtr
 	response, err := s.processClientMessage(conn, msg, sessionPtr)
 	if err != nil {
 		if errors.Is(err, errCloseAfterResponse) && response != nil {
@@ -531,7 +532,11 @@ func (s *Server) processAndRespond(conn net.Conn, msg *Message, sessionPtr **Ses
 		return !shouldCloseConnection(err)
 	}
 
-	s.handleNewSessionTracking(msg, sessionPtr, conn)
+	// A refused CreateSession leaves the connection's session as it was, and
+	// that one is already running.
+	if *sessionPtr != previous {
+		s.handleNewSessionTracking(msg, sessionPtr, conn)
+	}
 
 	if err := s.sendResponse(conn, response, sessionPtr); err != nil {
 		return false

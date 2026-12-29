@@ -5,7 +5,9 @@
 package i2cp
 
 import (
+	"bytes"
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,6 +124,37 @@ func TestHandleCreateSession_DuplicateDestinationRefused(t *testing.T) {
 
 	assert.Equal(t, 1, server.SessionManager().SessionCount(),
 		"the existing session must remain and no second session be created")
+}
+
+// TestProcessAndRespond_RefusedSessionKeepsFirstRunning verifies that a refused
+// CreateSession does not start the goroutines of the connection's session again.
+func TestProcessAndRespond_RefusedSessionKeepsFirstRunning(t *testing.T) {
+	server := newTestI2CPServer(t, "")
+	id := generateTestIdentity(t)
+	conn := &syncBufConn{Buffer: &bytes.Buffer{}}
+	create := func() *Message {
+		return &Message{
+			Type:      MessageTypeCreateSession,
+			SessionID: SessionIDReservedControl,
+			Payload:   buildSignedCreateSessionPayload(t, id),
+		}
+	}
+	writeMu := func(id uint16) *sync.Mutex {
+		server.mu.RLock()
+		defer server.mu.RUnlock()
+		return server.connWriteMu[id]
+	}
+
+	var session *Session
+	require.True(t, server.processAndRespond(conn, create(), &session))
+	require.NotNil(t, session)
+	defer server.SessionManager().DestroySession(session.ID())
+	first, firstWriteMu := session, writeMu(session.ID())
+	require.NotNil(t, firstWriteMu)
+
+	require.True(t, server.processAndRespond(conn, create(), &session))
+	assert.Same(t, first, session)
+	assert.Same(t, firstWriteMu, writeMu(session.ID()), "the session must not be started twice")
 }
 
 // TestHandleCreateSession_TamperedSignatureRejected verifies the router still
