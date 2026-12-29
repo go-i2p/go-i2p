@@ -493,7 +493,25 @@ func (s *Server) processOneMessage(conn net.Conn, sessionPtr **Session) bool {
 		return true
 	}
 
+	if msg.Type == MessageTypeHostLookup {
+		session := *sessionPtr
+		s.wg.Add(1)
+		go s.answerHostLookup(conn, msg, session)
+		return true
+	}
+
 	return s.processAndRespond(conn, msg, sessionPtr)
+}
+
+// answerHostLookup handles a HostLookup and sends the reply. It runs on its own
+// goroutine, since a network lookup takes up to 10 seconds, and the messages and
+// lookups of all other streams of the client would have to wait for it.
+func (s *Server) answerHostLookup(conn net.Conn, msg *Message, session *Session) {
+	defer s.wg.Done()
+
+	if !s.processAndRespond(conn, msg, &session) {
+		conn.Close()
+	}
 }
 
 // checkMessageAuthentication verifies the client is authenticated for protected
