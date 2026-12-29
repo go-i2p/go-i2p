@@ -2975,6 +2975,11 @@ func (t *NTCP2Transport) GetSessionCount() int32 {
 	return t.sessionRegistry.Count()
 }
 
+// GetMaxSessions returns how many sessions this transport may have at once.
+func (t *NTCP2Transport) GetMaxSessions() int {
+	return t.config.Load().GetMaxSessions()
+}
+
 // HasSession returns true if an active session exists for the given peer hash.
 // This lets higher layers (e.g. tunnel peer selection) check reachability
 // without triggering a new dial attempt. Implements transport.Transport.
