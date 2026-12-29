@@ -795,13 +795,8 @@ func (h *InboundMessageHandler) ForwardToTunnel(tunnelID uint32, gatewayHash [32
 	}
 
 	gateway := common.Hash(gatewayHash)
-	session, err := sp.GetSessionByHash(gateway)
-	if err != nil {
-		return oops.Wrapf(err, "failed to get session for tunnel forwarding to %s", logutil.HashPrefix(gateway))
-	}
-
 	gwMsg := i2np.NewTunnelGatewayMessage(tunnel.TunnelID(tunnelID), msgBytes)
-	if err := session.QueueSendI2NP(gwMsg); err != nil {
+	if err := sendToPeer(sp, gateway, gwMsg, logForwardFailure("ForwardToTunnel", gateway)); err != nil {
 		return oops.Wrapf(err, "failed to send tunnel forwarding message via %s", logutil.HashPrefix(gateway))
 	}
 
@@ -824,11 +819,6 @@ func (h *InboundMessageHandler) ForwardToRouter(routerHash [32]byte, msgBytes []
 	}
 
 	target := common.Hash(routerHash)
-	session, err := sp.GetSessionByHash(target)
-	if err != nil {
-		return oops.Wrapf(err, "failed to get session for router forwarding to %s", logutil.HashPrefix(target))
-	}
-
 	inner := &i2np.BaseI2NPMessage{}
 	if err := inner.UnmarshalBinary(msgBytes); err != nil {
 		if err2 := inner.UnmarshalShortI2NP(msgBytes); err2 != nil {
@@ -836,11 +826,22 @@ func (h *InboundMessageHandler) ForwardToRouter(routerHash [32]byte, msgBytes []
 		}
 	}
 
-	if err := session.QueueSendI2NP(inner); err != nil {
+	if err := sendToPeer(sp, target, inner, logForwardFailure("ForwardToRouter", target)); err != nil {
 		return oops.Wrapf(err, "failed to send router forwarding message to %s", logutil.HashPrefix(target))
 	}
 
 	return nil
+}
+
+// logForwardFailure returns a function that logs why a message for peer could
+// not be sent after it had to wait for a connection.
+func logForwardFailure(at string, peer common.Hash) func(error) {
+	return func(err error) {
+		log.WithError(err).WithFields(logger.Fields{
+			"at":   at,
+			"peer": logutil.HashPrefix(peer),
+		}).Debug("Failed to forward message leaving a tunnel")
+	}
 }
 
 // getParticipant retrieves a participant tunnel by tunnel ID.
@@ -942,13 +943,16 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 // relayToNextHop forwards a processed tunnel message and tears the tunnel down
 // if its next hop is gone.
 func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, participant *tunnel.Participant, nextHopID tunnel.TunnelID, processed []byte) error {
-	if err := h.forwardToNextHop(participant, nextHopID, processed); err != nil {
+	fail := func(err error) error {
 		// A next-hop that cannot be resolved (no session / RouterInfo) is a
 		// persistent condition for this tunnel, not a transient one: mark the
 		// participant failed so subsequent records drop silently, and let the
 		// manager expire the tunnel. Log this once; returning nil prevents the
 		// caller from logging the same failure again per packet.
 		if errors.Is(err, ErrTransitNextHopUnresolved) {
+			if participant.IsFailed() {
+				return nil
+			}
 			participant.MarkFailed()
 			log.WithFields(logger.Fields{
 				"at":          "handleTransitTunnelData",
@@ -964,6 +968,10 @@ func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, partici
 			"error":     err,
 		}).Error("Failed to forward decrypted transit data")
 		return oops.Wrapf(err, "failed to forward transit tunnel data")
+	}
+
+	if err := h.forwardToNextHop(participant, nextHopID, processed, func(err error) { _ = fail(err) }); err != nil {
+		return fail(err)
 	}
 
 	log.WithFields(logger.Fields{
@@ -982,9 +990,10 @@ func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, partici
 // - participant: the participant tunnel that knows about the next hop
 // - nextHopID: the tunnel ID at the next hop
 // - decryptedData: the decrypted tunnel message (1028 bytes with next hop tunnel ID in header)
+// - failed: called if the message waits for a connection and then can't be sent
 //
 // Returns an error if forwarding fails.
-func (h *InboundMessageHandler) forwardToNextHop(participant *tunnel.Participant, nextHopID tunnel.TunnelID, decryptedData []byte) error {
+func (h *InboundMessageHandler) forwardToNextHop(participant *tunnel.Participant, nextHopID tunnel.TunnelID, decryptedData []byte, failed func(error)) error {
 	// Validate decrypted data size
 	if len(decryptedData) != tunnelMessageSize {
 		return oops.Errorf("invalid decrypted data size: expected %d bytes, got %d", tunnelMessageSize, len(decryptedData))
@@ -1018,28 +1027,19 @@ func (h *InboundMessageHandler) forwardToNextHop(participant *tunnel.Participant
 	copy(payload[:], decryptedData[4:1028])
 	tunnelDataMsg := i2np.NewTunnelDataMessage(nextHopID, payload)
 
-	// Get session to the next hop router
-	session, err := h.sessionProvider.GetSessionByHash(nextHopIdent)
-	if err != nil {
-		log.WithFields(logger.Fields{
-			"at":          "forwardToNextHop",
-			"next_hop_id": nextHopID,
-			"error":       err,
-		}).Debug("Failed to get session for transit forwarding (peer may be unavailable)")
-		// Tag with the sentinel so handleTransitTunnelData can distinguish a
-		// persistent next-hop failure (peer gone / RouterInfo unresolvable)
-		// from a transient forwarding error and tear the tunnel down once.
-		return oops.Wrapf(fmt.Errorf("%w: %w", ErrTransitNextHopUnresolved, err), "failed to get session for transit tunnel forwarding with ID %d", nextHopID)
+	// Tag a missing session with the sentinel so relayToNextHop can distinguish a
+	// persistent next-hop failure (peer gone / RouterInfo unresolvable) from a
+	// transient forwarding error and tear the tunnel down once.
+	wrap := func(err error) error {
+		if errors.Is(err, errNoSession) {
+			return oops.Wrapf(fmt.Errorf("%w: %w", ErrTransitNextHopUnresolved, err), "failed to get session for transit tunnel forwarding with ID %d", nextHopID)
+		}
+		return oops.Wrapf(err, "failed to queue transit tunnel data for sending")
 	}
 
 	// Queue the message for transmission
-	if err := session.QueueSendI2NP(tunnelDataMsg); err != nil {
-		log.WithFields(logger.Fields{
-			"at":          "forwardToNextHop",
-			"next_hop_id": nextHopID,
-			"error":       err,
-		}).Error("Failed to queue transit tunnel data for sending")
-		return oops.Wrapf(err, "failed to queue transit tunnel data for sending")
+	if err := sendToPeer(h.sessionProvider, nextHopIdent, tunnelDataMsg, func(err error) { failed(wrap(err)) }); err != nil {
+		return wrap(err)
 	}
 	if h.participantManager != nil {
 		// Count full tunnel message bytes (tunnel ID + payload) to match relay load.
