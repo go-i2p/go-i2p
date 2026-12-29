@@ -346,6 +346,11 @@ func (mr *MessageRouter) buildEncryptedGarlicMessage(
 	if err != nil {
 		return nil, false, err
 	}
+	if onAck != nil && !ackRequested {
+		// The destination has not answered yet. It cannot do so without our
+		// LeaseSet, so don't rely on this message to arrive.
+		session.attachments.resend(destinationHash)
+	}
 
 	log.WithFields(logger.Fields{
 		"at":            "i2cp.MessageRouter.buildEncryptedGarlicMessage",

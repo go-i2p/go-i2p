@@ -54,6 +54,13 @@ func (a *leaseSetAttachments) due(dest common.Hash, leaseSet []byte, now time.Ti
 	return true
 }
 
+// resend makes the LeaseSet go to dest again with the next message.
+func (a *leaseSetAttachments) resend(dest common.Hash) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.sent, dest)
+}
+
 // leaseSetClove returns a garlic clove with the session's LeaseSet for dest, or
 // nil if dest does not need it. Without it, a destination that talks to us keeps
 // using the tunnels it looked up first, for up to 10 minutes after they are gone.
