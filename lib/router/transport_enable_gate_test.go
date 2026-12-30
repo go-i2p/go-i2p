@@ -11,6 +11,8 @@
 package router
 
 import (
+	"fmt"
+	"net"
 	"testing"
 
 	"github.com/go-i2p/go-i2p/lib/config"
@@ -86,4 +88,32 @@ func TestCreateRouter_NilTransportKeepsNTCP2Default(t *testing.T) {
 	hasNTCP2, hasSSU2 := muxerTransportTypes(t, r)
 	assert.True(t, hasNTCP2, "nil Transport config must keep NTCP2 enabled (historical default)")
 	assert.False(t, hasSSU2, "nil Transport config must keep SSU2 disabled (historical default)")
+}
+
+// TestCreateRouter_NTCP2FailureClosesSSU2 verifies that the SSU2 transport, which
+// starts at the same time, does not keep its port when NTCP2 cannot start.
+func TestCreateRouter_NTCP2FailureClosesSSU2(t *testing.T) {
+	taken, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	defer taken.Close()
+
+	free, err := net.ListenPacket("udp", ":0")
+	require.NoError(t, err)
+	ssu2Port := free.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, free.Close())
+
+	cfg := createTestRouterConfig(t.TempDir())
+	cfg.Transport = &config.TransportDefaults{
+		NTCP2Enabled: true,
+		NTCP2Port:    taken.Addr().(*net.TCPAddr).Port,
+		SSU2Enabled:  true,
+		SSU2Port:     ssu2Port,
+	}
+
+	_, err = CreateRouter(cfg)
+	require.Error(t, err)
+
+	conn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", ssu2Port))
+	require.NoError(t, err, "the SSU2 port must be free again")
+	_ = conn.Close()
 }

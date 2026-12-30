@@ -11,7 +11,8 @@ import (
 	"github.com/samber/oops"
 )
 
-// buildNTCP2Transport creates the NTCP2 transport, publishes its address to ri, and returns it.
+// buildNTCP2Transport creates the NTCP2 transport. Its address is not in ri yet,
+// see publishNTCP2Address.
 func buildNTCP2Transport(r *Router, ri *router_info.RouterInfo) (*ntcp.NTCP2Transport, error) {
 	log.WithField("at", "buildNTCP2Transport").Debug("resolving transport port")
 	addr := resolveTransportPort(r.cfg.Transport, func() int {
@@ -21,16 +22,7 @@ func buildNTCP2Transport(r *Router, ri *router_info.RouterInfo) (*ntcp.NTCP2Tran
 		return 0
 	}())
 
-	ntcp2Transport, err := createNTCP2TransportInstance(r, ri, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := publishNTCP2Address(r, ri, ntcp2Transport); err != nil {
-		return nil, err
-	}
-
-	return ntcp2Transport, nil
+	return createNTCP2TransportInstance(r, ri, addr)
 }
 
 // getNTCP2Transport returns the muxer's NTCP2 transport, or nil if there is none.
