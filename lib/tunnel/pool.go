@@ -608,6 +608,12 @@ func (p *Pool) ResetBuildFailures() {
 	}).Debug("Reset exponential backoff counter for reply tunnel availability")
 }
 
+// RetryNow starts missing tunnels at once instead of after the retry delay.
+func (p *Pool) RetryNow() {
+	p.ResetBuildFailures()
+	p.requestRebuild()
+}
+
 // SetHopCount overrides the configured per-tunnel hop count for this pool.
 // HopCount=0 is only permitted on inbound pools, where it requests a
 // zero-hop inbound tunnel (we are simultaneously gateway and endpoint).

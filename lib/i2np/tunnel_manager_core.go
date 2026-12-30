@@ -97,6 +97,11 @@ type TunnelManager struct {
 	// (and rebuilt by SetPeerSelector) honor the documented tunnel.* knobs
 	// instead of DefaultPoolConfig(). Defaults to config.Defaults().Tunnel.
 	poolConfig config.TunnelDefaults
+
+	// awaitingReplyTunnel holds the pools that could not start an outbound build
+	// because no exploratory inbound tunnel was ready.
+	awaitingReplyTunnel map[*tunnel.Pool]struct{}
+	awaitingMutex       sync.Mutex
 }
 
 // NewTunnelManager creates a new tunnel manager with build request tracking.
