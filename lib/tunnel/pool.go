@@ -367,7 +367,7 @@ type Pool struct {
 	clientSessionID      uint16        // Session ID for I2CP client pools; 0 for exploratory pools
 	lastBuildTime        time.Time     // Track last build attempt for backoff
 	buildFailures        int           // Consecutive build failures
-	activeBatches        atomic.Int32  // Build batches still sending their requests
+	activeBatches        atomic.Int32  // Build batches still starting their builds
 	rebuild              chan struct{} // Wakes the maintenance loop to replace a failed build or removed tunnel
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -907,8 +907,14 @@ func (p *Pool) CleanupExpiredTunnels(maxAge time.Duration) {
 // attemptBuildTunnels attempts to build the specified number of tunnels. It
 // returns false if the pool should back off before it tries again.
 func (p *Pool) attemptBuildTunnels(count int) bool {
+	return p.startBuilds(count)()
+}
+
+// startBuilds starts the specified number of builds. The returned function waits
+// until they are sent and returns false if the pool should back off.
+func (p *Pool) startBuilds(count int) func() bool {
 	if !p.validateTunnelBuilder() {
-		return false
+		return func() bool { return false }
 	}
 
 	excludeFailed := p.getAndLogFailedPeers()
@@ -945,17 +951,18 @@ func (p *Pool) attemptBuildTunnels(count int) bool {
 
 	// A stopped pool doesn't wait for builds that are still dialing a peer. They
 	// end when the transports close.
-	built := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(built)
-	}()
-	select {
-	case <-built:
-	case <-p.ctx.Done():
+	return func() bool {
+		built := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(built)
+		}()
+		select {
+		case <-built:
+		case <-p.ctx.Done():
+		}
+		return succeeded.Load() || noReplyTunnel.Load()
 	}
-
-	return succeeded.Load() || noReplyTunnel.Load()
 }
 
 // buildSiblingTunnel builds one tunnel in a pool, avoiding hops already used by

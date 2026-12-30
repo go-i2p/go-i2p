@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-i2p/logger"
@@ -109,15 +110,27 @@ func (p *Pool) rebuildMissingTunnels() <-chan time.Time {
 		return nil // The batch asks for a rebuild when it is done.
 	}
 
-	needed := p.calculateNeededTunnels(p.countTunnelsLocked())
+	active, nearExpiry := p.countTunnelsLocked()
+	needed := p.calculateNeededTunnels(active, nearExpiry)
 	if needed <= 0 {
 		return nil
 	}
-	wait := buildReplyWait
+	missing, building, wait := needed, 0, buildReplyWait
 	for _, t := range p.tunnels {
-		if age := time.Since(t.CreatedAt); t.GetState() == TunnelBuilding && age < buildReplyWait {
+		if t.GetState() != TunnelBuilding {
+			continue
+		}
+		building++
+		if age := time.Since(t.CreatedAt); age < buildReplyWait {
 			needed--
 			wait = min(wait, buildReplyWait-age)
+		}
+	}
+	if active == 0 && building <= p.config.MinTunnels {
+		if rest := firstBuildReplyWait - time.Since(p.lastBuildTime); rest > 0 {
+			wait = min(wait, rest)
+		} else {
+			needed = missing
 		}
 	}
 	if needed <= 0 {
@@ -394,13 +407,23 @@ func (p *Pool) attemptBuildTunnelsAsync(count int) {
 	default:
 	}
 
-	success := p.attemptBuildTunnels(count)
+	wait := p.startBuilds(count)
 	defer p.requestRebuild()
+
+	// A build that is still dialing its first hop doesn't hold up the pool.
+	var once sync.Once
+	started := func() { once.Do(func() { p.activeBatches.Add(-1) }) }
+	slow := time.AfterFunc(slowBuildDelay, func() {
+		started()
+		p.requestRebuild()
+	})
+	success := wait()
+	slow.Stop()
 
 	// Update failure count with lock
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	p.activeBatches.Add(-1)
+	started()
 
 	if success {
 		p.buildFailures = 0 // Reset on success

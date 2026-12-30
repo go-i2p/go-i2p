@@ -57,7 +57,7 @@ func TestPoolRebuild_WaitsForReplyTunnel(t *testing.T) {
 		})
 		defer pool.Stop()
 
-		time.Sleep(25 * time.Second)
+		time.Sleep(23 * time.Second)
 		builds := started()
 		assert.Len(t, builds, 13, "one attempt every 2 seconds, then two builds")
 		assert.Equal(t, 22*time.Second, builds[len(builds)-1])
@@ -69,13 +69,14 @@ func TestPoolRebuild_ReplacesRejectedBuild(t *testing.T) {
 		pool, started := rebuildTestPool(t, func(*Pool, int) error { return nil })
 		defer pool.Stop()
 
-		time.Sleep(time.Second)
 		require.Len(t, started(), 2)
+		pool.config.BuildRetryDelay = time.Second
+		time.Sleep(500 * time.Millisecond)
 		setTunnelState(pool, 1, TunnelFailed)
 		pool.RemoveTunnel(1)
 
-		time.Sleep(3 * time.Second)
-		assert.Equal(t, []time.Duration{0, 0, 2 * time.Second}, started(), "the build still running is not replaced")
+		time.Sleep(time.Second)
+		assert.Equal(t, []time.Duration{0, 0, time.Second}, started(), "the build still running is not replaced")
 	})
 }
 
@@ -95,6 +96,33 @@ func TestPoolRebuild_ReplacesUnansweredBuild(t *testing.T) {
 	})
 }
 
+func TestPoolRebuild_SecondSetTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, started := rebuildTestPool(t, func(_ *Pool, n int) error {
+			if n == 1 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			return nil
+		})
+		defer pool.Stop()
+
+		time.Sleep(3 * time.Second)
+		second := time.Second
+		assert.Equal(t, []time.Duration{0, second / 5, 2 * second, 2 * second}, started())
+	})
+}
+
+func TestPoolRebuild_FirstTunnelsWaitLess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, started := rebuildTestPool(t, func(*Pool, int) error { return nil })
+		defer pool.Stop()
+
+		time.Sleep(8 * time.Second)
+		second := time.Second
+		assert.Equal(t, []time.Duration{0, 0, 2 * second, 2 * second, 7 * second, 7 * second}, started())
+	})
+}
+
 func TestPoolRebuild_ReplacesRemovedTunnel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool, started := rebuildTestPool(t, func(*Pool, int) error { return nil })
@@ -111,17 +139,21 @@ func TestPoolRebuild_ReplacesRemovedTunnel(t *testing.T) {
 
 func TestPoolBuild_SlowDialDoesNotHoldUpOthers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		pool, started := rebuildTestPool(t, func(_ *Pool, n int) error {
+		pool, started := rebuildTestPool(t, func(p *Pool, n int) error {
 			if n == 1 {
+				p.AddTunnel(&TunnelState{ID: 1, State: TunnelBuilding, CreatedAt: time.Now()})
 				time.Sleep(20 * time.Second)
 			}
 			return nil
 		})
 		defer pool.Stop()
 
-		time.Sleep(10 * time.Second)
-		assert.Equal(t, []time.Duration{0, time.Second}, started())
-		time.Sleep(10 * time.Second)
+		time.Sleep(1500 * time.Millisecond)
+		setTunnelState(pool, 2, TunnelReady)
+		time.Sleep(8 * time.Second)
+		assert.Equal(t, []time.Duration{0, time.Second, 5 * time.Second}, started(),
+			"the stuck build is replaced like an unanswered one")
+		time.Sleep(12 * time.Second)
 	})
 }
 
