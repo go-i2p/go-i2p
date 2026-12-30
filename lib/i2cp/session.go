@@ -3,6 +3,7 @@ package i2cp
 import (
 	"crypto/ed25519"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-i2p/crypto/curve25519"
@@ -253,6 +254,7 @@ type Session struct {
 
 	// Lifecycle
 	stopCh      chan struct{}  // Signal to stop session
+	held        atomic.Int32   // messages that wait for tunnels
 	stopOnce    sync.Once      // Ensure cleanup happens only once
 	maintWg     sync.WaitGroup // Track maintenance goroutine
 	maintTicker *time.Ticker   // Ticker for LeaseSet maintenance
