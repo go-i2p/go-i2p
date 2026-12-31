@@ -114,6 +114,17 @@ func TestEmergencyReseedThresholdTestnetIgnoresConfiguredFloor(t *testing.T) {
 	assert.Equal(t, noPeerFloor, r.emergencyReseedThreshold())
 }
 
+// TestCompositeConfigUsesRouterFloor verifies that the peer cache is measured
+// against the floor the router applies, without changing the router's configuration.
+func TestCompositeConfigUsesRouterFloor(t *testing.T) {
+	raised := newFloorTestRouterWithFloor(t, false, 60, 0)
+	assert.Equal(t, 60, raised.compositeConfig().EmergencyReseedFloor)
+	assert.Zero(t, raised.cfg.Bootstrap.EmergencyReseedFloor)
+
+	testnet := newFloorTestRouterWithFloor(t, true, 10, 40)
+	assert.Equal(t, noPeerFloor, testnet.compositeConfig().EmergencyReseedFloor)
+}
+
 // TestEnsureNetDBReadyTestnetNeverBlocks verifies startup succeeds with an empty
 // NetDB in testnet mode. This is the regression: a production router returns an
 // error here after exhausting its reseed attempts, which stops the router before
