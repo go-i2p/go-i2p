@@ -9,6 +9,9 @@ import (
 	"github.com/go-i2p/logger"
 )
 
+// preflightResolver is replaced in tests.
+var preflightResolver = &net.Resolver{}
+
 // TestNetworkConnectivity performs basic network connectivity checks at startup.
 // It validates that the router has external network access by testing DNS
 // resolution and TCP connectivity to reseed hosts.
@@ -17,17 +20,23 @@ import (
 // This is a non-blocking preflight check; a failure does not prevent router startup,
 // but may be logged as a warning.
 func TestNetworkConnectivity() error {
+	return TestNetworkConnectivityContext(context.Background())
+}
+
+// TestNetworkConnectivityContext is TestNetworkConnectivity bounded by ctx.
+// Once ctx is done it returns the context error without logging a failure.
+func TestNetworkConnectivityContext(ctx context.Context) error {
 	log.WithFields(logger.Fields{
 		"at":     "TestNetworkConnectivity",
 		"phase":  "startup",
 		"reason": "validating external network access",
 	}).Info("running network connectivity pre-check")
 
-	if err := TestDNSResolution(); err != nil {
+	if err := testDNSResolution(ctx); err != nil {
 		return err
 	}
 
-	if err := TestTCPConnectivity(); err != nil {
+	if err := testTCPConnectivity(ctx); err != nil {
 		return err
 	}
 
@@ -42,16 +51,23 @@ func TestNetworkConnectivity() error {
 
 // TestDNSResolution verifies DNS resolution works for reseed hosts.
 func TestDNSResolution() error {
+	return testDNSResolution(context.Background())
+}
+
+func testDNSResolution(ctx context.Context) error {
 	log.Debug("Testing DNS resolution...")
 	testHosts := []string{
 		"reseed2.i2pgit.org",
 	}
 
 	for _, host := range testHosts {
-		ctx, cancel := context.WithTimeout(context.Background(), dnsPreflightTimeout)
-		resolver := &net.Resolver{}
-		addrs, err := resolver.LookupHost(ctx, host)
+		lookupCtx, cancel := context.WithTimeout(ctx, dnsPreflightTimeout)
+		// Unlike LookupHost, LookupIPAddr returns as soon as ctx is cancelled.
+		addrs, err := preflightResolver.LookupIPAddr(lookupCtx, host)
 		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			log.WithFields(logger.Fields{
 				"host":  host,
@@ -62,9 +78,9 @@ func TestDNSResolution() error {
 		log.WithFields(logger.Fields{
 			"host":       host,
 			"resolved":   len(addrs),
-			"first_addr": addrs[0],
+			"first_addr": addrs[0].String(),
 		}).Debug("DNS resolution successful")
-		log.Infof("DNS resolution successful: %s -> %s", host, addrs[0])
+		log.Infof("DNS resolution successful: %s -> %s", host, addrs[0].String())
 		return nil
 	}
 
@@ -73,6 +89,10 @@ func TestDNSResolution() error {
 
 // TestTCPConnectivity verifies TCP connectivity to reseed servers.
 func TestTCPConnectivity() error {
+	return testTCPConnectivity(context.Background())
+}
+
+func testTCPConnectivity(ctx context.Context) error {
 	log.Debug("Testing TCP connectivity to reseed server...")
 	tcpTestHosts := []string{
 		"reseed2.i2pgit.org:443",
@@ -80,8 +100,12 @@ func TestTCPConnectivity() error {
 
 	for _, hostPort := range tcpTestHosts {
 		log.Infof("Testing TCP connection to %s...", hostPort)
-		conn, err := net.DialTimeout("tcp", hostPort, 5*time.Second)
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", hostPort)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			log.WithFields(logger.Fields{
 				"target": hostPort,
 				"error":  err.Error(),

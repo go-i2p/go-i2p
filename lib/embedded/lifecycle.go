@@ -58,13 +58,8 @@ func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
 		}).Info("using netDb path: " + routerCfg.NetDB.Path)
 	}
 
-	// Run network pre-checks (non-blocking failure)
-	if err := bootstrap.TestNetworkConnectivity(); err != nil {
-		log.WithFields(logger.Fields{
-			"error":  err.Error(),
-			"reason": "network connectivity check failed",
-		}).Warn("Network connectivity test failed - router may not be able to connect to peers")
-	}
+	stopNetworkCheck := startNetworkCheck(ctx)
+	defer stopNetworkCheck()
 
 	// Start the router
 	log.WithFields(logger.Fields{
@@ -95,6 +90,7 @@ func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
 	// Wait for the router to stop (blocks until signal or Stop() is called)
 	e.Wait()
 	close(ctxDone)
+	stopNetworkCheck()
 
 	// Perform final cleanup
 	log.WithFields(logger.Fields{
@@ -110,6 +106,30 @@ func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// networkCheck is replaced in tests.
+var networkCheck = bootstrap.TestNetworkConnectivityContext
+
+// startNetworkCheck runs the network pre-check in the background: its result is
+// only logged, so it must not delay the start. The returned function cancels
+// the check and waits for it to end.
+func startNetworkCheck(ctx context.Context) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := networkCheck(ctx); err != nil && ctx.Err() == nil {
+			log.WithFields(logger.Fields{
+				"error":  err.Error(),
+				"reason": "network connectivity check failed",
+			}).Warn("Network connectivity test failed - router may not be able to connect to peers")
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // handleReloadSignal handles SIGHUP by reloading configuration and applying it to the router.
