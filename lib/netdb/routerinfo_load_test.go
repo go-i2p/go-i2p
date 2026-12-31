@@ -4,6 +4,7 @@ package netdb
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/common/signature"
+	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,7 +45,7 @@ func saveTestRouterInfos(t *testing.T, dir, caps string, count int) {
 func startTestLoad(t *testing.T, db *StdNetDB) (finish func()) {
 	t.Helper()
 	files := db.listRouterInfoFiles()
-	load := &routerInfoLoad{files: files, done: make(chan struct{})}
+	load := newRouterInfoLoad(context.Background(), files)
 	db.riLoad.Store(load)
 	return sync.OnceFunc(func() {
 		db.riLoad.Store(nil)
@@ -108,22 +110,41 @@ func TestLoadExistingRouterInfos_WaitsWithoutUsableRouterInfos(t *testing.T) {
 	assert.Equal(t, routerInfosToStart+100, db.Size())
 }
 
-// TestStop_EndsRouterInfoLoad verifies that Stop ends the load and waits for it.
+// TestStop_EndsRouterInfoLoad verifies that Stop ends the load and waits for it, and
+// that the next start of the same NetDB loads the rest.
 func TestStop_EndsRouterInfoLoad(t *testing.T) {
+	const count = routerInfosToStart + routerInfoLoadWorkers + 50
 	dir := t.TempDir()
-	saveTestRouterInfos(t, dir, "LR", routerInfosToStart+200)
+	saveTestRouterInfos(t, dir, "LR", count)
 	db := NewStdNetDB(dir)
-	require.NoError(t, db.Ensure())
-	db.Stop()
-	assert.Nil(t, db.riLoad.Load())
-	size := db.Size()
-	time.Sleep(20 * time.Millisecond)
-	assert.Equal(t, size, db.Size())
+	files := db.listRouterInfoFiles()
+	blocked := files[count-50]
+	content, err := os.ReadFile(blocked.path)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(blocked.path))
+	require.NoError(t, syscall.Mkfifo(blocked.path, 0o600))
+	db.loadRouterInfoFiles(files)
+	load := db.riLoad.Load()
+	require.NotNil(t, load)
+	writer, err := os.OpenFile(blocked.path, os.O_WRONLY, 0) // waits for the reader
+	require.NoError(t, err)
 
-	stopped := NewStdNetDB(dir)
-	stopped.Stop()
-	require.NoError(t, stopped.loadExistingRouterInfos())
-	assert.Zero(t, stopped.Size())
+	stopped := make(chan struct{})
+	go func() {
+		db.Stop()
+		close(stopped)
+	}()
+	<-load.ctx.Done()
+	_, err = writer.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	<-stopped
+	assert.Nil(t, db.riLoad.Load())
+	assert.Equal(t, count-49, db.Size())
+
+	require.NoError(t, db.Ensure())
+	require.NoError(t, db.waitForRouterInfos(context.Background()))
+	assert.Equal(t, count, db.Size())
 }
 
 // TestRouterInfoLoad_KeepsNewestRouterInfo verifies that neither a file nor a
@@ -240,4 +261,66 @@ func TestListRouterInfoFiles(t *testing.T) {
 	assert.Equal(t, inRoot, files[0].path)
 	assert.True(t, strings.EqualFold(db.SkiplistFile(hash), files[1].path))
 	assert.Equal(t, hash, files[1].hash)
+}
+
+// TestRouterInfosCanBeSelected verifies that the selections find a RouterInfo from a
+// file as well as one from the network. They may rely on what [entryCache.put] sets.
+func TestRouterInfosCanBeSelected(t *testing.T) {
+	ri := *reachableRouterInfo(t, "XfR")
+	hash, err := ri.IdentHash()
+	require.NoError(t, err)
+
+	for name, add := range map[string]func(*testing.T, *StdNetDB){
+		"from file": func(t *testing.T, db *StdNetDB) {
+			writeRouterInfoFileToNetDB(t, db, ri)
+			require.NoError(t, db.loadExistingRouterInfos())
+		},
+		"from network": func(t *testing.T, db *StdNetDB) {
+			raw, err := ri.Bytes()
+			require.NoError(t, err)
+			compressed, err := gzipCompress(raw)
+			require.NoError(t, err)
+			data := append(binary.BigEndian.AppendUint16(nil, uint16(len(compressed))), compressed...)
+			require.NoError(t, db.StoreRouterInfoFromMessage(hash, data, i2np.DatabaseStoreTypeRouterInfo))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newTestStdNetDB(t)
+			add(t, db)
+
+			floodfills, err := db.SelectFloodfillRouters(hash, 1)
+			assert.NoError(t, err)
+			assert.Len(t, floodfills, 1)
+			hops, err := db.SelectPeers(1, nil)
+			assert.NoError(t, err)
+			assert.Len(t, hops, 1)
+		})
+	}
+}
+
+// TestAddRouterInfoToCache_NewestStays verifies that of two RouterInfos added at the
+// same time the newer one stays, with its expiration time.
+func TestAddRouterInfoToCache_NewestStays(t *testing.T) {
+	older, newer := testRouterInfoVersions(t)
+	hash, err := older.IdentHash()
+	require.NoError(t, err)
+
+	for range 2000 {
+		db := &StdNetDB{riCache: newEntryCache(10, admissionConfig{})}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, ri := range []router_info.RouterInfo{older, newer} {
+			wg.Go(func() {
+				<-start
+				db.addRouterInfoToCache(hash, ri)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		entry, _ := db.riCache.get(hash)
+		require.Equal(t, newer.Published().Time(), entry.RouterInfo.Published().Time())
+		expiry, _ := db.riCache.getExpiry(hash)
+		require.Equal(t, newer.Published().Time().Add(RouterInfoMaxAge), expiry)
+	}
 }

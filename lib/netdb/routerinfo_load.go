@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-i2p/common/base64"
 	common "github.com/go-i2p/common/data"
@@ -37,10 +38,19 @@ type routerInfoFile struct {
 	hash common.Hash
 }
 
-// routerInfoLoad is a load of the RouterInfo files that is still running.
+// routerInfoLoad is a load of the RouterInfo files that is still running. It has a
+// context of its own, because a NetDB can be started again after Stop.
 type routerInfoLoad struct {
-	files []routerInfoFile
-	done  chan struct{}
+	files  []routerInfoFile
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func newRouterInfoLoad(ctx context.Context, files []routerInfoFile) *routerInfoLoad {
+	load := &routerInfoLoad{files: files, done: make(chan struct{})}
+	load.ctx, load.cancel = context.WithCancel(ctx)
+	return load
 }
 
 // loadExistingRouterInfos loads all RouterInfo files into memory. It returns once
@@ -58,18 +68,19 @@ func (db *StdNetDB) loadExistingRouterInfos() error {
 // loadRouterInfoFiles reads files until there are enough RouterInfos to start and
 // the rest in the background, one at a time to leave room for the first tunnels.
 func (db *StdNetDB) loadRouterInfoFiles(files []routerInfoFile) {
-	load := &routerInfoLoad{files: files, done: make(chan struct{})}
+	load := newRouterInfoLoad(context.Background(), files)
 	db.riLoad.Store(load)
-	read := db.readRouterInfoFiles(files, routerInfoLoadWorkers, routerInfosToStart)
-	db.cleanupWg.Go(func() {
+	read := db.readRouterInfoFiles(load.ctx, files, routerInfoLoadWorkers, routerInfosToStart)
+	go func() {
 		defer close(load.done)
-		db.readRouterInfoFiles(files[read:], 1, len(files))
+		defer load.cancel()
+		db.readRouterInfoFiles(load.ctx, files[read:], 1, len(files))
 		db.riLoad.CompareAndSwap(load, nil)
 		log.WithFields(logger.Fields{
 			"files":  len(files),
 			"loaded": db.Size(),
 		}).Info("Completed loading RouterInfos from NetDB")
-	})
+	}()
 }
 
 // listRouterInfoFiles returns the RouterInfo files of the root directory, where
@@ -104,18 +115,18 @@ func (db *StdNetDB) listRouterInfoFiles() (files []routerInfoFile) {
 }
 
 // readRouterInfoFiles loads files with several workers until enough usable ones are
-// loaded or the NetDB stops. It returns how many files it has gone through.
-func (db *StdNetDB) readRouterInfoFiles(files []routerInfoFile, workers, enough int) int {
+// loaded or ctx is cancelled. It returns how many files it has gone through.
+func (db *StdNetDB) readRouterInfoFiles(ctx context.Context, files []routerInfoFile, workers, enough int) int {
 	var next, usable atomic.Int64
 	var wg sync.WaitGroup
 	for range min(workers, len(files)) {
 		wg.Go(func() {
-			for usable.Load() < int64(enough) && db.ctx.Err() == nil {
+			for usable.Load() < int64(enough) && ctx.Err() == nil {
 				i := next.Add(1) - 1
 				if i >= int64(len(files)) {
 					return
 				}
-				if ri := db.loadRouterInfoFile(files[i]); ri != nil && db.isUsableInTunnels(*ri) {
+				if ri := db.loadRouterInfoFile(files[i]); ri != nil && isUsableInTunnels(ri) {
 					usable.Add(1)
 				}
 			}
@@ -127,8 +138,15 @@ func (db *StdNetDB) readRouterInfoFiles(files []routerInfoFile, workers, enough 
 
 // isUsableInTunnels applies the rules of the hop selection. RouterInfos that are
 // too old do not count, so a router that was off for days waits for all files.
-func (db *StdNetDB) isUsableInTunnels(ri router_info.RouterInfo) bool {
-	return len(db.collectAvailablePeers([]router_info.RouterInfo{ri}, nil, &peerFilterStats{})) == 1
+func isUsableInTunnels(ri *router_info.RouterInfo) bool {
+	if !capsAllowsTunnelParticipation(ri.RouterCapabilities()) {
+		return false
+	}
+	if published := ri.Published(); published != nil && time.Since(published.Time()) > maxRouterInfoAge {
+		return false
+	}
+	direct, viaIntroducer := hasReachableAddress(ri)
+	return direct || viaIntroducer
 }
 
 // loadRouterInfoFile loads one RouterInfo file and returns it if it was added.
@@ -166,7 +184,7 @@ func (db *StdNetDB) loadRouterInfosNear(target common.Hash) {
 	}
 	getHash := func(file routerInfoFile) common.Hash { return file.hash }
 	nearest := selectClosestByDistance(load.files, getHash, target, routerInfosNearTarget)
-	db.readRouterInfoFiles(nearest, 1, routerInfosNearTarget)
+	db.readRouterInfoFiles(load.ctx, nearest, 1, routerInfosNearTarget)
 }
 
 // waitForRouterInfos waits until all RouterInfo files are loaded.

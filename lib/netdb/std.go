@@ -39,6 +39,10 @@ type StdNetDB struct {
 	riCache *entryCache
 	lsCache *entryCache
 
+	// riUpdateMu makes the comparison with the cached RouterInfo and the
+	// replacement one step. Readers of riCache do not wait for it.
+	riUpdateMu sync.Mutex
+
 	// riLoad is the load of the RouterInfo files, nil when none is running.
 	riLoad atomic.Pointer[routerInfoLoad]
 
@@ -1102,11 +1106,11 @@ func verifyRouterInfoHash(key common.Hash, ri router_info.RouterInfo) error {
 // Returns true if the entry was added or updated.
 func (db *StdNetDB) addRouterInfoToCache(key common.Hash, ri router_info.RouterInfo) bool {
 	published := ri.Published()
-	db.riCache.mu.Lock()
-	defer db.riCache.mu.Unlock()
+	db.riUpdateMu.Lock()
+	defer db.riUpdateMu.Unlock()
 
-	if existing := db.riCache.entries[key].RouterInfo; existing != nil {
-		existPub := existing.Published()
+	if existing, _ := db.riCache.get(key); existing.RouterInfo != nil {
+		existPub := existing.RouterInfo.Published()
 		if existPub != nil && published != nil && !published.Time().After(existPub.Time()) {
 			log.WithField("hash", key).Debug("RouterInfo already exists with same or newer timestamp, skipping")
 			return false
@@ -1114,9 +1118,9 @@ func (db *StdNetDB) addRouterInfoToCache(key common.Hash, ri router_info.RouterI
 		log.WithField("hash", key).Debug("Replacing stale RouterInfo with newer version")
 	}
 
-	db.riCache.entries[key] = Entry{RouterInfo: &ri}
+	db.riCache.put(key, Entry{RouterInfo: &ri})
 	if published != nil && !published.Time().IsZero() {
-		db.riCache._setExpiryLocked(key, published.Time().Add(RouterInfoMaxAge))
+		db.riCache.setExpiry(key, published.Time().Add(RouterInfoMaxAge))
 	}
 	return true
 }

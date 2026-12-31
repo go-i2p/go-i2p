@@ -1352,6 +1352,10 @@ func (db *StdNetDB) Stop() {
 		log.WithFields(logger.Fields{"at": "Stop"}).Info("Stopping StdNetDB")
 		db.cancel()
 		db.cleanupWg.Wait()
+		if load := db.riLoad.Load(); load != nil {
+			load.cancel()
+			<-load.done
+		}
 		log.WithFields(logger.Fields{"at": "Stop"}).Info("StdNetDB stopped")
 	}
 }
