@@ -1117,6 +1117,9 @@ func (t *SSU2Transport) recordPeerAttempt(hash data.Hash) {
 // recordPeerFailure notifies the PeerTracker of a dial failure. If the error
 // is ErrInvalidRouterInfo, the peer is marked as permanently unreachable.
 func (t *SSU2Transport) recordPeerFailure(hash data.Hash, err error) {
+	if t.isClosed() {
+		return // our shutdown says nothing about the peer
+	}
 	if n := t.getPeerConnNotifier(); n != nil {
 		if errors.Is(err, ErrInvalidRouterInfo) {
 			n.RecordPermanentFailureTransport(hash.Bytes(), "ssu2", "no_reachable_ssu2_address")
@@ -1346,7 +1349,7 @@ func (t *SSU2Transport) GetSession(routerInfo router_info.RouterInfo) (transport
 		// address is unreachable but the peer stays reachable via relay. Without
 		// this fallback a firewalled router never grows its NetDB past the
 		// reseed floor because exploration dials never complete.
-		if canRelay {
+		if canRelay && !t.isClosed() {
 			t.logger.WithFields(map[string]interface{}{
 				"router_hash":  logutil.HashPrefix(routerHash),
 				"direct_error": dialErr.Error(),
@@ -1508,18 +1511,35 @@ func (t *SSU2Transport) createOutboundSession(routerInfo router_info.RouterInfo,
 	}
 
 	session, newSlotUsed, err := t.registerOrReuseSession(conn, routerHash)
+	slotUsed = newSlotUsed
 	if err != nil {
 		return nil, err
 	}
 
 	t.recordPeerSuccess(routerHash, time.Since(dialStart).Milliseconds())
-	slotUsed = newSlotUsed
 	return session, nil
 }
 
-// dialWithTimeout is dialOutbound with a limit on the wait. After a failed
-// handshake go-noise spends another 11 s closing a session that never existed,
-// which finishes in the background.
+// done returns a channel that is closed when the transport closes.
+func (t *SSU2Transport) done() <-chan struct{} {
+	if t.ctx == nil {
+		return nil
+	}
+	return t.ctx.Done()
+}
+
+func (t *SSU2Transport) isClosed() bool {
+	select {
+	case <-t.done():
+		return true
+	default:
+		return false
+	}
+}
+
+// dialWithTimeout is dialOutbound with a limit on the wait, which also ends when
+// the transport closes. After a failed handshake go-noise spends another 11 s
+// closing a session that never existed, which finishes in the background.
 func (t *SSU2Transport) dialWithTimeout(remoteAddr *net.UDPAddr, dialConfig *ssu2noise.SSU2Config, timeout time.Duration) (*ssu2noise.SSU2Conn, error) {
 	type dialResult struct {
 		conn *ssu2noise.SSU2Conn
@@ -1533,17 +1553,25 @@ func (t *SSU2Transport) dialWithTimeout(remoteAddr *net.UDPAddr, dialConfig *ssu
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	var err error
 	select {
 	case r := <-done:
-		return r.conn, r.err
+		if r.err != nil || !t.isClosed() {
+			return r.conn, r.err
+		}
+		done <- r
+		err = errTransportClosed
 	case <-timer.C:
-		go func() {
-			if r := <-done; r.conn != nil {
-				closeConnImmediately(r.conn)
-			}
-		}()
-		return nil, oops.Errorf("SSU2 handshake timeout after %s", timeout)
+		err = oops.Errorf("SSU2 handshake timeout after %s", timeout)
+	case <-t.done():
+		err = errTransportClosed
 	}
+	go func() {
+		if r := <-done; r.conn != nil {
+			closeConnImmediately(r.conn)
+		}
+	}()
+	return nil, err
 }
 
 // dialOutbound establishes an outbound SSU2 connection to remoteAddr using
@@ -1708,7 +1736,7 @@ func extractRemoteStaticKey(routerInfo router_info.RouterInfo) ([]byte, error) {
 
 // registerOrReuseSession creates a new session or returns an existing one for the router hash.
 // Returns the session, a boolean indicating if a new slot is used, and any error.
-// If it is not used, the caller releases the slot it reserved.
+// If it is not used, the caller releases the slot it reserved, also after an error.
 func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerHash data.Hash) (*SSU2Session, bool, error) {
 	// Atomic config snapshot
 	cfg := t.config.Load()
@@ -1772,6 +1800,12 @@ func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerH
 
 	session.StartWorkers()
 
+	// Close may have gone through the registry before the session was in it.
+	if t.isClosed() {
+		closeConnImmediately(conn)
+		_ = session.Close() // releases the slot
+		return nil, true, errTransportClosed
+	}
 	return session, true, nil // New session, slot is used
 }
 

@@ -485,11 +485,11 @@ func (t *SSU2Transport) registerCharlieSession(conn *ssu2noise.SSU2Conn, charlie
 	}()
 
 	session, newSlotUsed, err := t.registerOrReuseSession(conn, charlieHash)
+	slotUsed = newSlotUsed
 	if err != nil {
 		return nil, err
 	}
 
-	slotUsed = newSlotUsed
 	return session, nil
 }
 
