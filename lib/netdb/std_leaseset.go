@@ -1345,8 +1345,8 @@ func (db *StdNetDB) pruneStalePeerEntries() {
 	}
 }
 
-// Stop gracefully shuts down the expiration cleaner goroutine.
-// Blocks until the cleanup goroutine has exited.
+// Stop gracefully shuts down the expiration cleaner goroutine and ends a load of
+// RouterInfos that is still running. Blocks until both have exited.
 func (db *StdNetDB) Stop() {
 	if db.cancel != nil {
 		log.WithFields(logger.Fields{"at": "Stop"}).Info("Stopping StdNetDB")

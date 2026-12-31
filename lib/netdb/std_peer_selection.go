@@ -833,7 +833,7 @@ func (db *StdNetDB) SelectFloodfillRouters(targetHash common.Hash, count int) ([
 		"count":       count,
 	}).Debug("Selecting closest floodfill routers")
 
-	// Get all router infos
+	db.loadRouterInfosNear(targetHash)
 	allRouterInfos := db.GetAllRouterInfos()
 	if len(allRouterInfos) == 0 {
 		return nil, oops.Errorf("no router infos available in NetDB")
