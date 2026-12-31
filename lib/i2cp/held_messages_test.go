@@ -30,7 +30,7 @@ func TestMessageWaitsForTunnels(t *testing.T) {
 	server.SetMessageRouter(NewMessageRouter(nil, nil))
 
 	status := make(chan uint8, 1)
-	go server.dispatchToMessageRouter("test", session, 1, common.Hash{9}, [32]byte{}, []byte("hi"), 0, 1, 0,
+	go server.dispatchToMessageRouter("test", session, 1, common.Hash{9}, [32]byte{}, []byte("hi"), 0, 1, 0, time.Now(),
 		func(_ uint32, code uint8, _, _ uint32) { status <- code })
 	waits := func(reason string) {
 		t.Helper()
@@ -59,7 +59,7 @@ func TestAwaitTunnels_GivesUp(t *testing.T) {
 		t.Helper()
 		done := make(chan struct{})
 		go func() {
-			session.awaitTunnels(expirationMs)
+			session.awaitTunnels(time.Now(), expirationMs)
 			close(done)
 		}()
 		select {
@@ -74,6 +74,12 @@ func TestAwaitTunnels_GivesUp(t *testing.T) {
 		session, _, _ := newSessionWithoutTunnels(t)
 		returns(t, session, uint64(time.Now().Add(100*time.Millisecond).UnixMilli()))
 	})
+	t.Run("waited in the queue", func(t *testing.T) {
+		session, _, _ := newSessionWithoutTunnels(t)
+		start := time.Now()
+		session.awaitTunnels(start.Add(-tunnelWait), 0)
+		assert.Less(t, time.Since(start), time.Second)
+	})
 	t.Run("session stopped", func(t *testing.T) {
 		session, _, _ := newSessionWithoutTunnels(t)
 		time.AfterFunc(100*time.Millisecond, session.Stop)
@@ -83,7 +89,7 @@ func TestAwaitTunnels_GivesUp(t *testing.T) {
 		session, _, _ := newSessionWithoutTunnels(t)
 		session.held.Store(maxHeldMessages)
 		start := time.Now()
-		session.awaitTunnels(0)
+		session.awaitTunnels(time.Now(), 0)
 		assert.Less(t, time.Since(start), time.Second)
 		assert.Equal(t, int32(maxHeldMessages), session.held.Load())
 	})

@@ -140,6 +140,10 @@ const (
 	// Generic failure status.
 	MessageStatusFailure uint8 = 5
 
+	// MessageStatusOverflow indicates the message was dropped because too many
+	// messages to its destination wait.
+	MessageStatusOverflow uint8 = 13
+
 	// MessageStatusNoTunnels indicates delivery failed due to no available tunnels.
 	// Sent when the session has no outbound tunnels.
 	MessageStatusNoTunnels uint8 = 16

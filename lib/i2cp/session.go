@@ -276,6 +276,8 @@ type Session struct {
 	sendPaths sendPaths
 
 	attachments leaseSetAttachments
+
+	sendQueues sendQueues
 }
 
 // StorePrivateKeys stores client-provided encryption keys from CreateLeaseSet2.
@@ -1769,6 +1771,7 @@ func (s *Session) Stop() {
 		s.mu.Unlock()
 
 		close(s.stopCh)
+		s.sendQueues.close()
 
 		// Wait for maintenance goroutine to exit
 		s.maintWg.Wait()
