@@ -128,6 +128,32 @@ func (r *LeaseResolver) ResolveLeases(destHash common.Hash) ([]LeaseTarget, erro
 		Wrapf(ErrNoLease, "destination has no usable lease in LeaseSet2 or LeaseSet")
 }
 
+// RefreshInUse looks up the LeaseSet of a destination again if that is due, and
+// passes the LeaseSet2 that is stored then to store. It does nothing for
+// destinations that ResolveLeases did not find before, as clients don't publish
+// theirs.
+func (r *LeaseResolver) RefreshInUse(destHash common.Hash, store func(leaseSet2 []byte)) {
+	refresher, ok := r.fetcher.(LeaseSetRefresher)
+	if !ok || !r.resolvedBefore(destHash) || !r.refreshDue(destHash) {
+		return
+	}
+	go func() {
+		if !refresher.RefreshLeaseSet(destHash) {
+			return
+		}
+		if data, err := r.fetcher.GetLeaseSet2Bytes(destHash); err == nil {
+			store(data)
+		}
+	}()
+}
+
+func (r *LeaseResolver) resolvedBefore(destHash common.Hash) bool {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	_, known := r.refreshedAt[destHash]
+	return known
+}
+
 // resolveStored returns the live leases of the LeaseSet the fetcher holds. It
 // returns errNoLiveLease if there is one but all its leases have expired.
 func (r *LeaseResolver) resolveStored(destHash common.Hash) ([]LeaseTarget, error) {
