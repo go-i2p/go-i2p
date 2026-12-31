@@ -34,6 +34,9 @@ var ErrInvalidConfig = oops.New("invalid SSU2 configuration")
 // requested before the transport has finished starting up.
 var ErrTransportNotStarted = oops.New("SSU2 transport not yet started")
 
+// errTransportClosed is returned by a dial that the transport's Close ended.
+var errTransportClosed = oops.New("SSU2 transport closed")
+
 // WrapSSU2Error wraps an error with SSU2 operation context.
 // Uses oops.Wrapf which preserves the original error in the chain.
 func WrapSSU2Error(err error, operation string) error {
