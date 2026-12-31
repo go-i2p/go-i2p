@@ -81,6 +81,8 @@ type TransportSession interface {
 	// queue an i2np message to be sent over the session
 	// returns an error if the session is closed or the send queue is full
 	QueueSendI2NP(msg i2np.Message) error
+	// queue an i2np message that is passed on for other routers, without waiting
+	QueueRelayI2NP(msg i2np.Message) error
 	// return how many i2np messages are not completely sent yet
 	SendQueueSize() int
 	// blocking read the next fully recv'd i2np message from this session

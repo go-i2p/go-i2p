@@ -14,6 +14,7 @@ import (
 	cryptotunnel "github.com/go-i2p/crypto/tunnel"
 	"github.com/go-i2p/go-i2p/lib/i2cp"
 	"github.com/go-i2p/go-i2p/lib/i2np"
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/go-i2p/lib/util/logutil"
 	"github.com/go-i2p/logger"
@@ -944,6 +945,10 @@ func (h *InboundMessageHandler) handleTransitTunnelData(tunnelID tunnel.TunnelID
 // if its next hop is gone.
 func (h *InboundMessageHandler) relayToNextHop(tunnelID tunnel.TunnelID, participant *tunnel.Participant, nextHopID tunnel.TunnelID, processed []byte) error {
 	fail := func(err error) error {
+		// The session logs once that it drops messages.
+		if errors.Is(err, transport.ErrRelayBacklogFull) {
+			return nil
+		}
 		// A next-hop that cannot be resolved (no session / RouterInfo) is a
 		// persistent condition for this tunnel, not a transient one: mark the
 		// participant failed so subsequent records drop silently, and let the

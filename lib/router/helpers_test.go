@@ -291,6 +291,10 @@ func newFakeTransportSession() *fakeTransportSession {
 	return &fakeTransportSession{alive: true}
 }
 
+func (f *fakeTransportSession) QueueRelayI2NP(msg i2np.Message) error {
+	return f.QueueSendI2NP(msg)
+}
+
 func (f *fakeTransportSession) QueueSendI2NP(msg i2np.Message) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

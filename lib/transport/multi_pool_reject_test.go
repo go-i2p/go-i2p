@@ -111,8 +111,9 @@ func (successTransport) Name() string                           { return "Succes
 // trackedSession.Close releases the slot; the underlying session does nothing).
 type noopSession struct{}
 
-func (*noopSession) QueueSendI2NP(i2np.Message) error { return nil }
-func (*noopSession) SendQueueSize() int               { return 0 }
+func (*noopSession) QueueSendI2NP(i2np.Message) error  { return nil }
+func (*noopSession) QueueRelayI2NP(i2np.Message) error { return nil }
+func (*noopSession) SendQueueSize() int                { return 0 }
 func (*noopSession) ReadNextI2NP() (i2np.Message, error) {
 	return nil, nil
 }

@@ -104,6 +104,8 @@ type SessionCore struct {
 	// Protects against message-flood DoS from a single peer.
 	inboundLimiter *rate.Limiter
 
+	relayBacklog relayBacklog
+
 	// Logging: pointer to a pre-formatted logger entry with component/remote_addr fields.
 	logger *logger.Entry
 }

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -136,4 +137,34 @@ func TestPendingSends_Limits(t *testing.T) {
 	first, err := p.add(common.Hash{0}, pendingSend{})
 	assert.NoError(t, err)
 	assert.True(t, first)
+}
+
+// stalledSession is a session whose peer takes no data.
+type stalledSession struct{ *transport.SessionCore }
+
+func (s stalledSession) Close() error { s.Cancel(); return nil }
+
+// TestTransitDoesNotWaitForStalledPeer verifies that tunnel data for a peer that
+// takes nothing does not hold up the messages for other peers.
+func TestTransitDoesNotWaitForStalledPeer(t *testing.T) {
+	stalled, healthy := common.Hash{1}, common.Hash{2}
+	session := stalledSession{transport.NewSessionCore(context.Background(), log.WithField("test", t.Name()))}
+	defer session.Close()
+	other := &fakeTransportSession{alive: true}
+	r := &Router{activeSessions: map[common.Hash]transport.TransportSession{stalled: session, healthy: other}}
+	pm := tunnel.NewManager()
+	defer pm.Stop()
+	h := &InboundMessageHandler{sessionProvider: r}
+	relay := func(id tunnel.TunnelID, peer common.Hash) {
+		require.NoError(t, pm.RegisterParticipant(id, common.Hash{3}, time.Now().Add(time.Minute), session_key.SessionKey{1}, session_key.SessionKey{2}, peer, 2, 0))
+		for range 300 {
+			assert.NoError(t, h.relayToNextHop(id, pm.GetParticipant(id), 2, make([]byte, tunnelMessageSize)))
+		}
+	}
+
+	within(t, "relaying waited for the stalled peer", func() {
+		relay(1, stalled)
+		relay(2, healthy)
+	})
+	assert.Len(t, other.queued, 300)
 }
