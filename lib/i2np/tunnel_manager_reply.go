@@ -425,6 +425,9 @@ func (tm *TunnelManager) handleSuccessfulBuild(matchingTunnel *tunnel.TunnelStat
 	req, known := tm.pendingBuilds[messageID]
 	tm.buildMutex.RUnlock()
 	tm.recordBuildSuccess(known && req.isClientTunnel)
+	if matchingTunnel.IsInbound && (!known || !req.isClientTunnel) {
+		tm.replyTunnelReady()
+	}
 	tm.buildTimeWindow.recordDuration(buildTimeMs)
 
 	log.WithFields(logger.Fields{

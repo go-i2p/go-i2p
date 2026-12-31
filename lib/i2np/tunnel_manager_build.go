@@ -93,6 +93,7 @@ func (tm *TunnelManager) handleOutboundReplyTunnel(req *tunnel.BuildTunnelReques
 
 	inbound := tm.inboundPool.SelectTunnel()
 	if inbound == nil {
+		tm.awaitReplyTunnel(req.OwnerPool)
 		return tunnel.ErrNoReplyTunnel
 	}
 
@@ -102,6 +103,30 @@ func (tm *TunnelManager) handleOutboundReplyTunnel(req *tunnel.BuildTunnelReques
 		"reply_tunnel_id": inbound.ID,
 	}).Debug("injected inbound tunnel ID into outbound build request for OBEP reply routing")
 	return nil
+}
+
+// awaitReplyTunnel remembers a pool to wake once a reply tunnel is ready.
+func (tm *TunnelManager) awaitReplyTunnel(pool *tunnel.Pool) {
+	if pool == nil {
+		return
+	}
+	tm.awaitingMutex.Lock()
+	defer tm.awaitingMutex.Unlock()
+	if tm.awaitingReplyTunnel == nil {
+		tm.awaitingReplyTunnel = make(map[*tunnel.Pool]struct{})
+	}
+	tm.awaitingReplyTunnel[pool] = struct{}{}
+}
+
+// replyTunnelReady wakes the pools that wait for a reply tunnel.
+func (tm *TunnelManager) replyTunnelReady() {
+	tm.awaitingMutex.Lock()
+	pools := tm.awaitingReplyTunnel
+	tm.awaitingReplyTunnel = nil
+	tm.awaitingMutex.Unlock()
+	for pool := range pools {
+		pool.RetryNow()
+	}
 }
 
 // prepareAndSendBuild creates the build request, sends the message, and returns the result.
@@ -317,6 +342,7 @@ func (tm *TunnelManager) buildZeroHopInbound(req tunnel.BuildTunnelRequest) (tun
 		tm.outboundPool.ResetBuildFailures()
 		tm.outboundPool.RunMaintenanceNow()
 	}
+	tm.replyTunnelReady()
 
 	// W-1 fix: Also register exploratory zero-hop inbound tunnels as
 	// control-plane endpoints so they can receive messages via TunnelData.

@@ -67,6 +67,31 @@ func TestClientBuildRetry_UsesOwnerPool(t *testing.T) {
 	assert.False(t, retries.called, "a closed session must not build tunnels")
 }
 
+func TestClientBuild_StartsWhenReplyTunnelIsReady(t *testing.T) {
+	tm := newManagerWithRealPeers(t)
+	cfg := tunnel.DefaultPoolConfig()
+	cfg.IsClientPool, cfg.MinTunnels, cfg.BuildRetryDelay = true, 1, time.Hour
+	pool := tunnel.NewTunnelPoolWithConfig(tm.peerSelector, cfg)
+	t.Cleanup(pool.Stop)
+	pool.SetTunnelBuilder(tm)
+	pool.SetRouterHash(common.Hash{9})
+	require.NoError(t, pool.StartMaintenance())
+
+	waiting := func() bool {
+		tm.awaitingMutex.Lock()
+		defer tm.awaitingMutex.Unlock()
+		return len(tm.awaitingReplyTunnel) == 1
+	}
+	require.Eventually(t, waiting, time.Second, time.Millisecond)
+	require.Zero(t, pool.GetPoolStats().Building)
+
+	reply := &tunnel.TunnelState{ID: 1, Hops: []common.Hash{{1}}, State: tunnel.TunnelBuilding, CreatedAt: time.Now(), IsInbound: true}
+	tm.inboundPool.AddTunnel(reply)
+	tm.handleSuccessfulBuild(reply, 1)
+
+	assert.Eventually(t, func() bool { return pool.GetPoolStats().Building == 1 }, time.Second, time.Millisecond)
+}
+
 func newManagerWithRealPeers(t *testing.T) *TunnelManager {
 	t.Helper()
 	peers := &realPeerSelector{}
