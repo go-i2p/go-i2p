@@ -575,14 +575,21 @@ func buildShortFollowOnFragments(messageID uint32, body []byte, offset, maxPaylo
 
 // waitForCongestionWindow blocks until the congestion window allows sending size bytes.
 func (s *SSU2Session) waitForCongestionWindow(size int) error {
-	timer := time.NewTimer(ccPollInterval)
-	defer timer.Stop()
+	poll := time.NewTicker(ccPollInterval)
+	defer poll.Stop()
+	resend := time.NewTicker(retransmitTickInterval)
+	defer resend.Stop()
 	for !s.congestionCtrl.CanSend(size) {
 		select {
 		case <-s.GetContext().Done():
 			return ErrSessionClosed
-		case <-timer.C:
-			timer.Reset(ccPollInterval)
+		case <-resend.C:
+			// The send worker is waiting here, so nobody else resends. Once packets
+			// got lost, only a resend makes room in the window again.
+			if s.checkRetransmissions() {
+				return ErrSessionClosed
+			}
+		case <-poll.C:
 		}
 	}
 	return nil
@@ -601,6 +608,8 @@ func (s *SSU2Session) sendTrackedBlocks(data []byte, blocks []*ssu2noise.SSU2Blo
 		return ErrSessionClosed
 	}
 	seq := s.trackPendingBlocks(data, blocks)
+	// Counted before the write, as the ACK may arrive before the write returns.
+	s.congestionCtrl.OnPacketSent(len(data))
 	packetNums, err := conn.WriteBlocksWithNumbers(blocks)
 	if len(packetNums) > 0 {
 		s.assignPendingPacketNumbers(seq, packetNums)
@@ -608,6 +617,7 @@ func (s *SSU2Session) sendTrackedBlocks(data []byte, blocks []*ssu2noise.SSU2Blo
 	if err != nil {
 		if len(packetNums) == 0 {
 			s.removePending(seq)
+			s.congestionCtrl.ReleaseBytes(len(data))
 		}
 		s.congestionCtrl.OnPacketLoss()
 		return err
@@ -616,12 +626,11 @@ func (s *SSU2Session) sendTrackedBlocks(data []byte, blocks []*ssu2noise.SSU2Blo
 	return nil
 }
 
-// updateSendStats updates bandwidth and congestion control stats after a successful send.
+// updateSendStats updates the bandwidth stats after a successful send.
 func (s *SSU2Session) updateSendStats(n int) {
 	atomic.StoreInt64(&s.lastSendNano, time.Now().UnixNano())
 	s.markUsed()
 	s.AddToBytesSent(uint64(n))
-	s.congestionCtrl.OnPacketSent(n)
 }
 
 // trackPending stores an I2NP payload in the pending retransmission map and
