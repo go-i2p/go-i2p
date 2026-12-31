@@ -637,32 +637,33 @@ func (fs *FloodfillServer) lookupRouterInfo(key common.Hash) ([]byte, byte, erro
 // were chosen during publication and comparing with our own position in the
 // DHT. This avoids serving LeaseSets that were published to us by others but
 // we would never have received in normal operation.
+//
+// What we don't hold is not searched for: the requester asks the closer
+// floodfills itself, and its session would wait for our search.
 func (fs *FloodfillServer) lookupLeaseSet(key common.Hash) ([]byte, byte, error) {
-	// Try LeaseSet2 first (most common modern format)
-	data, err := fs.db.GetLeaseSet2Bytes(key)
-	if err == nil && len(data) > 0 {
-		return data, i2np.DatabaseStoreTypeLeaseSet2, nil
+	entry, ok := fs.db.localLeaseSet(key)
+	if !ok {
+		return nil, 0, oops.Errorf("LeaseSet not found for %x", key[:hashLogPrefixBytes])
 	}
-
-	// Try EncryptedLeaseSet
-	data, err = fs.db.GetEncryptedLeaseSetBytes(key)
-	if err == nil && len(data) > 0 {
-		return data, i2np.DatabaseStoreTypeEncryptedLeaseSet, nil
+	data, err := fs.db.serializeEntry(&entry)
+	if err != nil {
+		return nil, 0, oops.Wrapf(err, "failed to serialize LeaseSet for %x", key[:hashLogPrefixBytes])
 	}
+	return data, leaseSetStoreType(&entry), nil
+}
 
-	// Try MetaLeaseSet
-	data, err = fs.db.GetMetaLeaseSetBytes(key)
-	if err == nil && len(data) > 0 {
-		return data, i2np.DatabaseStoreTypeMetaLeaseSet, nil
+// leaseSetStoreType returns the DatabaseStore type code of a LeaseSet entry.
+func leaseSetStoreType(entry *Entry) byte {
+	switch {
+	case entry.LeaseSet2 != nil:
+		return i2np.DatabaseStoreTypeLeaseSet2
+	case entry.EncryptedLeaseSet != nil:
+		return i2np.DatabaseStoreTypeEncryptedLeaseSet
+	case entry.MetaLeaseSet != nil:
+		return i2np.DatabaseStoreTypeMetaLeaseSet
+	default:
+		return i2np.DatabaseStoreTypeLeaseSet
 	}
-
-	// Try original LeaseSet
-	data, err = fs.db.GetLeaseSetBytes(key)
-	if err == nil && len(data) > 0 {
-		return data, i2np.DatabaseStoreTypeLeaseSet, nil
-	}
-
-	return nil, 0, oops.Errorf("LeaseSet not found for %x", key[:hashLogPrefixBytes])
 }
 
 // sendDatabaseStore constructs and sends a DatabaseStore response to the requester.
