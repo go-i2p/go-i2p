@@ -131,11 +131,12 @@ var _ netdb.SessionProvider = (*publisherTransportAdapter)(nil)
 type floodfillTransportAdapter struct {
 	router *Router
 	db     *netdb.StdNetDB
+	source common.Hash // the peer that asked for the messages, zero if unknown
 }
 
 // SendI2NPMessage looks up the RouterInfo for routerHash in the local NetDB and
-// sends msg to that router. It does not wait for a connection, so an error only
-// tells that msg could not be queued.
+// sends msg to that router. It usually does not wait for a connection, so a nil
+// error does not tell that msg was sent, see [Router.sendReply].
 func (a *floodfillTransportAdapter) SendI2NPMessage(ctx context.Context, routerHash common.Hash, msg i2np.Message) error {
 	if a.router == nil || a.db == nil {
 		return oops.Errorf("floodfill transport not ready")
@@ -154,7 +155,7 @@ func (a *floodfillTransportAdapter) SendI2NPMessage(ctx context.Context, routerH
 		return ctx.Err()
 	}
 
-	return a.router.sendReply(routerHash, ri, msg)
+	return a.router.sendReply(a.source, routerHash, ri, msg)
 }
 
 // Compile-time interface check

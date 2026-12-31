@@ -1,7 +1,6 @@
 package router
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"sync"
@@ -18,11 +17,12 @@ const (
 	// maxPendingSends limits the messages that wait for a connection to any peer.
 	maxPendingSends = 2048
 
-	// maxRepliesPerPeer and maxPendingReplies are the same limits for replies.
-	// Each connection attempt holds a slot of the connection pool, so replies
-	// must leave most of them to tunnels.
-	maxRepliesPerPeer = 16
-	maxPendingReplies = 64
+	// maxRepliesPerSource and maxPendingReplies limit the replies that wait in the
+	// background, those one peer asked for and all together. Each connection
+	// attempt holds a slot of the connection pool, so replies must leave most of
+	// them to tunnels.
+	maxRepliesPerSource = 16
+	maxPendingReplies   = 64
 )
 
 // errNoSession marks a message that was not sent because the peer could not be
@@ -34,14 +34,42 @@ type pendingSends struct {
 	mu      sync.Mutex
 	waiting map[common.Hash][]pendingSend
 	total   int
-
-	// maxPerPeer and maxTotal replace maxPendingPerPeer and maxPendingSends if set.
-	maxPerPeer, maxTotal int
 }
 
+// pendingSend is a message that waits. done is called with the result.
 type pendingSend struct {
-	msg    i2np.Message
-	failed func(error)
+	msg  i2np.Message
+	done func(error)
+}
+
+// pendingReplies counts the replies that wait for a connection by the peer that
+// asked for them.
+type pendingReplies struct {
+	mu       sync.Mutex
+	bySource map[common.Hash]int
+	total    int
+}
+
+// add counts a reply and reports whether it may wait in the background.
+func (p *pendingReplies) add(source common.Hash) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bySource == nil {
+		p.bySource = make(map[common.Hash]int)
+	}
+	p.bySource[source]++
+	p.total++
+	return p.bySource[source] <= maxRepliesPerSource && p.total <= maxPendingReplies
+}
+
+// remove undoes add.
+func (p *pendingReplies) remove(source common.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.total--
+	if p.bySource[source]--; p.bySource[source] == 0 {
+		delete(p.bySource, source)
+	}
 }
 
 // add queues a message. first is true if nothing else waits for the peer.
@@ -49,7 +77,7 @@ func (p *pendingSends) add(peer common.Hash, s pendingSend) (first bool, err err
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := len(p.waiting[peer])
-	if n >= cmp.Or(p.maxPerPeer, maxPendingPerPeer) || p.total >= cmp.Or(p.maxTotal, maxPendingSends) {
+	if n >= maxPendingPerPeer || p.total >= maxPendingSends {
 		return false, oops.Errorf("too many messages wait for a connection (%d for peer %x, %d in total)", n, peer[:8], p.total)
 	}
 	if p.waiting == nil {
@@ -74,17 +102,38 @@ func (p *pendingSends) take(peer common.Hash) []pendingSend {
 // there is none yet, the message is queued and failed is called later if it
 // can't be sent.
 func (r *Router) sendWhenConnected(peer common.Hash, msg i2np.Message, failed func(error)) error {
-	return r.sendOrQueue(&r.pendingSends, peer, pendingSend{msg, failed}, func() (i2np.I2NPTransportSession, error) {
+	if session, err := r.getSessionByHash(peer); err == nil {
+		return session.QueueSendI2NP(msg)
+	}
+	done := func(err error) {
+		if err != nil {
+			failed(err)
+		}
+	}
+	return connectAndSend(&r.pendingSends, peer, pendingSend{msg, done}, func() (i2np.I2NPTransportSession, error) {
 		return r.GetSessionByHash(peer)
 	})
 }
 
 // sendReply sends an answer, an ack or a flooded entry to a peer without waiting
-// for a connection. These have their own queue, so that they can't take the
-// place of tunnel messages, and their connections keep no slot of the pool.
-func (r *Router) sendReply(peer common.Hash, routerInfo router_info.RouterInfo, msg i2np.Message) error {
-	send := pendingSend{msg, logForwardFailure("sendReply", peer)}
-	return r.sendOrQueue(&r.pendingReplies, peer, send, func() (i2np.I2NPTransportSession, error) {
+// for a connection. source is the peer that asked for it, or zero if unknown. If
+// too many replies wait already, sendReply waits until this one is sent, so that
+// none is lost. Replies have their own queue, so that they can't take the place
+// of tunnel messages, and their connections keep no slot of the pool.
+func (r *Router) sendReply(source, peer common.Hash, routerInfo router_info.RouterInfo, msg i2np.Message) error {
+	if session, err := r.getSessionByHash(peer); err == nil {
+		return session.QueueSendI2NP(msg)
+	}
+	background := r.pendingReplies.add(source)
+	result := make(chan error, 1)
+	done := func(err error) {
+		r.pendingReplies.remove(source)
+		if err != nil {
+			logForwardFailure("sendReply", peer)(err)
+		}
+		result <- err
+	}
+	err := connectAndSend(&r.queuedReplies, peer, pendingSend{msg, done}, func() (i2np.I2NPTransportSession, error) {
 		muxer := r.transports.Load()
 		if muxer == nil || !r.IsRunning() {
 			return nil, oops.Errorf("router is not running")
@@ -96,27 +145,30 @@ func (r *Router) sendReply(peer common.Hash, routerInfo router_info.RouterInfo, 
 		muxer.ReleaseSession()
 		return session, nil
 	})
+	if err != nil {
+		r.pendingReplies.remove(source)
+		return err
+	}
+	if background {
+		return nil
+	}
+	return <-result
 }
 
-// sendOrQueue sends s if there is a session with the peer. Otherwise it queues s
-// and connects in the background.
-func (r *Router) sendOrQueue(queue *pendingSends, peer common.Hash, s pendingSend, connect func() (i2np.I2NPTransportSession, error)) error {
-	if session, err := r.getSessionByHash(peer); err == nil {
-		return session.QueueSendI2NP(s.msg)
-	}
+// connectAndSend queues s and connects to the peer in the background, unless
+// that is already going on.
+func connectAndSend(queue *pendingSends, peer common.Hash, s pendingSend, connect func() (i2np.I2NPTransportSession, error)) error {
 	first, err := queue.add(peer, s)
 	if err != nil || !first {
 		return err
 	}
-	safeGo("Router.sendOrQueue", func() {
+	safeGo("connectAndSend", func() {
 		// Also empty the queue if connecting panics.
 		err := errors.New("connecting was interrupted")
 		var session i2np.I2NPTransportSession
 		defer func() {
 			for _, s := range queue.take(peer) {
-				if err := sendOn(session, err, s.msg); err != nil {
-					s.failed(err)
-				}
+				s.done(sendOn(session, err, s.msg))
 			}
 		}()
 		session, err = connect()

@@ -142,5 +142,5 @@ func TestReadWarnCleanupNearCapacity(t *testing.T) {
 func TestRouteDatabaseLookup_NotFloodfill(t *testing.T) {
 	r := &Router{}
 	msg := i2np.NewBaseI2NPMessage(i2np.I2NPMessageTypeDatabaseLookup)
-	assert.NoError(t, r.routeDatabaseLookup(msg, nil))
+	assert.NoError(t, r.routeDatabaseLookup(msg, nil, [32]byte{}))
 }

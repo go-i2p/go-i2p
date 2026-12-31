@@ -324,7 +324,7 @@ func (r *Router) dispatchByMessageType(msg i2np.Message, mr *i2np.I2NPMessageDis
 	case i2np.I2NPMessageTypeDatabaseStore:
 		return r.routeDatabaseStore(msg, mr, fromPeer)
 	case i2np.I2NPMessageTypeDatabaseLookup:
-		return r.routeDatabaseLookup(msg, fs)
+		return r.routeDatabaseLookup(msg, fs, fromPeer)
 	case i2np.I2NPMessageTypeDatabaseSearchReply:
 		return r.routeDatabaseSearchReply(msg, mr)
 	case i2np.I2NPMessageTypeTunnelData:
@@ -423,7 +423,7 @@ func (m *sourcedMessage) GetData() []byte {
 
 // routeDatabaseLookup handles DatabaseLookup message routing. Only floodfills
 // answer lookups, so any other router ignores them.
-func (r *Router) routeDatabaseLookup(msg i2np.Message, fs *netdb.FloodfillServer) error {
+func (r *Router) routeDatabaseLookup(msg i2np.Message, fs *netdb.FloodfillServer, fromPeer common.Hash) error {
 	if fs == nil || !fs.IsEnabled() {
 		log.WithField("message_id", msg.MessageID()).Debug("Ignoring DatabaseLookup, not a floodfill")
 		return nil
@@ -432,7 +432,8 @@ func (r *Router) routeDatabaseLookup(msg i2np.Message, fs *netdb.FloodfillServer
 	if err != nil {
 		return oops.Wrapf(err, "failed to parse DatabaseLookup message")
 	}
-	if err := fs.HandleDatabaseLookup(lookup); err != nil {
+	transport := &floodfillTransportAdapter{router: r, db: r.GetNetDB(), source: fromPeer}
+	if err := fs.HandleDatabaseLookupVia(lookup, transport); err != nil {
 		return oops.Wrapf(err, "floodfill lookup handling failed")
 	}
 	return nil
