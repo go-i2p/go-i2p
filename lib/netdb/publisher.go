@@ -265,6 +265,8 @@ func (p *Publisher) routerInfoFileConfigured() string {
 	return p.routerInfoFilePath
 }
 
+var errPublisherStopped = errors.New("publisher stopped")
+
 // Start begins periodic publishing of RouterInfo and LeaseSets.
 // Publishing runs in background goroutines until Stop is called.
 func (p *Publisher) Start() error {
@@ -292,10 +294,9 @@ func (p *Publisher) Start() error {
 	return nil
 }
 
-// Stop halts database publishing and waits for in-flight publishes to complete.
-// It cancels the publisher context so the periodic publish loops stop, then
-// blocks until all running publish goroutines have finished, so no DatabaseStore
-// messages are sent after Stop returns.
+// Stop halts database publishing. It cancels the publisher context, so the
+// publish loops give up on unfinished publishes, and waits for them to end. A
+// connection to a floodfill can still be opening then, nothing is sent over it.
 // See also [Publisher].
 func (p *Publisher) Stop() {
 	log.WithFields(logger.Fields{"at": "Stop"}).Info("Stopping database publisher")
@@ -451,6 +452,9 @@ func (p *Publisher) publishAllLeaseSets() {
 
 	// Publish each LeaseSet to floodfill routers
 	for _, lsEntry := range leaseSets {
+		if p.ctx.Err() != nil {
+			return
+		}
 		if err := p.publishLeaseSetEntry(lsEntry); err != nil {
 			log.WithError(err).WithField("hash", logutil.HashPrefix(lsEntry.Hash)).Warn("Failed to publish LeaseSet")
 		}
@@ -702,7 +706,12 @@ func (p *Publisher) sendDatabaseStoreMessagesWithMinSuccess(hash common.Hash, da
 	errors := make([]error, 0, len(floodfills))
 	ackTokens := make([]uint32, 0, len(floodfills))
 	for i := 0; i < len(floodfills); i++ {
-		result := <-resultCh
+		var result sendResult
+		select {
+		case result = <-resultCh:
+		case <-p.ctx.Done():
+			return nil, errPublisherStopped
+		}
 		if result.err != nil {
 			errors = append(errors, result.err)
 			continue
@@ -1060,7 +1069,12 @@ func (p *Publisher) sendDatabaseStoreMessages(hash common.Hash, data []byte, dat
 
 	var errors []error
 	for i := 0; i < len(floodfills); i++ {
-		result := <-resultCh
+		var result sendResult
+		select {
+		case result = <-resultCh:
+		case <-p.ctx.Done():
+			return errPublisherStopped
+		}
 		if result.err != nil {
 			errors = append(errors, result.err)
 		}
@@ -1274,6 +1288,9 @@ func (p *Publisher) sendDatabaseStoreDirect(hash common.Hash, data []byte, dataT
 		return 0, oops.Errorf("failed to get transport session to floodfill: %w", err)
 	}
 	defer transport.ReleaseSession()
+	if p.ctx.Err() != nil {
+		return 0, errPublisherStopped
+	}
 	if err := session.QueueSendI2NP(msg); err != nil {
 		return 0, oops.Errorf("failed to queue direct DatabaseStore transmission: %w", err)
 	}
@@ -1298,7 +1315,11 @@ func (p *Publisher) selectAndValidateTunnel() (*tunnel.TunnelState, common.Hash,
 		lastErr = err
 		if attempt < maxRetries-1 {
 			log.WithField("attempt", attempt+1).Debug("Tunnel selection failed, retrying after delay")
-			time.Sleep(retryDelay)
+			select {
+			case <-time.After(retryDelay):
+			case <-p.ctx.Done():
+				return nil, common.Hash{}, errPublisherStopped
+			}
 		}
 	}
 	return nil, common.Hash{}, lastErr
@@ -1694,6 +1715,9 @@ func (p *Publisher) sendMessageThroughGateway(gatewayHash common.Hash, msg i2np.
 		return oops.Errorf("failed to get transport session to gateway: %w: %w", tunnel.ErrGatewayUnreachable, err)
 	}
 	defer transport.ReleaseSession()
+	if p.ctx.Err() != nil {
+		return errPublisherStopped
+	}
 
 	// Queue message for transmission
 	if err := session.QueueSendI2NP(msg); err != nil {
