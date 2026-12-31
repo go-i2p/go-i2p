@@ -106,14 +106,72 @@ func hasReachableAddress(ri *router_info.RouterInfo) (direct, viaIntroducer bool
 	return false, false
 }
 
-// filterAvailablePeers filters RouterInfos excluding specified hashes and checking reachability.
-// Results are sorted by PeerTracker reliability score (reliable peers first).
-func (db *StdNetDB) filterAvailablePeers(allRouterInfos []router_info.RouterInfo, excludeMap map[common.Hash]bool) []router_info.RouterInfo {
+// hopClass says whether a router can be a tunnel hop. It depends on nothing but
+// the RouterInfo: its age, which changes, is checked by each selection.
+type hopClass uint8
+
+const (
+	hopNoAddresses hopClass = iota
+	hopOptedOut             // caps advertises 'U' or 'H'
+	hopUnreachable          // no NTCP2/SSU2 direct address and no SSU2 introducer
+	hopDirect
+	hopViaIntroducer
+)
+
+func classifyHop(ri *router_info.RouterInfo) hopClass {
+	if ri == nil || len(ri.RouterAddresses()) == 0 {
+		return hopNoAddresses
+	}
+	// Without this filter, hidden and unreachable peers are picked as middle/end
+	// hops, the preceding hop fails to forward the build record to them, and
+	// every exploratory build expires without a reply. The 'R' letter is not
+	// required, so routers advertising caps like i2pd's "Of" remain eligible.
+	if !capsAllowsTunnelParticipation(ri.RouterCapabilities()) {
+		return hopOptedOut
+	}
+	direct, viaIntroducer := hasReachableAddress(ri)
+	switch {
+	case direct:
+		return hopDirect
+	case viaIntroducer:
+		return hopViaIntroducer
+	}
+	return hopUnreachable
+}
+
+// hopCandidates returns the routers that can be a tunnel hop, whatever their
+// age, and counts all routers by class. The lock is held for this only.
+func (ec *entryCache) hopCandidates() ([]*router_info.RouterInfo, *peerFilterStats) {
 	stats := &peerFilterStats{}
-	available := db.collectAvailablePeers(allRouterInfos, excludeMap, stats)
-	logPeerFilteringResults(allRouterInfos, available, stats)
-	db.sortPeersByReliability(available)
-	return available
+	candidates := make([]*router_info.RouterInfo, 0, ec.count())
+	ec.mu.RLock()
+	defer ec.mu.RUnlock()
+	for _, entry := range ec.entries {
+		if entry.RouterInfo == nil {
+			continue
+		}
+		stats.total++
+		stats.byClass[entry.hop]++
+		if entry.hop >= hopDirect {
+			candidates = append(candidates, entry.RouterInfo)
+		}
+	}
+	return candidates, stats
+}
+
+// availablePeers returns the known routers that can be a tunnel hop, except
+// those in excludeMap, and the number of all known routers.
+func (db *StdNetDB) availablePeers(excludeMap map[common.Hash]bool) ([]router_info.RouterInfo, int) {
+	candidates, stats := db.riCache.hopCandidates()
+	oldest := time.Now().Add(-maxRouterInfoAge)
+	available := make([]router_info.RouterInfo, 0, len(candidates))
+	for _, ri := range candidates {
+		if stats.accepts(ri, excludeMap, oldest) {
+			available = append(available, *ri)
+		}
+	}
+	logPeerFilteringResults(len(available), stats)
+	return available, stats.total
 }
 
 // sortPeersByReliability sorts peers in descending order of PeerTracker reliability score.
@@ -135,158 +193,50 @@ func (db *StdNetDB) sortPeersByReliability(peers []router_info.RouterInfo) {
 
 // peerFilterStats tracks filtering statistics for peer selection.
 type peerFilterStats struct {
-	skippedExcluded     int
-	skippedNoAddresses  int
-	skippedNotReachable int // no NTCP2/SSU2 direct address and no SSU2 introducer
-	skippedHashError    int
-	skippedStale        int
-	skippedNoRCap       int // caps advertises 'U' or 'H' (explicit opt-out) — cannot be a tunnel hop
-	directCount         int // accepted with direct NTCP2 or SSU2 connectivity
-	viaIntroducer       int // accepted via SSU2 introducers
+	total            int
+	skippedExcluded  int
+	skippedHashError int
+	skippedStale     int
+	byClass          [hopViaIntroducer + 1]int
 }
 
-// collectAvailablePeers iterates through RouterInfos and filters out invalid or excluded peers.
-// Accepted peers are those reachable directly (NTCP2 or SSU2 with host+port) or
-// via SSU2 introducers.
-func (db *StdNetDB) collectAvailablePeers(allRouterInfos []router_info.RouterInfo, excludeMap map[common.Hash]bool, stats *peerFilterStats) []router_info.RouterInfo {
-	var available []router_info.RouterInfo
-
-	for _, ri := range allRouterInfos {
-		if shouldSkipPeer(ri, excludeMap, db.PeerTracker, stats) {
-			continue
-		}
-		direct, viaIntro := hasReachableAddress(&ri)
-		switch {
-		case direct:
-			stats.directCount++
-			available = append(available, ri)
-		case viaIntro:
-			stats.viaIntroducer++
-			available = append(available, ri)
-		default:
-			stats.skippedNotReachable++
-		}
-	}
-
-	return available
-}
-
-// shouldSkipPeer determines if a peer should be filtered out based on various criteria.
-func shouldSkipPeer(ri router_info.RouterInfo, excludeMap map[common.Hash]bool, tracker *PeerTracker, stats *peerFilterStats) bool {
-	riHash, err := ri.IdentHash()
+// accepts reports whether a tunnel hop candidate can be selected now, and counts
+// why not.
+func (stats *peerFilterStats) accepts(ri *router_info.RouterInfo, excludeMap map[common.Hash]bool, oldest time.Time) bool {
+	hash, err := ri.IdentHash()
 	if err != nil {
-		log.WithError(err).Debug("Failed to get router hash, skipping router")
 		stats.skippedHashError++
-		return true
+		return false
 	}
-
-	skipChecks := []func() bool{
-		func() bool { return shouldSkipExcluded(riHash, excludeMap, stats) },
-		func() bool { return shouldSkipNoAddresses(ri, stats) },
-		func() bool { return classifyStalePeer(riHash, tracker, stats) },
-		func() bool { return shouldSkipNoCaps(ri, riHash, stats) },
-		func() bool { return shouldSkipOldRouterInfo(ri, riHash, stats) },
-	}
-
-	for _, shouldSkip := range skipChecks {
-		if shouldSkip() {
-			return true
-		}
-	}
-
-	return false
-}
-
-// shouldSkipExcluded checks if the peer is in the exclude map.
-func shouldSkipExcluded(riHash common.Hash, excludeMap map[common.Hash]bool, stats *peerFilterStats) bool {
-	if excludeMap[riHash] {
+	if excludeMap[hash] {
 		stats.skippedExcluded++
-		return true
+		return false
 	}
-	return false
-}
-
-// shouldSkipNoAddresses checks if the peer has no addresses.
-func shouldSkipNoAddresses(ri router_info.RouterInfo, stats *peerFilterStats) bool {
-	if len(ri.RouterAddresses()) == 0 {
-		stats.skippedNoAddresses++
-		return true
-	}
-	return false
-}
-
-// classifyStalePeer records stale peer status for observability but does not
-// hard-exclude the peer from selection. Hard exclusion can starve candidate
-// sets under transient network churn.
-func classifyStalePeer(riHash common.Hash, tracker *PeerTracker, stats *peerFilterStats) bool {
-	if tracker != nil && tracker.IsLikelyStale(riHash) {
-		log.WithFields(logger.Fields{
-			"peer_hash": logutil.HashPrefixPlain(riHash),
-			"reason":    "peer_marked_stale_by_tracker",
-		}).Debug("Classified peer as stale (kept eligible with lower priority)")
+	// Peers may rotate their X25519 encryption keys: with a key from an old
+	// RouterInfo the peer cannot decrypt the build record and drops the message.
+	if published := ri.Published(); published != nil && published.Time().Before(oldest) {
 		stats.skippedStale++
+		return false
 	}
-	return false
-}
-
-// shouldSkipNoCaps checks if the peer's capabilities opt it out of tunnel
-// participation.
-func shouldSkipNoCaps(ri router_info.RouterInfo, riHash common.Hash, stats *peerFilterStats) bool {
-	// Tunnel hop participation is disqualifed only by an explicit opt-out: 'H'
-	// (hidden) or 'U' (unreachable). Without this filter, hidden and unreachable
-	// peers are picked as middle/end hops, the preceding hop fails to forward the
-	// build record to them, and every exploratory build expires without a reply
-	// (RCA: 100% exploratory tunnel build expiration). The 'R' letter is not
-	// required — reachability is enforced by hasReachableAddress — so routers
-	// advertising caps like i2pd's "Of" remain eligible.
-	if !capsAllowsTunnelParticipation(ri.RouterCapabilities()) {
-		log.WithFields(logger.Fields{
-			"peer_hash": logutil.HashPrefixPlain(riHash),
-			"caps":      ri.RouterCapabilities(),
-			"reason":    "caps_advertises_U_or_H",
-		}).Debug("Skipping peer ineligible to participate in tunnels")
-		stats.skippedNoRCap++
-		return true
-	}
-	return false
-}
-
-// shouldSkipOldRouterInfo checks if the RouterInfo is too old.
-func shouldSkipOldRouterInfo(ri router_info.RouterInfo, riHash common.Hash, stats *peerFilterStats) bool {
-	// Reject RouterInfos that are too old. Peers may rotate their X25519
-	// encryption keys; if we encrypt STBM records with a stale key the
-	// remote peer cannot decrypt the record and silently drops the message.
-	if published := ri.Published(); published != nil {
-		age := time.Since(published.Time())
-		if age > maxRouterInfoAge {
-			log.WithFields(logger.Fields{
-				"peer_hash": logutil.HashPrefixPlain(riHash),
-				"ri_age_s":  int(age.Seconds()),
-				"reason":    "router_info_too_old",
-			}).Debug("Skipping peer with stale RouterInfo")
-			stats.skippedStale++
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 // logPeerFilteringResults logs detailed peer filtering statistics.
-func logPeerFilteringResults(allRouterInfos, available []router_info.RouterInfo, stats *peerFilterStats) {
+func logPeerFilteringResults(available int, stats *peerFilterStats) {
 	log.WithFields(logger.Fields{
-		"at":                    "filterAvailablePeers",
+		"at":                    "availablePeers",
 		"phase":                 "peer_filtering",
-		"total":                 len(allRouterInfos),
-		"available":             len(available),
-		"direct":                stats.directCount,
-		"via_introducer":        stats.viaIntroducer,
+		"total":                 stats.total,
+		"available":             available,
+		"direct":                stats.byClass[hopDirect],
+		"via_introducer":        stats.byClass[hopViaIntroducer],
 		"skipped_excluded":      stats.skippedExcluded,
-		"skipped_no_addresses":  stats.skippedNoAddresses,
-		"skipped_not_reachable": stats.skippedNotReachable,
+		"skipped_no_addresses":  stats.byClass[hopNoAddresses],
+		"skipped_not_reachable": stats.byClass[hopUnreachable],
 		"skipped_stale":         stats.skippedStale,
-		"skipped_no_r_cap":      stats.skippedNoRCap,
+		"skipped_no_r_cap":      stats.byClass[hopOptedOut],
 		"skipped_hash_error":    stats.skippedHashError,
-		"usability_ratio":       fmt.Sprintf("%.1f%%", float64(len(available))*100.0/float64(len(allRouterInfos))),
+		"usability_ratio":       fmt.Sprintf("%.1f%%", float64(available)*100.0/float64(stats.total)),
 	}).Debug("Peer filtering complete")
 }
 
@@ -609,13 +559,10 @@ func (db *StdNetDB) selectPeers(count int, exclude []common.Hash, pick func([]ro
 		"exclude": len(exclude),
 	}).Debug("Selecting peers for tunnel building")
 
-	allRouterInfos := db.GetAllRouterInfos()
-	if len(allRouterInfos) == 0 {
+	available, total := db.availablePeers(db.buildExcludeMap(exclude))
+	if total == 0 {
 		return nil, oops.Errorf("insufficient router infos available for peer selection")
 	}
-
-	excludeMap := db.buildExcludeMap(exclude)
-	available := db.filterAvailablePeers(allRouterInfos, excludeMap)
 
 	if len(available) == 0 {
 		// Enhanced metrics for Critical Priority Issue #2: Peer Selection Diagnostics
@@ -623,18 +570,20 @@ func (db *StdNetDB) selectPeers(count int, exclude []common.Hash, pick func([]ro
 		log.WithFields(logger.Fields{
 			"at":              "StdNetDB.SelectPeers",
 			"phase":           "peer_selection",
-			"total_peers":     len(allRouterInfos),
+			"total_peers":     total,
 			"excluded_peers":  len(exclude),
 			"filtered_peers":  len(available),
 			"requested_count": count,
 			"diagnosis":       "no reachable peers: all lack direct NTCP2/SSU2 addresses and SSU2 introducer addresses",
 			"impact":          "tunnel building will fail until reachable peers are available",
 		}).Error("No reachable peers available after filtering")
-		return nil, oops.Errorf("insufficient suitable peers after filtering: need %d reachable peers, but 0 available from %d total peers (%d excluded)", count, len(allRouterInfos), len(exclude))
+		return nil, oops.Errorf("insufficient suitable peers after filtering: need %d reachable peers, but 0 available from %d total peers (%d excluded)", count, total, len(exclude))
 	}
 
-	// If we have fewer available peers than requested, return all
+	// If we have fewer available peers than requested, return all, the most
+	// reliable first
 	if len(available) <= count {
+		db.sortPeersByReliability(available)
 		log.WithFields(logger.Fields{
 			"at":              "StdNetDB.SelectPeers",
 			"reason":          "requested_exceeds_available",
