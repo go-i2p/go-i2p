@@ -40,13 +40,13 @@ func newSendPath(t *tunnel.TunnelState, lease LeaseTarget) sendPath {
 
 // destinationPath is the path in use to a destination.
 type destinationPath struct {
-	key      [32]byte      // encryption key of the router we talk to
-	leases   []LeaseTarget // leases of that router
-	answered bool          // whether that router acknowledges messages
-	path     sendPath
-	kept     bool                   // whether path is to be used again
+	key      [32]byte               // encryption key of the router we talk to
+	leases   []LeaseTarget          // leases of that router
+	answered bool                   // whether that router acknowledges messages
+	path     sendPath               // path in use, if kept
+	kept     bool                   // whether the destination acknowledged a message on path
 	ackedAt  time.Time              // last acknowledgement on path
-	askedAt  time.Time              // first request since then, or zero
+	asked    map[sendPath]time.Time // first request on each path since its last acknowledgement
 	failed   map[sendPath]time.Time // paths that lost messages
 	lastUsed time.Time
 
@@ -78,7 +78,8 @@ func (d *destinationPath) measured(took time.Duration) {
 }
 
 // sendPaths keeps the messages of a session on paths that the destinations
-// acknowledge.
+// acknowledge. Until one is acknowledged, messages are spread over all of them, so
+// that a dead one doesn't lose everything sent to a destination.
 type sendPaths struct {
 	mu    sync.Mutex
 	dests map[common.Hash]*destinationPath
@@ -102,17 +103,28 @@ func (s *sendPaths) sameRouter(dest common.Hash, key [32]byte, leases []LeaseTar
 	}
 	if d.key != key {
 		d.key, d.answered = key, false
+		clear(d.asked)
+		clear(d.failed)
 		d.ackTime, d.ackVariance = 0, 0
 	}
 	d.leases = leases
 	return leases, key
 }
 
-// checkAck gives up the path in use if an acknowledgement is overdue.
+// checkAck gives up the paths on which an acknowledgement is overdue.
 func (d *destinationPath) checkAck(now time.Time) {
-	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= d.ackTimeout() {
-		d.failed[d.path] = now
-		d.kept, d.answered = false, false
+	for path, askedAt := range d.asked {
+		if now.Sub(askedAt) < d.ackTimeout() {
+			continue
+		}
+		delete(d.asked, path)
+		d.failed[path] = now
+		if d.path == path {
+			d.kept = false
+		}
+		if !d.kept {
+			d.answered = false
+		}
 	}
 }
 
@@ -128,14 +140,14 @@ func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leas
 		for _, t := range tunnels {
 			for _, lease := range leases {
 				if newSendPath(t, lease) == d.path {
-					return t, lease, !d.askedAt.IsZero() || now.Sub(d.ackedAt) >= d.ackTimeout()
+					_, asked := d.asked[d.path]
+					return t, lease, asked || now.Sub(d.ackedAt) >= d.ackTimeout()
 				}
 			}
 		}
 	}
+	d.kept = false
 	t, lease := d.pick(tunnels, leases, now)
-	d.path, d.kept = newSendPath(t, lease), false
-	d.ackedAt, d.askedAt = time.Time{}, time.Time{}
 	return t, lease, true
 }
 
@@ -179,7 +191,7 @@ func (s *sendPaths) destination(dest common.Hash, now time.Time) *destinationPat
 		if s.dests == nil {
 			s.dests = make(map[common.Hash]*destinationPath)
 		}
-		d = &destinationPath{failed: make(map[sendPath]time.Time)}
+		d = &destinationPath{asked: make(map[sendPath]time.Time), failed: make(map[sendPath]time.Time)}
 		s.dests[dest] = d
 	}
 	for path, at := range d.failed {
@@ -191,23 +203,22 @@ func (s *sendPaths) destination(dest common.Hash, now time.Time) *destinationPat
 	return d
 }
 
-// sent records whether dest was asked to acknowledge a message sent on path. The
-// path is only kept if so, since nothing else tells when it stops working.
+// sent records whether dest was asked to acknowledge a message sent on path.
 func (s *sendPaths) sent(dest common.Hash, path sendPath, ackRequested bool, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	d := s.dests[dest]
-	if d == nil || d.path != path {
+	if d == nil || !ackRequested {
 		return
 	}
-	d.kept = ackRequested
-	if ackRequested && d.askedAt.IsZero() {
-		d.askedAt = now
+	if _, asked := d.asked[path]; !asked {
+		d.asked[path] = now
 	}
 }
 
-// acked records that dest received a message sent on path at sentAt.
+// acked records that dest received a message sent on path at sentAt. The first path
+// that is acknowledged is used from then on.
 func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -217,9 +228,14 @@ func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time
 		return
 	}
 	d.measured(now.Sub(sentAt))
+	_, asked := d.asked[path]
+	_, failed := d.failed[path]
+	delete(d.asked, path)
 	delete(d.failed, path)
-	if d.path == path {
-		d.ackedAt, d.askedAt = now, time.Time{}
-		d.answered = true
+	if !d.kept && (asked || failed) {
+		d.path, d.kept = path, true
+	}
+	if d.kept && d.path == path {
+		d.ackedAt, d.answered = now, true
 	}
 }

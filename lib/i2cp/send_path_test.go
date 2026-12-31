@@ -102,6 +102,31 @@ func TestSendPaths_SpreadsMessagesWithoutAcknowledgements(t *testing.T) {
 	assert.Len(t, used, len(tunnels)*len(leases))
 }
 
+// TestSendPaths_KeepsFirstPathThatIsAcknowledged verifies that messages are not all
+// sent on a path that nothing is known about, but on the first one that works.
+func TestSendPaths_KeepsFirstPathThatIsAcknowledged(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+
+	used := make(map[sendPath]bool)
+	for range 200 {
+		out, lease, ask := paths.choose(dest, tunnels, leases, now)
+		require.True(t, ask)
+		used[newSendPath(out, lease)] = true
+		paths.sent(dest, newSendPath(out, lease), true, now)
+	}
+	require.Len(t, used, len(tunnels)*len(leases))
+
+	works := newSendPath(tunnels[1], leases[1])
+	paths.acked(dest, works, now, now)
+	paths.acked(dest, newSendPath(tunnels[2], leases[0]), now, now)
+	for _, at := range []time.Time{now, now.Add(maxPathAckTimeout)} {
+		out, lease, _ := paths.choose(dest, tunnels, leases, at)
+		require.Equal(t, works, newSendPath(out, lease))
+	}
+}
+
 func TestSendPaths_ReplacesPathWhoseTunnelIsGone(t *testing.T) {
 	var paths sendPaths
 	dest, now := common.Hash{9}, time.Now()
@@ -175,4 +200,33 @@ func TestSendPaths_StaysWithRouterThatAnswers(t *testing.T) {
 	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now.Add(maxPathAckTimeout))
 	assert.Equal(t, otherLeases, got, "a router that stops answering is not kept")
 	assert.Equal(t, otherKey, gotKey)
+}
+
+// TestSendPaths_LeavesSilentRouterWithoutKeptPath verifies that a router that
+// answered before is not kept when its path is gone and no other one works.
+func TestSendPaths_LeavesSilentRouterWithoutKeptPath(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+	key, otherKey := [32]byte{1}, [32]byte{2}
+	otherLeases := []LeaseTarget{{GatewayHash: common.Hash{3}, TunnelID: 30, ExpiresAt: now.Add(9 * time.Minute)}}
+
+	paths.sameRouter(dest, key, leases, now)
+	path := newSendPath(tunnels[0], leases[0])
+	paths.sent(dest, path, true, now)
+	paths.acked(dest, path, now, now)
+
+	out, lease, _ := paths.choose(dest, tunnels[1:], leases, now)
+	silent := newSendPath(out, lease)
+	paths.sent(dest, silent, true, now)
+	got, _ := paths.sameRouter(dest, otherKey, otherLeases, now.Add(maxPathAckTimeout-time.Second))
+	require.Equal(t, leases, got)
+	got, gotKey := paths.sameRouter(dest, otherKey, otherLeases, now.Add(maxPathAckTimeout))
+	require.Equal(t, otherLeases, got)
+	require.Equal(t, otherKey, gotKey)
+
+	paths.acked(dest, silent, now, now.Add(maxPathAckTimeout))
+	paths.sameRouter(dest, key, leases, now.Add(maxPathAckTimeout))
+	_, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now.Add(maxPathAckTimeout))
+	assert.Equal(t, otherKey, gotKey, "a late answer must not count for another router")
 }
