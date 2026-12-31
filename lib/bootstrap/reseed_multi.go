@@ -2,8 +2,10 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
-	"sync"
+	"errors"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/go-i2p/common/router_info"
@@ -48,6 +50,41 @@ func validateReseedResults(successfulResults, results []ReseedResult, minServers
 		len(successfulResults), minServers)
 }
 
+// allowsSingleServer reports whether one good server may do when no other answers.
+// It may not when the operator asked for more servers than the default, or for
+// RouterInfos that several servers agree on.
+func (rb *ReseedBootstrap) allowsSingleServer() bool {
+	return rb.config.MinReseedServers <= config.DefaultMinReseedServers &&
+		rb.config.ReseedStrategy != config.ReseedStrategyIntersection
+}
+
+// acceptsSingleServer reports whether the only good answer is used. Every
+// configured server must have been asked, and the answer must hold enough
+// RouterInfos to start the router.
+func (rb *ReseedBootstrap) acceptsSingleServer(ctx context.Context, successful, results []ReseedResult) bool {
+	if !rb.allowsSingleServer() || len(successful) != 1 ||
+		len(results) < len(rb.config.ReseedServers) || errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	floor := rb.config.EmergencyReseedFloor
+	if floor <= 0 {
+		floor = config.DefaultEmergencyReseedFloor
+	}
+	if len(successful[0].RouterInfos) < floor {
+		return false
+	}
+	log.WithFields(logger.Fields{
+		"at":              "(ReseedBootstrap) MultiServerReseed",
+		"phase":           "bootstrap",
+		"reason":          "no other reseed server gave a usable answer",
+		"server_url":      successful[0].ServerURL,
+		"router_count":    len(successful[0].RouterInfos),
+		"min_required":    rb.config.MinReseedServers,
+		"total_attempted": len(results),
+	}).Warn("using RouterInfos from a single reseed server")
+	return true
+}
+
 // logMultiServerReseedComplete logs successful completion of multi-server reseed.
 func logMultiServerReseedComplete(successfulCount, combinedCount int, strategy string) {
 	// Logging consolidated to error paths only
@@ -71,7 +108,8 @@ func (rb *ReseedBootstrap) shuffleRouterInfos(combined []router_info.RouterInfo)
 
 // MultiServerReseed fetches RouterInfos from multiple servers concurrently
 // and applies the configured strategy to combine results.
-// It requires at least MinReseedServers successful responses.
+// It requires at least MinReseedServers successful responses, unless
+// acceptsSingleServer allows the only one.
 func (rb *ReseedBootstrap) MultiServerReseed(ctx context.Context, n int) ([]router_info.RouterInfo, error) {
 	minServers := rb.config.MinReseedServers
 	if minServers < 1 {
@@ -84,8 +122,10 @@ func (rb *ReseedBootstrap) MultiServerReseed(ctx context.Context, n int) ([]rout
 	results := rb.fetchFromServers(ctx, servers, minServers)
 	successfulResults := filterSuccessful(results)
 
-	if err := validateReseedResults(successfulResults, results, minServers); err != nil {
-		return nil, err
+	if !rb.acceptsSingleServer(ctx, successfulResults, results) {
+		if err := validateReseedResults(successfulResults, results, minServers); err != nil {
+			return nil, err
+		}
 	}
 
 	combined := rb.applyStrategy(successfulResults)
@@ -145,108 +185,115 @@ func (rb *ReseedBootstrap) rankServersByHealth() []*config.ReseedConfig {
 	return ranked
 }
 
-// fetchState holds the shared state for concurrent server fetching operations.
-type fetchState struct {
-	results    []ReseedResult
-	resultsMu  sync.Mutex
-	wg         sync.WaitGroup
+// reseedRound asks reseed servers in order and collects their answers. Only the
+// goroutine running fetchFromServers uses it; fetches report through the channels.
+type reseedRound struct {
+	rb         *ReseedBootstrap
+	servers    []*config.ReseedConfig
+	minServers int
+	asked      int
 	success    int
-	minServers int                // cancel context when this many servers succeed
-	cancelFunc context.CancelFunc // cancel remaining fetches when enough succeed
+	results    []ReseedResult
+	answers    chan ReseedResult
+	progress   chan struct{}
 }
 
-// appendResult safely appends a result to the fetch state and updates the success count.
-// When enough servers have succeeded, cancels the context to stop remaining fetches.
-func (fs *fetchState) appendResult(result ReseedResult) {
-	fs.resultsMu.Lock()
-	defer fs.resultsMu.Unlock()
-	fs.results = append(fs.results, result)
+// open reports whether the round still needs, and can get, an answer.
+func (r *reseedRound) open() bool {
+	return r.success < r.minServers && len(r.results) < r.asked
+}
+
+// ask contacts up to n servers that were not asked yet, unless enough answered.
+func (r *reseedRound) ask(ctx context.Context, n int) {
+	ctx = httptrace.WithClientTrace(ctx, r.progressTrace())
+	for ; n > 0 && r.success < r.minServers && r.asked < len(r.servers); n-- {
+		server := r.servers[r.asked]
+		r.asked++
+		go func() { r.answers <- r.rb.fetchFromSingleServer(ctx, server) }()
+	}
+}
+
+// progressTrace reports each step a server completes, so that a slow network is
+// not mistaken for silent servers.
+func (r *reseedRound) progressTrace() *httptrace.ClientTrace {
+	step := func(err error) {
+		if err != nil {
+			return
+		}
+		select {
+		case r.progress <- struct{}{}:
+		default:
+		}
+	}
+	return &httptrace.ClientTrace{
+		ConnectDone:          func(_, _ string, err error) { step(err) },
+		TLSHandshakeDone:     func(_ tls.ConnectionState, err error) { step(err) },
+		GotFirstResponseByte: func() { step(nil) },
+	}
+}
+
+func (r *reseedRound) record(result ReseedResult) {
+	r.results = append(r.results, result)
 	if result.Error == nil && len(result.RouterInfos) > 0 {
-		fs.success++
-		// Cancel remaining fetches when we have enough successful responses.
-		// This prevents contacting more reseed servers than necessary.
-		if fs.success >= fs.minServers && fs.cancelFunc != nil {
-			fs.cancelFunc()
+		r.success++
+	}
+}
+
+// onlySecondSourceMissing reports whether every server was asked and one good
+// answer, which may do on its own, is in.
+func (r *reseedRound) onlySecondSourceMissing() bool {
+	return r.asked == len(r.servers) && r.success > 0 && r.rb.allowsSingleServer()
+}
+
+// collect gathers answers until minServers are good, every server has answered,
+// or the wait for a second source is over. A silent server does not hold its slot:
+// more servers are asked when nothing happens for reseedHedgeDelay.
+func (r *reseedRound) collect(ctx context.Context) {
+	silence := time.NewTimer(reseedHedgeDelay)
+	defer silence.Stop()
+	var grace <-chan time.Time
+	for r.open() {
+		if grace == nil && r.onlySecondSourceMissing() {
+			grace = time.After(reseedSecondSourceGrace)
 		}
+		select {
+		case result := <-r.answers:
+			r.record(result)
+			r.ask(ctx, 1)
+		case <-r.progress:
+		case <-silence.C:
+			r.ask(ctx, maxConcurrentReseedServers)
+		case <-grace:
+			return
+		case <-ctx.Done():
+			return
+		}
+		silence.Reset(reseedHedgeDelay)
 	}
 }
 
-// hasEnoughSuccess checks if the minimum number of successful servers has been reached.
-func (fs *fetchState) hasEnoughSuccess(minServers int) bool {
-	fs.resultsMu.Lock()
-	defer fs.resultsMu.Unlock()
-	return fs.success >= minServers
-}
-
-// isContextCancelled checks if the context has been cancelled.
-func isContextCancelled(ctx context.Context) bool {
-	select {
-	case <-ctx.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-// logMinimumServersReached logs when the minimum number of successful servers is reached.
-func logMinimumServersReached(success, minServers int) {
-	// Logging consolidated to error paths only
-}
-
-// fetchFromServerAsync performs an async fetch from a single server with semaphore control.
-func (rb *ReseedBootstrap) fetchFromServerAsync(ctx context.Context, srv *config.ReseedConfig, semaphore chan struct{}, fs *fetchState) {
-	defer fs.wg.Done()
-
-	// Acquire semaphore or handle context cancellation
-	select {
-	case semaphore <- struct{}{}:
-		defer func() { <-semaphore }()
-	case <-ctx.Done():
-		fs.appendResult(ReseedResult{
-			ServerURL: srv.URL,
-			Error:     ctx.Err(),
-		})
-		return
-	}
-
-	result := rb.fetchFromSingleServer(ctx, srv)
-	fs.appendResult(result)
-}
-
-// fetchFromServers fetches from servers concurrently until minServers succeed or all fail.
-// It uses a semaphore to limit concurrent requests and cancels remaining requests
-// once enough servers have responded successfully to avoid unnecessary network exposure.
+// fetchFromServers fetches from servers concurrently, see collect for when it stops,
+// and returns one result per server asked. Requests still running at the end are
+// cancelled to avoid unnecessary network exposure.
 func (rb *ReseedBootstrap) fetchFromServers(ctx context.Context, servers []*config.ReseedConfig, minServers int) []ReseedResult {
-	fs := &fetchState{
-		results:    make([]ReseedResult, 0, len(servers)),
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	round := &reseedRound{
+		rb:         rb,
+		servers:    servers,
 		minServers: minServers,
+		answers:    make(chan ReseedResult, len(servers)),
+		progress:   make(chan struct{}, 1),
 	}
+	round.ask(ctx, maxConcurrentReseedServers)
+	round.collect(ctx)
 
-	// Create a cancellable context: cancelled when enough servers succeed.
-	// This prevents contacting more servers than necessary (privacy concern).
-	fetchCtx, fetchCancel := context.WithCancel(ctx)
-	defer fetchCancel()
-	fs.cancelFunc = fetchCancel
-
-	// Limit concurrent requests to avoid overwhelming the network
-	semaphore := make(chan struct{}, maxConcurrentReseedServers)
-
-	for _, server := range servers {
-		if isContextCancelled(fetchCtx) {
-			break
-		}
-
-		if fs.hasEnoughSuccess(minServers) {
-			logMinimumServersReached(fs.success, minServers)
-			break
-		}
-
-		fs.wg.Add(1)
-		go rb.fetchFromServerAsync(fetchCtx, server, semaphore, fs)
+	cancel()
+	for len(round.results) < round.asked {
+		round.record(<-round.answers)
 	}
-
-	fs.wg.Wait()
-	return fs.results
+	return round.results
 }
 
 // fetchFromSingleServer fetches RouterInfos from a single reseed server.
