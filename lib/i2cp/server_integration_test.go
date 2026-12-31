@@ -591,6 +591,9 @@ func TestE2E_SendMessageIngressToTunnelEgress(t *testing.T) {
 	defer cleanup()
 
 	addTestTunnelsToPool(t, outboundPool, 4000, "ingress-egress-gateway-hash-1234567890", 1)
+	leaseSet, err := session.CreateLeaseSet()
+	require.NoError(t, err)
+	session.SetCurrentLeaseSet(leaseSet)
 
 	var gatewayHash data.Hash
 	copy(gatewayHash[:], []byte("ingress-egress-gateway-hash-1234567890"))

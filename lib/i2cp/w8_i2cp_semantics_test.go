@@ -175,6 +175,9 @@ func TestW8_AsyncMessageStatus_CarriesRealNonce(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	addTestTunnelsToPool(t, outboundPool, 4000, "mock-outbound-gateway-hash-12345678901234567890", 2)
+	leaseSet, err := session.CreateLeaseSet()
+	require.NoError(t, err)
+	session.SetCurrentLeaseSet(leaseSet)
 
 	// Observe the asynchronous status on a connection registered for the session.
 	conn := &syncBufConn{Buffer: &bytes.Buffer{}}

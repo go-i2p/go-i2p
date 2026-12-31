@@ -226,11 +226,13 @@ func (s *Server) monitorTunnelsAndRequestLeaseSet(session *Session, conn net.Con
 	sessionID := session.ID()
 	logMonitoringStart(sessionID)
 
-	ticker := time.NewTicker(1 * time.Second)
+	// Messages wait for the first LeaseSet.
+	ticker := time.NewTicker(tunnelWaitInterval)
 	defer ticker.Stop()
 
 	timeout := time.After(2 * time.Minute)
 	s.waitForTunnelReadiness(session, conn, sessionID, ticker, timeout)
+	ticker.Reset(1 * time.Second)
 	s.renewLeaseSetOnTunnelChange(session, conn, sessionID, ticker)
 }
 
