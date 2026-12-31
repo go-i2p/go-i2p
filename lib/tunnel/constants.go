@@ -291,6 +291,10 @@ const (
 	// another one. A later reply is still used. Java I2P also waits 5 seconds.
 	buildReplyWait = 5 * time.Second
 
+	// firstBuildReplyWait is how long a pool without any tunnel waits before it
+	// starts a second set of builds. Few replies take longer.
+	firstBuildReplyWait = 2 * time.Second
+
 	// maxBuildBackoff caps how long exponential backoff may grow the retry delay,
 	// so a persistently failing pool still retries rather than stalling.
 	maxBuildBackoff = 5 * time.Minute
