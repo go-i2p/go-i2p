@@ -409,7 +409,16 @@ func (r *Router) createCompositeBootstrapper() bootstrap.Bootstrap {
 		"strategy":       "file -> reseed -> local_netdb",
 		"reseed_servers": len(r.cfg.Bootstrap.ReseedServers),
 	}).Info("using composite bootstrap (tries all methods)")
-	return bootstrap.NewCompositeBootstrap(r.cfg.Bootstrap)
+	return bootstrap.NewCompositeBootstrap(r.compositeConfig())
+}
+
+// compositeConfig returns the bootstrap configuration with the peer floor this
+// router really uses, so the peer cache is measured against the same number as
+// the NetDB.
+func (r *Router) compositeConfig() *config.BootstrapConfig {
+	cfg := *r.cfg.Bootstrap
+	cfg.EmergencyReseedFloor = r.emergencyReseedThreshold()
+	return &cfg
 }
 
 // createFallbackBootstrapper creates a composite bootstrapper as fallback for unknown types.
@@ -422,7 +431,7 @@ func (r *Router) createFallbackBootstrapper() bootstrap.Bootstrap {
 		"fallback":       "composite",
 		"valid_types":    "file, reseed, local, auto",
 	}).Warn("unknown bootstrap_type, falling back to composite bootstrap")
-	return bootstrap.NewCompositeBootstrap(r.cfg.Bootstrap)
+	return bootstrap.NewCompositeBootstrap(r.compositeConfig())
 }
 
 // executeReseedWithContext performs the actual reseed operation using the provided bootstrapper.

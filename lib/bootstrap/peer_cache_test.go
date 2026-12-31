@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -158,4 +159,64 @@ func TestPeerCacheDisabled(t *testing.T) {
 	cb := NewCompositeBootstrap(cfg)
 	require.NotNil(t, cb)
 	assert.Nil(t, cb.peerCache, "peer cache should be nil when disabled")
+}
+
+// TestPeerCacheBelowFloor verifies that a cache too small to start the router does
+// not keep the other sources from being asked, and is still used when they fail.
+func TestPeerCacheBelowFloor(t *testing.T) {
+	const cachedPeers, localPeers = 2, 4
+	tests := []struct {
+		name      string
+		floor     int
+		requested int
+		localDB   bool
+		want      int
+	}{
+		{name: "below floor, other source works", floor: 3, localDB: true, want: localPeers},
+		{name: "below floor, other sources fail", floor: 3, want: cachedPeers},
+		{name: "at floor", floor: 2, localDB: true, want: cachedPeers},
+		{name: "no floor", floor: 0, localDB: true, want: cachedPeers},
+		{name: "caller asked for no more", floor: 3, requested: 2, localDB: true, want: cachedPeers},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newTestPeerCache(t, 50)
+			require.NoError(t, cache.Record(newTestRouterInfos(t, cachedPeers)))
+			netDB := testNonExistentNetDBPath
+			if tc.localDB {
+				netDB = t.TempDir()
+				writeTestRouterInfos(t, netDB, newTestRouterInfos(t, localPeers))
+			}
+			cb := NewCompositeBootstrap(&config.BootstrapConfig{
+				EmergencyReseedFloor: tc.floor,
+				PeerCacheEnabled:     true,
+				PeerCachePath:        cache.path,
+				PeerCacheMaxSize:     50,
+				LocalNetDBPaths:      []string{netDB},
+			})
+
+			peers, err := cb.GetPeers(context.Background(), tc.requested)
+			require.NoError(t, err)
+			assert.Len(t, peers, tc.want)
+		})
+	}
+}
+
+func newTestRouterInfos(t *testing.T, n int) []router_info.RouterInfo {
+	t.Helper()
+	ris := make([]router_info.RouterInfo, n)
+	for i := range ris {
+		ris[i] = *createSignedTestRouterInfo(t, nil)
+	}
+	return ris
+}
+
+func writeTestRouterInfos(t *testing.T, dir string, ris []router_info.RouterInfo) {
+	t.Helper()
+	for i, ri := range ris {
+		data, err := ri.Bytes()
+		require.NoError(t, err)
+		name := filepath.Join(dir, fmt.Sprintf("routerInfo-%d.dat", i))
+		require.NoError(t, os.WriteFile(name, data, 0o600))
+	}
 }

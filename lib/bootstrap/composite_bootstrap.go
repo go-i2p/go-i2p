@@ -106,19 +106,21 @@ func (cb *CompositeBootstrap) getPeersLocalOnly(ctx context.Context, n int) ([]r
 // getPeersAutoFallback tries all methods in sequence: peer cache → file →
 // reseed → local netDb. The peer cache is tried first because it is the
 // fastest source (no network, no reseed-server round trip); when it yields
-// enough fresh peers, repeat startups skip the network entirely. Any peers
-// obtained from a successful source are recorded back into the cache.
+// enough fresh peers, repeat startups skip the network entirely. A cache below
+// EmergencyReseedFloor cannot start the router, so it is only used when every
+// other source fails. Any peers obtained from a successful source are recorded
+// back into the cache.
 func (cb *CompositeBootstrap) getPeersAutoFallback(ctx context.Context, n int) ([]router_info.RouterInfo, error) {
 	// Collect errors from all methods for better debugging
 	var cacheErr, fileErr, reseedErr, netDBErr error
+	var cached []router_info.RouterInfo
 
 	// Try the peer cache first — fastest source for repeat startups.
 	if cb.peerCache != nil {
-		peers, err := cb.tryPeerCache(ctx, n)
-		if err == nil {
-			return peers, nil
+		cached, cacheErr = cb.tryPeerCache(ctx, n)
+		if cacheErr == nil && cb.enoughCachedPeers(len(cached), n) {
+			return cached, nil
 		}
-		cacheErr = err
 	}
 
 	// Try file bootstrap if configured
@@ -149,6 +151,10 @@ func (cb *CompositeBootstrap) getPeersAutoFallback(ctx context.Context, n int) (
 	}
 	netDBErr = err
 
+	if len(cached) > 0 {
+		return cached, nil
+	}
+
 	// All methods failed - return aggregated error for debugging
 	return nil, buildAggregatedError(cacheErr, fileErr, reseedErr, netDBErr)
 }
@@ -165,6 +171,22 @@ func (cb *CompositeBootstrap) tryPeerCache(ctx context.Context, n int) ([]router
 		return nil, err
 	}
 	return peers, nil
+}
+
+// enoughCachedPeers reports whether the cached peers make asking the other
+// sources unnecessary: they reach the peer floor, or the caller wanted no more.
+func (cb *CompositeBootstrap) enoughCachedPeers(count, requested int) bool {
+	if count >= cb.config.EmergencyReseedFloor || (requested > 0 && count >= requested) {
+		return true
+	}
+	log.WithFields(logger.Fields{
+		"at":           "(CompositeBootstrap) enoughCachedPeers",
+		"phase":        "bootstrap",
+		"reason":       "peer_cache_below_floor",
+		"cached_peers": count,
+		"floor":        cb.config.EmergencyReseedFloor,
+	}).Info("peer cache holds too few peers, asking the other sources")
+	return false
 }
 
 // recordPeers persists the given peers into the peer cache for future
