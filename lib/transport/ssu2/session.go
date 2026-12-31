@@ -409,15 +409,28 @@ func (s *SSU2Session) processSendWorkerEventsSafe(ticker *time.Ticker) (exit boo
 // processSendWorkerEvents handles a single iteration of the send worker loop.
 // Returns true if the worker should exit.
 func (s *SSU2Session) processSendWorkerEvents(ticker *time.Ticker) bool {
+	// Only this goroutine adds pending messages, so without any it can sleep
+	// until the next one is sent.
+	var tick <-chan time.Time
+	if s.hasPending() {
+		tick = ticker.C
+	}
 	select {
 	case msg := <-s.SendQueue():
 		return s.handleQueuedMessage(msg)
-	case <-ticker.C:
+	case <-tick:
 		return s.checkRetransmissions()
 	case <-s.GetContext().Done():
 		s.discardRemainingMessages()
 		return true
 	}
+}
+
+// hasPending reports whether any sent message is unacknowledged.
+func (s *SSU2Session) hasPending() bool {
+	s.pendingMsgsMu.Lock()
+	defer s.pendingMsgsMu.Unlock()
+	return len(s.pendingMsgs) > 0
 }
 
 // handleQueuedMessage processes a message from the send queue.
