@@ -16,6 +16,11 @@ const (
 	// answer, Java I2P and go-i2p about 2.
 	minPathAckTimeout = 8 * time.Second
 	maxPathAckTimeout = 15 * time.Second
+	// silenceLimit is how long a destination may acknowledge nothing before its
+	// LeaseSet is looked up again. A SYN is repeated after 3 seconds.
+	silenceLimit = 2500 * time.Millisecond
+	// silentLookupInterval is the least time between two such lookups.
+	silentLookupInterval = 10 * time.Second
 	// pathFailureTTL is how long a path that lost messages is avoided.
 	pathFailureTTL = 10 * time.Minute
 	// pathIdleTTL is when the path to a destination is forgotten.
@@ -49,6 +54,9 @@ type destinationPath struct {
 	askedAt  time.Time              // first request since then, or zero
 	failed   map[sendPath]time.Time // paths that lost messages
 	lastUsed time.Time
+
+	silentSince time.Time // first request since the last acknowledgement on any path, or zero
+	lookedUpAt  time.Time // last lookup because of silence
 
 	ackTime     time.Duration // average time until an acknowledgement, or zero
 	ackVariance time.Duration // how much that time varies
@@ -114,6 +122,20 @@ func (d *destinationPath) checkAck(now time.Time) {
 		d.failed[d.path] = now
 		d.kept, d.answered = false, false
 	}
+}
+
+// needsLookup reports whether dest has been silent for so long that we may have an
+// outdated LeaseSet, and starts the wait until the next lookup if so.
+func (s *sendPaths) needsLookup(dest common.Hash, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	d := s.dests[dest]
+	if d == nil || d.silentSince.IsZero() || now.Sub(d.silentSince) < silenceLimit || now.Sub(d.lookedUpAt) < silentLookupInterval {
+		return false
+	}
+	d.lookedUpAt = now
+	return true
 }
 
 // choose returns the tunnel and lease for the next message to dest, and whether
@@ -198,6 +220,9 @@ func (s *sendPaths) sent(dest common.Hash, path sendPath, ackRequested bool, now
 	defer s.mu.Unlock()
 
 	d := s.dests[dest]
+	if d != nil && ackRequested && d.silentSince.IsZero() {
+		d.silentSince = now
+	}
 	if d == nil || d.path != path {
 		return
 	}
@@ -216,6 +241,7 @@ func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time
 	if d == nil {
 		return
 	}
+	d.silentSince = time.Time{}
 	d.measured(now.Sub(sentAt))
 	delete(d.failed, path)
 	if d.path == path {

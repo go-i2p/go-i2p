@@ -102,6 +102,26 @@ func TestSendPaths_SpreadsMessagesWithoutAcknowledgements(t *testing.T) {
 	assert.Len(t, used, len(tunnels)*len(leases))
 }
 
+func TestSendPaths_LooksUpSilentDestination(t *testing.T) {
+	var paths sendPaths
+	dest, now := common.Hash{9}, time.Now()
+	tunnels, leases := testPathOptions(now)
+	assert.False(t, paths.needsLookup(dest, now))
+
+	out, lease, _ := paths.choose(dest, tunnels, leases, now)
+	path := newSendPath(out, lease)
+	paths.sent(dest, path, true, now)
+	assert.False(t, paths.needsLookup(dest, now.Add(silenceLimit-time.Millisecond)))
+	now = now.Add(silenceLimit)
+	assert.True(t, paths.needsLookup(dest, now))
+	assert.False(t, paths.needsLookup(dest, now), "looked up a moment ago")
+	now = now.Add(silentLookupInterval)
+	assert.True(t, paths.needsLookup(dest, now), "still silent")
+
+	paths.acked(dest, path, now, now)
+	assert.False(t, paths.needsLookup(dest, now.Add(silentLookupInterval)))
+}
+
 func TestSendPaths_ReplacesPathWhoseTunnelIsGone(t *testing.T) {
 	var paths sendPaths
 	dest, now := common.Hash{9}, time.Now()
