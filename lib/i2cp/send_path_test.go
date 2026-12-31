@@ -28,15 +28,15 @@ func TestSendPaths_KeepsAcknowledgedPath(t *testing.T) {
 	require.True(t, ask)
 	path := newSendPath(out, lease)
 	paths.sent(dest, path, true, now)
-	paths.acked(dest, path, now.Add(time.Second))
+	paths.acked(dest, path, now, now.Add(time.Second))
 
-	for i := range 10 {
+	for i := range 7 {
 		at := now.Add(time.Duration(i+1) * time.Second)
 		out, lease, ask = paths.choose(dest, tunnels, leases, at)
 		require.Equal(t, path, newSendPath(out, lease))
 		require.False(t, ask)
 	}
-	out, lease, ask = paths.choose(dest, tunnels, leases, now.Add(time.Second+pathAckInterval))
+	out, lease, ask = paths.choose(dest, tunnels, leases, now.Add(time.Second+minPathAckTimeout))
 	assert.Equal(t, path, newSendPath(out, lease))
 	assert.True(t, ask, "a path in use must be checked again")
 }
@@ -53,11 +53,38 @@ func TestSendPaths_LeavesUnacknowledgedPath(t *testing.T) {
 		require.False(t, tried[path], "chose a failed path again")
 		tried[path] = true
 		paths.sent(dest, path, true, now)
-		now = now.Add(pathAckTimeout)
+		now = now.Add(maxPathAckTimeout)
 	}
 
 	out, _, _ := paths.choose(dest, tunnels, leases, now)
 	assert.NotNil(t, out, "some path must be used when all have failed")
+}
+
+func TestSendPaths_WaitsAsLongAsDestinationNeeds(t *testing.T) {
+	for name, tc := range map[string]struct{ took, timeout time.Duration }{
+		"quick": {1500 * time.Millisecond, minPathAckTimeout},
+		"slow":  {7500 * time.Millisecond, maxPathAckTimeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var paths sendPaths
+			dest, now := common.Hash{9}, time.Now()
+			tunnels, leases := testPathOptions(now)
+
+			out, lease, _ := paths.choose(dest, tunnels, leases, now)
+			path := newSendPath(out, lease)
+			for range 10 {
+				paths.sent(dest, path, true, now)
+				paths.acked(dest, path, now, now.Add(tc.took))
+				now = now.Add(tc.took)
+			}
+
+			paths.sent(dest, path, true, now)
+			out, lease, _ = paths.choose(dest, tunnels, leases, now.Add(tc.timeout-time.Millisecond))
+			require.Equal(t, path, newSendPath(out, lease), "gave up too early")
+			out, lease, _ = paths.choose(dest, tunnels, leases, now.Add(tc.timeout))
+			assert.NotEqual(t, path, newSendPath(out, lease), "a silent path must be left")
+		})
+	}
 }
 
 func TestSendPaths_SpreadsMessagesWithoutAcknowledgements(t *testing.T) {
@@ -83,7 +110,7 @@ func TestSendPaths_ReplacesPathWhoseTunnelIsGone(t *testing.T) {
 	out, lease, _ := paths.choose(dest, tunnels, leases, now)
 	path := newSendPath(out, lease)
 	paths.sent(dest, path, true, now)
-	paths.acked(dest, path, now)
+	paths.acked(dest, path, now, now)
 
 	var otherTunnels []*tunnel.TunnelState
 	for _, other := range tunnels {
@@ -135,7 +162,7 @@ func TestSendPaths_StaysWithRouterThatAnswers(t *testing.T) {
 	out, lease, _ := paths.choose(dest, tunnels, leases, now)
 	path := newSendPath(out, lease)
 	paths.sent(dest, path, true, now)
-	paths.acked(dest, path, now)
+	paths.acked(dest, path, now, now)
 
 	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now)
 	assert.Equal(t, leases, got)
@@ -145,7 +172,7 @@ func TestSendPaths_StaysWithRouterThatAnswers(t *testing.T) {
 	assert.Equal(t, leases[:1], got, "expired leases must not be used")
 
 	paths.sent(dest, path, true, now)
-	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now.Add(pathAckTimeout))
+	got, gotKey = paths.sameRouter(dest, otherKey, otherLeases, now.Add(maxPathAckTimeout))
 	assert.Equal(t, otherLeases, got, "a router that stops answering is not kept")
 	assert.Equal(t, otherKey, gotKey)
 }

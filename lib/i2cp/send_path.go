@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	// pathAckInterval is how long an acknowledged path is used before the
-	// destination is asked to acknowledge a message again.
-	pathAckInterval = 20 * time.Second
-	// pathAckTimeout is when a path is given up if no acknowledgement arrives.
-	pathAckTimeout = 15 * time.Second
+	// minPathAckTimeout and maxPathAckTimeout limit how long to wait for an
+	// acknowledgement before a path is given up. i2pd takes about 8 seconds to
+	// answer, Java I2P and go-i2p about 2.
+	minPathAckTimeout = 8 * time.Second
+	maxPathAckTimeout = 15 * time.Second
 	// pathFailureTTL is how long a path that lost messages is avoided.
 	pathFailureTTL = 10 * time.Minute
 	// pathIdleTTL is when the path to a destination is forgotten.
@@ -49,6 +49,32 @@ type destinationPath struct {
 	askedAt  time.Time              // first request since then, or zero
 	failed   map[sendPath]time.Time // paths that lost messages
 	lastUsed time.Time
+
+	ackTime     time.Duration // average time until an acknowledgement, or zero
+	ackVariance time.Duration // how much that time varies
+}
+
+// ackTimeout is how long to wait for an acknowledgement, and how long an
+// acknowledged path is used before the destination is asked again.
+func (d *destinationPath) ackTimeout() time.Duration {
+	if d.ackTime == 0 {
+		return maxPathAckTimeout
+	}
+	return min(max(2*d.ackTime+4*d.ackVariance, minPathAckTimeout), maxPathAckTimeout)
+}
+
+// measured adds the time that an acknowledgement took to the average, with the
+// weights of RFC 6298.
+func (d *destinationPath) measured(took time.Duration) {
+	if took <= 0 {
+		return
+	}
+	if d.ackTime == 0 {
+		d.ackTime, d.ackVariance = took, took/2
+		return
+	}
+	d.ackVariance += ((took - d.ackTime).Abs() - d.ackVariance) / 4
+	d.ackTime += (took - d.ackTime) / 8
 }
 
 // sendPaths keeps the messages of a session on paths that the destinations
@@ -76,6 +102,7 @@ func (s *sendPaths) sameRouter(dest common.Hash, key [32]byte, leases []LeaseTar
 	}
 	if d.key != key {
 		d.key, d.answered = key, false
+		d.ackTime, d.ackVariance = 0, 0
 	}
 	d.leases = leases
 	return leases, key
@@ -83,7 +110,7 @@ func (s *sendPaths) sameRouter(dest common.Hash, key [32]byte, leases []LeaseTar
 
 // checkAck gives up the path in use if an acknowledgement is overdue.
 func (d *destinationPath) checkAck(now time.Time) {
-	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= pathAckTimeout {
+	if d.kept && !d.askedAt.IsZero() && now.Sub(d.askedAt) >= d.ackTimeout() {
 		d.failed[d.path] = now
 		d.kept, d.answered = false, false
 	}
@@ -101,7 +128,7 @@ func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leas
 		for _, t := range tunnels {
 			for _, lease := range leases {
 				if newSendPath(t, lease) == d.path {
-					return t, lease, !d.askedAt.IsZero() || now.Sub(d.ackedAt) >= pathAckInterval
+					return t, lease, !d.askedAt.IsZero() || now.Sub(d.ackedAt) >= d.ackTimeout()
 				}
 			}
 		}
@@ -180,8 +207,8 @@ func (s *sendPaths) sent(dest common.Hash, path sendPath, ackRequested bool, now
 	}
 }
 
-// acked records that dest received a message sent on path.
-func (s *sendPaths) acked(dest common.Hash, path sendPath, now time.Time) {
+// acked records that dest received a message sent on path at sentAt.
+func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -189,6 +216,7 @@ func (s *sendPaths) acked(dest common.Hash, path sendPath, now time.Time) {
 	if d == nil {
 		return
 	}
+	d.measured(now.Sub(sentAt))
 	delete(d.failed, path)
 	if d.path == path {
 		d.ackedAt, d.askedAt = now, time.Time{}

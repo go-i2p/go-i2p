@@ -155,9 +155,10 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 	var usedPath atomic.Pointer[sendPath]
 	var onAck func()
 	if askAck {
+		sentAt := time.Now()
 		onAck = func() {
 			if path := usedPath.Load(); path != nil {
-				paths.acked(req.DestinationHash, *path, time.Now())
+				paths.acked(req.DestinationHash, *path, sentAt, time.Now())
 			}
 		}
 	}
