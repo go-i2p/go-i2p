@@ -580,6 +580,9 @@ func (kr *KademliaResolver) findClosestPeers(target common.Hash) []common.Hash {
 	const K = 8 // Standard Kademlia parameter for number of closest peers to return
 	rk := RoutingKey(target, time.Now())
 	seeds := kr.selectClosestFloodfillSeeds(rk, K)
+	if len(seeds) >= K {
+		return seeds // there is no room for other peers
+	}
 
 	// Get all known RouterInfos from the network database
 	allRouterInfos := kr.NetworkDatabase.GetAllRouterInfos()
