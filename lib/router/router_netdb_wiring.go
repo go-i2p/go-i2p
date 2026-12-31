@@ -57,7 +57,7 @@ func (r *Router) startFloodfillServer() {
 		log.WithFields(logger.Fields{"at": "startFloodfillServer"}).Debug("Floodfill server deferred: NetDB or transport muxer not ready")
 		return
 	}
-	adapter := &floodfillTransportAdapter{muxer: muxer, db: r.netdb}
+	adapter := &floodfillTransportAdapter{router: r, db: r.netdb}
 	cfg := netdb.DefaultFloodfillConfig()
 	if r.cfg != nil && r.cfg.NetDB != nil {
 		cfg.Enabled = r.cfg.NetDB.FloodfillEnabled

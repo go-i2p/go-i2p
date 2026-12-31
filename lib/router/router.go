@@ -83,6 +83,8 @@ type Router struct {
 
 	// pendingSends holds messages that wait for a connection to their peer.
 	pendingSends pendingSends
+	// pendingReplies does the same for replies, see [Router.sendReply].
+	pendingReplies pendingSends
 
 	// I2CP server for client applications
 	i2cpServer *i2cp.Server
@@ -523,6 +525,8 @@ func FromConfig(c *config.RouterConfig) (r *Router, err error) {
 	r.cfg = c
 	r.closeChnl = make(chan bool)
 	r.connecting = newConnectingTracker()
+	r.pendingReplies.maxPerPeer = maxRepliesPerPeer
+	r.pendingReplies.maxTotal = maxPendingReplies
 	logAt("(Router) FromConfig").WithFields(logger.Fields{
 		"phase":  "startup",
 		"reason": "router struct initialized",

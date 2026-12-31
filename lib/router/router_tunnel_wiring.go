@@ -706,12 +706,12 @@ func (r *Router) initializeGarlicRouter() {
 		queueBuffer = r.cfg.Performance.MessageQueueSize
 	}
 	gr := NewGarlicMessageRouterWithLimits(
-		garlicNetDB,         // NetDB for LeaseSet/RouterInfo lookups
-		r.transports.Load(), // Transport for sending to peer routers
-		tunnelPool,          // Tunnel pool for DESTINATION and TUNNEL delivery
-		routerHash,          // Our identity for reflexive routing
-		workerPoolSize,      // performance.worker_pool_size
-		queueBuffer,         // performance.message_queue_size
+		garlicNetDB,    // NetDB for LeaseSet/RouterInfo lookups
+		r.sendReply,    // Sends to peer routers
+		tunnelPool,     // Tunnel pool for DESTINATION and TUNNEL delivery
+		routerHash,     // Our identity for reflexive routing
+		workerPoolSize, // performance.worker_pool_size
+		queueBuffer,    // performance.message_queue_size
 	)
 
 	// Set bidirectional references for LOCAL delivery recursion

@@ -14,7 +14,6 @@ import (
 	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/netdb"
-	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/go-i2p/lib/util/logutil"
 	"github.com/go-i2p/logger"
@@ -96,10 +95,10 @@ const (
 // See also [GarlicNetDB], [InboundMessageHandler].
 type GarlicMessageRouter struct {
 	// Router infrastructure dependencies
-	netdb          GarlicNetDB               // NetDB with LeaseSet support
-	transportMgr   *transport.TransportMuxer // Transport for router-to-router messaging
-	tunnelPool     *tunnel.Pool              // Tunnel pool for routing through tunnels
-	routerIdentity common.Hash               // Our router's identity hash
+	netdb          GarlicNetDB  // NetDB with LeaseSet support
+	send           sendFunc     // Sends to a router without waiting for a connection
+	tunnelPool     *tunnel.Pool // Tunnel pool for routing through tunnels
+	routerIdentity common.Hash  // Our router's identity hash
 
 	// Message processing
 	processor *i2np.MessageProcessor // Reference to the processor for LOCAL recursion
@@ -122,6 +121,9 @@ type GarlicMessageRouter struct {
 	queueBuffer    int
 }
 
+// sendFunc sends a message to the router with the given hash and RouterInfo.
+type sendFunc func(common.Hash, router_info.RouterInfo, i2np.Message) error
+
 // WorkerPoolSize returns the number of drain workers this router started.
 // GetQueueBuffer returns the drain-request channel capacity. Both are primarily
 // for testing and observability.
@@ -131,16 +133,16 @@ func (gr *GarlicMessageRouter) QueueBuffer() int    { return gr.queueBuffer }
 // NewGarlicMessageRouter creates a new garlic message router with required dependencies.
 // All parameters are required for full functionality:
 // - netdb: For looking up destinations and routers
-// - transportMgr: For sending messages to peer routers
+// - send: For sending messages to peer routers
 // - tunnelPool: For routing messages through tunnels
 // - routerIdentity: Our router's hash for reflexive delivery detection
 func NewGarlicMessageRouter(
 	netdb GarlicNetDB,
-	transportMgr *transport.TransportMuxer,
+	send sendFunc,
 	tunnelPool *tunnel.Pool,
 	routerIdentity common.Hash,
 ) *GarlicMessageRouter {
-	return NewGarlicMessageRouterWithLimits(netdb, transportMgr, tunnelPool, routerIdentity, 0, 0)
+	return NewGarlicMessageRouterWithLimits(netdb, send, tunnelPool, routerIdentity, 0, 0)
 }
 
 // NewGarlicMessageRouterWithLimits is NewGarlicMessageRouter with operator-tuned
@@ -152,7 +154,7 @@ func NewGarlicMessageRouter(
 // at construction because the worker pool and channel are created once here.
 func NewGarlicMessageRouterWithLimits(
 	netdb GarlicNetDB,
-	transportMgr *transport.TransportMuxer,
+	send sendFunc,
 	tunnelPool *tunnel.Pool,
 	routerIdentity common.Hash,
 	workerPoolSize int,
@@ -169,7 +171,7 @@ func NewGarlicMessageRouterWithLimits(
 
 	gr := &GarlicMessageRouter{
 		netdb:          netdb,
-		transportMgr:   transportMgr,
+		send:           send,
 		tunnelPool:     tunnelPool,
 		routerIdentity: routerIdentity,
 		pendingMsgs:    make(map[common.Hash][]pendingMessage),
@@ -677,20 +679,10 @@ func (gr *GarlicMessageRouter) validateRouterInfo(routerInfo router_info.RouterI
 	return nil
 }
 
-// sendMessageToRouter establishes a transport session and queues the message for delivery.
-// Returns an error if session establishment fails.
+// sendMessageToRouter sends the message, or queues it if there is no connection yet.
+// Returns an error if it could not be queued.
 func (gr *GarlicMessageRouter) sendMessageToRouter(routerHash common.Hash, routerInfo router_info.RouterInfo, msg i2np.Message) error {
-	session, err := gr.transportMgr.GetSession(routerInfo)
-	if err != nil {
-		log.WithFields(logger.Fields{
-			"at":          "sendMessageToRouter",
-			"router_hash": logutil.HashPrefixPlain(routerHash),
-		}).WithError(err).Error("Failed to get transport session")
-		return oops.Wrapf(err, "failed to get session for router %x", routerHash[:8])
-	}
-	defer gr.transportMgr.ReleaseSession() // release slot after send
-
-	if err := session.QueueSendI2NP(msg); err != nil {
+	if err := gr.send(routerHash, routerInfo, msg); err != nil {
 		log.WithFields(logger.Fields{
 			"at":           "sendMessageToRouter",
 			"router_hash":  logutil.HashPrefixPlain(routerHash),

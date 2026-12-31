@@ -118,6 +118,67 @@ func TestTransitDoesNotWaitForConnection(t *testing.T) {
 	assert.Eventually(t, participant.IsFailed, 5*time.Second, 10*time.Millisecond)
 }
 
+// TestRepliesDoNotWaitForConnection verifies that floodfill replies and acks
+// return before the peer is connected, that they are sent in order then, and that
+// the connection keeps no slot of the pool.
+func TestRepliesDoNotWaitForConnection(t *testing.T) {
+	r, slow, peer := newSlowRouter(t, nil)
+	floodfill := &floodfillTransportAdapter{router: r, db: r.netdb}
+	garlic := NewGarlicMessageRouter(newNetDBAdapter(r.netdb), r.sendReply, nil, common.Hash{1})
+	defer garlic.Stop()
+
+	within(t, "replying waited for the connection", func() {
+		assert.NoError(t, floodfill.SendI2NPMessage(t.Context(), peer, i2np.NewDeliveryStatusMessage(1, time.Now())))
+		assert.NoError(t, garlic.ForwardToRouter(peer, i2np.NewDeliveryStatusMessage(2, time.Now())))
+	})
+	assert.Empty(t, slow.sent)
+
+	close(slow.connect)
+	for id := 1; id <= 2; id++ {
+		select {
+		case msg := <-slow.sent:
+			assert.Equal(t, id, msg.(i2np.StatusReporter).GetStatusMessageID())
+		case <-time.After(5 * time.Second):
+			t.Fatalf("reply %d was not sent", id)
+		}
+	}
+	assert.Zero(t, r.transports.Load().ActiveSessionCount())
+}
+
+// TestRepliesLeaveRoomForTunnels verifies that replies to a peer that can't be
+// reached are limited, and that tunnel messages can still be queued then.
+func TestRepliesLeaveRoomForTunnels(t *testing.T) {
+	r, slow, peer := newSlowRouter(t, errors.New("unreachable"))
+	defer close(slow.connect)
+	r.pendingReplies.maxPerPeer = 2
+	floodfill := &floodfillTransportAdapter{router: r, db: r.netdb}
+	msg := i2np.NewDeliveryStatusMessage(1, time.Now())
+
+	within(t, "queueing waited for the connection", func() {
+		assert.NoError(t, floodfill.SendI2NPMessage(t.Context(), peer, msg))
+		assert.NoError(t, floodfill.SendI2NPMessage(t.Context(), peer, msg))
+		assert.Error(t, floodfill.SendI2NPMessage(t.Context(), peer, msg), "limit per peer")
+		assert.NoError(t, r.sendWhenConnected(peer, msg, func(error) {}))
+	})
+}
+
+// TestReplyNotSentAfterStop verifies that no connection is made for a reply once
+// the router is stopping.
+func TestReplyNotSentAfterStop(t *testing.T) {
+	r, slow, peer := newSlowRouter(t, nil)
+	close(slow.connect)
+	r.running = false
+	floodfill := &floodfillTransportAdapter{router: r, db: r.netdb}
+	require.NoError(t, floodfill.SendI2NPMessage(t.Context(), peer, i2np.NewDeliveryStatusMessage(1, time.Now())))
+
+	assert.Eventually(t, func() bool {
+		r.pendingReplies.mu.Lock()
+		defer r.pendingReplies.mu.Unlock()
+		return r.pendingReplies.total == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Empty(t, slow.sent)
+}
+
 // TestPendingSends_Limits verifies that only so many messages wait for a peer
 // and for all peers together, and that taking them makes room again.
 func TestPendingSends_Limits(t *testing.T) {
