@@ -65,6 +65,7 @@ func (ec *entryCache) getNotExpired(key common.Hash, now time.Time) (Entry, bool
 
 // put stores an entry in the cache.
 func (ec *entryCache) put(key common.Hash, entry Entry) {
+	entry.floodfill = entry.RouterInfo != nil && IsFloodfillRouter(*entry.RouterInfo)
 	ec.mu.Lock()
 	ec.entries[key] = entry
 	ec.mu.Unlock()

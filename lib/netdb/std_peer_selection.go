@@ -1,9 +1,11 @@
 package netdb
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -833,87 +835,73 @@ func (db *StdNetDB) SelectFloodfillRouters(targetHash common.Hash, count int) ([
 		"count":       count,
 	}).Debug("Selecting closest floodfill routers")
 
-	// Get all router infos
-	allRouterInfos := db.GetAllRouterInfos()
-	if len(allRouterInfos) == 0 {
+	if db.riCache.count() == 0 {
 		return nil, oops.Errorf("no router infos available in NetDB")
 	}
 
-	// Filter for floodfill routers
-	floodfills := db.filterFloodfillRouters(allRouterInfos)
-	if len(floodfills) == 0 {
+	closest := selectClosest(db.riCache.floodfills(), targetHash, count)
+	if len(closest) == 0 && count > 0 {
 		return nil, oops.Errorf("no floodfill routers available in NetDB")
 	}
 
 	log.WithFields(logger.Fields{
-		"at":              "StdNetDB.SelectFloodfillRouters",
-		"reason":          "floodfill_selection_complete",
-		"floodfill_count": len(floodfills),
-	}).Debug("found floodfill routers")
-
-	// Calculate XOR distances and select closest
-	return db.selectClosestByXORDistance(floodfills, targetHash, count), nil
+		"requested": count,
+		"selected":  len(closest),
+	}).Debug("Selected closest floodfill routers by XOR distance")
+	return closest, nil
 }
 
-// filterFloodfillRouters filters RouterInfos to return only floodfill routers
-// that are not marked stale by PeerTracker.
-// A router is considered floodfill if its "caps" option contains the character 'f'.
-func (db *StdNetDB) filterFloodfillRouters(routers []router_info.RouterInfo) []router_info.RouterInfo {
-	fresh := make([]router_info.RouterInfo, 0)
-	stale := make([]router_info.RouterInfo, 0)
+// closeRouter is a router and its XOR distance to the target of a selection.
+type closeRouter struct {
+	ri       *router_info.RouterInfo
+	distance common.Hash
+}
 
-	for _, ri := range routers {
-		if !db.isFloodfillRouter(ri) {
-			continue
+// floodfills returns the known floodfills. The lock is held for this only.
+func (ec *entryCache) floodfills() []*router_info.RouterInfo {
+	var floodfills []*router_info.RouterInfo
+	ec.mu.RLock()
+	defer ec.mu.RUnlock()
+	for _, entry := range ec.entries {
+		if entry.floodfill {
+			floodfills = append(floodfills, entry.RouterInfo)
 		}
-		if db.PeerTracker != nil {
-			if riHash, err := ri.IdentHash(); err == nil && db.PeerTracker.IsLikelyStale(riHash) {
-				log.WithField("peer_hash", logutil.HashPrefixPlain(riHash)).
-					Debug("Classified floodfill router as stale (de-prioritized, retained as fallback)")
-				stale = append(stale, ri)
-				continue
-			}
-		}
-		fresh = append(fresh, ri)
 	}
-
-	floodfills := append(fresh, stale...)
 	return floodfills
 }
 
-// isFloodfillRouter checks if a RouterInfo represents a floodfill router.
-// Delegates to the shared IsFloodfillRouter function.
-func (db *StdNetDB) isFloodfillRouter(ri router_info.RouterInfo) bool {
-	return IsFloodfillRouter(ri)
-}
-
-// selectClosestByXORDistance selects up to 'count' routers closest to targetHash
-// using XOR distance metric (Kademlia).
-func (db *StdNetDB) selectClosestByXORDistance(routers []router_info.RouterInfo, targetHash common.Hash, count int) []router_info.RouterInfo {
-	// Build a list filtering out routers with hash extraction errors.
-	// The generic helper will calculate distances and select the closest.
-	var validRouters []router_info.RouterInfo
+// selectClosest returns up to count of the routers, closest to target first. It
+// only keeps the best ones, instead of copying and sorting them all.
+func selectClosest(routers []*router_info.RouterInfo, target common.Hash, count int) []router_info.RouterInfo {
+	var best []closeRouter
 	for _, ri := range routers {
-		_, err := ri.IdentHash()
+		hash, err := ri.IdentHash()
 		if err != nil {
 			log.WithError(err).Warn("Failed to get router hash for XOR distance calculation, skipping")
 			continue
 		}
-		validRouters = append(validRouters, ri)
+		best = insertClosest(best, closeRouter{ri, computeXORDistance(target, hash)}, count)
 	}
 
-	result := selectClosestByDistance(validRouters, func(ri router_info.RouterInfo) common.Hash {
-		hash, _ := ri.IdentHash()
-		return hash
-	}, targetHash, count)
-
-	log.WithFields(logger.Fields{
-		"requested": count,
-		"available": len(validRouters),
-		"selected":  len(result),
-	}).Debug("Selected closest floodfill routers by XOR distance")
-
+	result := make([]router_info.RouterInfo, len(best))
+	for i, router := range best {
+		result[i] = *router.ri
+	}
 	return result
+}
+
+// insertClosest adds router to best, which is sorted by distance and holds at
+// most count routers.
+func insertClosest(best []closeRouter, router closeRouter, count int) []closeRouter {
+	at := len(best)
+	for at > 0 && bytes.Compare(router.distance[:], best[at-1].distance[:]) < 0 {
+		at--
+	}
+	if at >= count {
+		return best
+	}
+	best = slices.Insert(best, at, router)
+	return best[:min(len(best), count)]
 }
 
 // selectClosestByDistance is a generic helper that selects up to 'count' items
