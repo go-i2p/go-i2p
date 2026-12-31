@@ -1,7 +1,6 @@
 package embedded
 
 import (
-	"github.com/go-i2p/go-i2p/lib/router"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 )
@@ -54,33 +53,6 @@ func (e *StandardEmbeddedRouter) Start() error {
 	if stopped, ok := e.router.(stoppedNotifier); ok {
 		if ch := stopped.Stopped(); ch != nil {
 			go e.observeRouterStop(ch, e.done)
-		}
-	}
-
-	// Capture publisher AFTER router starts (when it's initialized)
-	// Publisher is initialized during router.Start() in launchPublisher()
-	// We must capture it here, not during Configure()
-	if r, ok := e.router.(*router.Router); ok {
-		e.publisher = r.GetPublisher()
-	}
-
-	// Force immediate RouterInfo republish at startup
-	// This flushes peer caches of old cached RouterInfo with different keys.
-	// Normally DHT updates are slow (cache expiry), but this ensures immediate
-	// propagation so peers start using new X25519 encryption key immediately.
-	// This is critical for garlic message decryption to succeed quickly after startup.
-	if e.publisher != nil {
-		if err := e.publisher.ForceRouterInfoRepublish(); err != nil {
-			log.WithFields(logger.Fields{
-				"at":     "StandardEmbeddedRouter.Start",
-				"reason": "force republish failed",
-				"error":  err,
-			}).Warn("failed to force RouterInfo republish at startup (non-fatal)")
-		} else {
-			log.WithFields(logger.Fields{
-				"at":     "StandardEmbeddedRouter.Start",
-				"reason": "RouterInfo republished immediately to floodfills",
-			}).Info("forced immediate RouterInfo republish at startup")
 		}
 	}
 
