@@ -6,14 +6,14 @@ require (
 	github.com/beevik/ntp v1.5.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/go-i2p/common v0.1.70002-0.20261228061122-011121490e38
+	github.com/go-i2p/common v0.1.70002-0.20261229061004-4ad63105f5d8
 	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
 	github.com/go-i2p/go-nat-listener v0.1.70002-0.20261015233531-1e3cbd432928
 	github.com/go-i2p/go-noise v0.1.70002-0.20261228060659-57eca8b2d279
 	github.com/go-i2p/go-unzip v0.0.0-20260908193701-6ecb33740b07
 	github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991
 	github.com/go-i2p/i2ptui v0.1.70001
-	github.com/go-i2p/logger v0.1.70001
+	github.com/go-i2p/logger v0.1.70002-0.20261228165033-39d2d370badd
 	github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e
 	github.com/go-i2p/su3 v0.1.70002-0.20261118212449-87c810d364df
 	github.com/samber/oops v1.23.1
@@ -43,7 +43,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-i2p/elgamal v0.1.70001 // indirect
 	github.com/go-i2p/go-i2pcontrol v0.1.9-0.20260607233455-950087a3858f // indirect
-	github.com/go-i2p/path v0.1.70002-0.20261221235522-54ef939f5a12 // indirect
+	github.com/go-i2p/path v0.1.70002-0.20261222003107-85c1dce07055 // indirect
 	github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/huin/goupnp v1.3.0 // indirect

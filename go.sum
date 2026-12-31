@@ -36,8 +36,8 @@ github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7z
 github.com/fsnotify/fsnotify v1.4.7/go.mod h1:jwhsz4b93w/PPRr/qN1Yymfu8t87LnFCMoQvtojpjFo=
 github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
-github.com/go-i2p/common v0.1.70002-0.20261228061122-011121490e38 h1:QG7VRdanruSeS4QjlXi7LapXN7nDTMdH0v6yuxcHitc=
-github.com/go-i2p/common v0.1.70002-0.20261228061122-011121490e38/go.mod h1:C2Nu0uU2lcfJ+8ppa3m+Z1uT2cayRh8OocyUxJhn+m4=
+github.com/go-i2p/common v0.1.70002-0.20261229061004-4ad63105f5d8 h1:ZuRZN8qJvAndvD0gnjOij9JmRzRKG8KmVpFpq4a7/Lc=
+github.com/go-i2p/common v0.1.70002-0.20261229061004-4ad63105f5d8/go.mod h1:C2Nu0uU2lcfJ+8ppa3m+Z1uT2cayRh8OocyUxJhn+m4=
 github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f h1:6krw9lSJVgl/ytmzrXxdVMdya2Uf8PR7mqEaOgpDI/c=
 github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f/go.mod h1:i1aSJTkQPPIXK0+i9IjyIsaVLeG63v7uXkXKFlRO/z4=
 github.com/go-i2p/elgamal v0.1.70001 h1:VJhHyf2k6wXAUvxTGKp+79RdT6XckcldHeXaOks4f9E=
@@ -54,12 +54,12 @@ github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991 h1:5qIE8+
 github.com/go-i2p/i2p-control v0.1.70002-0.20261108045300-3db14e029991/go.mod h1:9cKuIO9TyAIwDzRMN/74Zov29U6DZi82kIZxx0n5qd8=
 github.com/go-i2p/i2ptui v0.1.70001 h1:je2o3ts0NfOq9adnfYFZyKBJGGoIiBaFeC+kt51Ke9g=
 github.com/go-i2p/i2ptui v0.1.70001/go.mod h1:M7sMx3pUPKqMGt3mf6rMlXMFPp0MlqBMTKYQH6OHHO8=
-github.com/go-i2p/logger v0.1.70001 h1:t5Nexs02kO6rwzkXQa5YR9wHKYzjVUw2A7e5gNjupgA=
-github.com/go-i2p/logger v0.1.70001/go.mod h1:EO05RdRNr1CEsVV2mYURSF3eVbnkNLrc+na7D4UPVX4=
+github.com/go-i2p/logger v0.1.70002-0.20261228165033-39d2d370badd h1:f8uqnfHa/HYEg3W79b7Ks22PmohEGyavmi2sW+L2jN0=
+github.com/go-i2p/logger v0.1.70002-0.20261228165033-39d2d370badd/go.mod h1:EO05RdRNr1CEsVV2mYURSF3eVbnkNLrc+na7D4UPVX4=
 github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e h1:g/jXcyRydEBKvc68163fHolqhlXv+4sO1eZbNDf0uus=
 github.com/go-i2p/noise v1.1.70001-0.20261118202026-19560feb154e/go.mod h1:+P5Sh1qrQ/uu0i3nU25eo+tSSjHS0/sBoIvIyUx6CQA=
-github.com/go-i2p/path v0.1.70002-0.20261221235522-54ef939f5a12 h1:nyAQjlfy78gfkb7cFoWa7emsuUkcx3oSLxpwi20cdwI=
-github.com/go-i2p/path v0.1.70002-0.20261221235522-54ef939f5a12/go.mod h1:eUpbRTCIIgMJkqRHCHETASshw48QVsXuULwkGLnQEKA=
+github.com/go-i2p/path v0.1.70002-0.20261222003107-85c1dce07055 h1:n7U5a6QCtPO2nXqIIoXqy7OsblgztqeNUegku6zVXGE=
+github.com/go-i2p/path v0.1.70002-0.20261222003107-85c1dce07055/go.mod h1:ufxx7o0bMPdILY/k/OdAfQGDChA/JtBe0Opf6xkHyKU=
 github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df h1:Lgt1SBDUzmXKjHwHypMa5Pw+H2CjhXp2U8o+vyeV+Aw=
 github.com/go-i2p/pool v0.1.70002-0.20261118051347-c9735934f8df/go.mod h1:Jkib3Jg/7T4PiCIF+HGARIbvWJcRzQEMPeKZrqcaETk=
 github.com/go-i2p/su3 v0.1.70002-0.20261118212449-87c810d364df h1:4dJHLfvcj8s/Rq5t7dujwAB5ISGUeIfDY9Nt67pjz9o=
