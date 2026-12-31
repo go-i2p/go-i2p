@@ -275,12 +275,11 @@ type sessionRegisterer interface {
 }
 
 // registerTypedSession is a generic helper for registering transport sessions (NTCP2, SSU2).
-// It consolidates the common 5-step registration pattern across all session types:
+// It consolidates the common 4-step registration pattern across all session types:
 // 1. Add session to router's session registry before cleanup callback (closes ordering window)
 // 2. Set cleanup callback to remove session on close AND release transport pool slot
-// 3. Increment waitgroup to track reader goroutine lifetime
-// 4. Start reader goroutine to process inbound I2NP messages
-// 5. Log successful registration with transport type name
+// 3. Start reader goroutine to process inbound I2NP messages
+// 4. Log successful registration with transport type name
 // This avoids duplication of identical code across NTCP2Session and SSU2Session cases.
 // Note: addSession is called before AppendCleanupCallback to prevent a race where
 // the cleanup fires before the entry exists in the registry.
@@ -316,14 +315,13 @@ func (r *Router) keepSessionSlot(session sessionRegisterer, muxer *transport.Tra
 }
 
 // startSessionReader starts the goroutine that reads messages from session. It
-// returns false if the session already has one.
+// returns false if the session already has one. Stop does not wait for it: the
+// reader ends with its session, which only Close does for all of them.
 func (r *Router) startSessionReader(hash common.Hash, session i2npReader) bool {
 	if _, reading := r.sessionReaders.LoadOrStore(session, struct{}{}); reading {
 		return false
 	}
-	r.wg.Add(1)
 	go func() {
-		defer r.wg.Done()
 		defer r.sessionReaders.Delete(session)
 		r.processSessionMessages(session, staticAuthenticatedPeer{hash: hash, handshakeComplete: true})
 	}()

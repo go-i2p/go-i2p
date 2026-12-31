@@ -88,7 +88,7 @@ func TestLookupReplyOnDialedSession(t *testing.T) {
 	assert.False(t, r.startSessionReader(peerHash, session), "session should already have a reader")
 
 	require.NoError(t, session.Close())
-	r.wg.Wait()
+	r.awaitSessionReaders(5 * time.Second)
 	_, err = r.getSessionByHash(peerHash)
 	assert.Error(t, err, "closed session should be gone")
 }
@@ -120,6 +120,6 @@ func TestDialedSessionHoldsOneSlot(t *testing.T) {
 	assert.Equal(t, 1, muxer.ActiveSessionCount())
 
 	require.NoError(t, session.Close())
-	r.wg.Wait()
+	r.awaitSessionReaders(5 * time.Second)
 	assert.Equal(t, 0, muxer.ActiveSessionCount())
 }

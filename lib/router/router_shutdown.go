@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"sync"
+	"time"
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/go-i2p/lib/transport"
@@ -76,8 +77,8 @@ func (r *Router) armStoppedChannel() {
 // terminate the process.
 //
 // The signal is emitted before Stop() joins the goroutines still tracked on the
-// router WaitGroup, because those (transport session readers, tunnel-build
-// retries) only drain once the transports are closed by Close(). A supervisor
+// router WaitGroup, because those (the inbound accept loop, tunnel-build
+// retries) can take until the transports are closed by Close(). A supervisor
 // that wakes on this channel is therefore expected to proceed with its own
 // Close() step rather than treating the run as fully quiesced.
 //
@@ -137,8 +138,8 @@ func (r *Router) Stop() {
 	r.stopAllSubsystems()
 
 	// Notify supervisors that the stop is underway and its subsystems are down,
-	// BEFORE joining the remaining goroutines. Transport session readers and
-	// tunnel-build retries are tracked on r.wg and only drain once the
+	// BEFORE joining the remaining goroutines. The inbound accept loop and
+	// tunnel-build retries are tracked on r.wg and can take until the
 	// transports are closed, which happens in Close(); a supervisor waiting on
 	// this signal can therefore proceed to Close() and finish the shutdown
 	// instead of hanging on the join below. The I2PControl RPC shutdown path
@@ -307,6 +308,7 @@ func (r *Router) Close() error {
 	r.ensureStopped()
 	closeErr := r.closeTransports()
 	r.clearActiveSessions()
+	r.awaitSessionReaders(sessionReaderTimeout)
 	r.clearRoutingComponents()
 	r.finalizeCloseChannel()
 
@@ -397,6 +399,26 @@ func (r *Router) clearActiveSessions() {
 			"session_count": sessionCount,
 		}).Debug("active sessions cleared")
 	}
+}
+
+// sessionReaderTimeout bounds the wait for readers whose session is closed. One
+// may still be handling a message, which can include opening a connection.
+const sessionReaderTimeout = time.Second
+
+// awaitSessionReaders waits until all session readers have ended, or timeout.
+func (r *Router) awaitSessionReaders(timeout time.Duration) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		reading := false
+		r.sessionReaders.Range(func(any, any) bool {
+			reading = true
+			return false
+		})
+		if !reading {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	log.WithField("at", "(Router) Close").Debug("session readers still running")
 }
 
 // clearRoutingComponents releases all message routing, garlic routing,
