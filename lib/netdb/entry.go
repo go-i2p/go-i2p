@@ -61,6 +61,9 @@ type Entry struct {
 	*lease_set2.LeaseSet2
 	*encrypted_leaseset.EncryptedLeaseSet
 	*meta_leaseset.MetaLeaseSet
+
+	// hop is set by [entryCache.put], so that it always belongs to RouterInfo.
+	hop hopClass
 }
 
 // Serialize writes the Entry to the provided writer using a dispatch table approach.

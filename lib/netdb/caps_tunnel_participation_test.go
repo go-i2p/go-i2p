@@ -69,7 +69,7 @@ func TestSelectPeers_I2PDStyleCapsOfBuildsSelection(t *testing.T) {
 	}
 
 	// All four i2pd-style peers must survive filtering.
-	available := db.filterAvailablePeers(db.GetAllRouterInfos(), nil)
+	available, _ := db.availablePeers(nil)
 	assert.Len(t, available, total, "caps=Of peers with a published host:port must be eligible")
 
 	// And a tunnel build must be able to select from them.
@@ -107,7 +107,7 @@ func TestSelectPeers_UnreachableAndHiddenStillExcluded(t *testing.T) {
 	assert.NoError(t, err)
 	db.riCache.put(hHash, Entry{RouterInfo: &hidden})
 
-	available := db.filterAvailablePeers(db.GetAllRouterInfos(), nil)
+	available, _ := db.availablePeers(nil)
 	assert.Len(t, available, 1, "only the caps=Of peer should remain eligible")
 
 	availableHash, err := available[0].IdentHash()
