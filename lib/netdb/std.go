@@ -1522,26 +1522,26 @@ func (db *StdNetDB) StoreRouterInfoWithError(ri router_info.RouterInfo) error {
 }
 
 // Ensure ensures that the network database exists and loads existing RouterInfos.
-// It is the startup entry point for the NetDB: if the on-disk directory is
-// missing it creates it, otherwise it loads the persisted RouterInfos and
-// LeaseSets back into the in-memory caches.
+// It is the startup entry point for the NetDB: it creates the on-disk directories
+// that are missing and loads the persisted RouterInfos and LeaseSets back into the
+// in-memory caches.
 // See also [Exists], [Create].
 func (db *StdNetDB) Ensure() (err error) {
 	if !db.Exists() {
-		log.WithFields(logger.Fields{"at": "Ensure"}).Info("NetDB directory does not exist, creating it")
-		err = db.Create()
-	} else {
-		log.WithFields(logger.Fields{"at": "Ensure"}).Debug("NetDB directory already exists")
-		// Load existing RouterInfos from disk into memory
-		if loadErr := db.loadExistingRouterInfos(); loadErr != nil {
-			log.WithError(loadErr).Warn("Failed to load some existing RouterInfos, continuing anyway")
-		}
-		// Load existing LeaseSets from disk into memory (skipping expired ones)
-		if loadErr := db.loadExistingLeaseSets(); loadErr != nil {
-			log.WithError(loadErr).Warn("Failed to load some existing LeaseSets, continuing anyway")
+		log.WithFields(logger.Fields{"at": "Ensure"}).Info("NetDB directory is missing or incomplete, creating it")
+		if err = db.Create(); err != nil {
+			return err
 		}
 	}
-	return err
+	// Load existing RouterInfos from disk into memory
+	if loadErr := db.loadExistingRouterInfos(); loadErr != nil {
+		log.WithError(loadErr).Warn("Failed to load some existing RouterInfos, continuing anyway")
+	}
+	// Load existing LeaseSets from disk into memory (skipping expired ones)
+	if loadErr := db.loadExistingLeaseSets(); loadErr != nil {
+		log.WithError(loadErr).Warn("Failed to load some existing LeaseSets, continuing anyway")
+	}
+	return nil
 }
 
 // loadExistingRouterInfos scans the NetDB directory and loads all RouterInfo files into memory.

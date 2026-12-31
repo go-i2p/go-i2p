@@ -10,7 +10,9 @@ import (
 
 	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/common/router_info"
+	"github.com/go-i2p/go-i2p/lib/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // createTestRouterInfo creates a minimal RouterInfo for testing
@@ -251,4 +253,23 @@ func TestLoadRouterInfoFromFile_MissingFile(t *testing.T) {
 	db := NewStdNetDB(t.TempDir())
 	_, err := db.loadRouterInfoFromFile(common.Hash{1})
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestEnsure_LoadsWithMissingSubdirectory verifies that a missing skiplist directory
+// is created and does not keep the RouterInfos in the other ones from loading.
+func TestEnsure_LoadsWithMissingSubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	db := NewStdNetDB(dir)
+	require.NoError(t, db.Create())
+	hash := writeRouterInfoFileToNetDB(t, db, *testutil.CreateSignedTestRouterInfo(t, nil, nil))
+	missing := filepath.Join(dir, "r0")
+	if filepath.Dir(db.SkiplistFile(hash)) == missing {
+		missing = filepath.Join(dir, "r1")
+	}
+	require.NoError(t, os.Remove(missing))
+
+	restarted := NewStdNetDB(dir)
+	require.NoError(t, restarted.Ensure())
+	assert.Equal(t, 1, restarted.Size())
+	assert.DirExists(t, missing)
 }
