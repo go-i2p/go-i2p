@@ -18,6 +18,8 @@ import (
 	"github.com/go-i2p/go-i2p/lib/keys"
 	"github.com/go-i2p/go-i2p/lib/netdb"
 	"github.com/go-i2p/go-i2p/lib/transport"
+	ntcp "github.com/go-i2p/go-i2p/lib/transport/ntcp2"
+	ssu2 "github.com/go-i2p/go-i2p/lib/transport/ssu2"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
@@ -328,24 +330,55 @@ func initializeTransports(r *Router, ri *router_info.RouterInfo, cfg *config.Rou
 	ntcp2Enabled := cfg.Transport == nil || cfg.Transport.NTCP2Enabled
 	ssu2Enabled := cfg.Transport != nil && cfg.Transport.SSU2Enabled
 
-	var transports []transport.Transport
+	var (
+		ntcp2Transport *ntcp.NTCP2Transport
+		ssu2Transport  *ssu2.SSU2Transport
+		ntcp2Err       error
+		ssu2Err        error
+		wg             sync.WaitGroup
+	)
 
+	// Each transport searches for a gateway to map its port, which takes seconds.
 	if ntcp2Enabled {
-		log.WithField("at", "initializeTransports").Debug("building NTCP2 transport")
-		t, err := buildNTCP2Transport(r, ri)
-		if err != nil {
-			return nil, err
-		}
-		transports = append(transports, t)
-		log.WithField("at", "initializeTransports").Debug("NTCP2 transport built successfully")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ntcp2Transport, ntcp2Err = buildNTCP2Transport(r, ri)
+		}()
 	} else {
 		log.WithField("at", "initializeTransports").Info("NTCP2 transport disabled by config (transport.ntcp2_enabled=false)")
 	}
+	if ssu2Enabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ssu2Transport, ssu2Err = buildSSU2Transport(r, ri)
+		}()
+	}
+	wg.Wait()
+
+	var transports []transport.Transport
+
+	if ntcp2Enabled {
+		if ntcp2Err == nil {
+			ntcp2Err = publishNTCP2Address(r, ri, ntcp2Transport)
+		}
+		if ntcp2Err != nil {
+			if ssu2Transport != nil {
+				_ = ssu2Transport.Close()
+			}
+			return nil, ntcp2Err
+		}
+		transports = append(transports, ntcp2Transport)
+		log.WithField("at", "initializeTransports").Debug("NTCP2 transport built successfully")
+	}
 
 	if ssu2Enabled {
-		log.WithField("at", "initializeTransports").Debug("building SSU2 transport")
-		if ssu2Transport, err := buildSSU2Transport(r, ri); err != nil {
-			log.WithError(err).Warn("SSU2 transport setup failed; continuing without SSU2")
+		if ssu2Err == nil {
+			ssu2Err = publishSSU2Address(r, ri, ssu2Transport)
+		}
+		if ssu2Err != nil {
+			log.WithError(ssu2Err).Warn("SSU2 transport setup failed; continuing without SSU2")
 		} else {
 			transports = append(transports, ssu2Transport)
 			// Propagate the final dual-transport RI to both transports so NTCP2

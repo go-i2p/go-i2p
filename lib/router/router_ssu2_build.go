@@ -16,7 +16,8 @@ import (
 // This prevents goroutine leaks if the lookup channel never returns.
 const routerLookupTimeout = 10 * time.Second
 
-// buildSSU2Transport creates the SSU2 transport, publishes its address to ri, and returns it.
+// buildSSU2Transport creates the SSU2 transport. Its address is not in ri yet,
+// see publishSSU2Address.
 func buildSSU2Transport(r *Router, ri *router_info.RouterInfo) (*ssu2.SSU2Transport, error) {
 	addr := resolveTransportPort(r.cfg.Transport, func() int {
 		if r.cfg.Transport != nil {
@@ -25,16 +26,7 @@ func buildSSU2Transport(r *Router, ri *router_info.RouterInfo) (*ssu2.SSU2Transp
 		return 0
 	}())
 
-	ssu2Transport, err := createSSU2TransportInstance(r, ri, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := publishSSU2Address(r, ri, ssu2Transport); err != nil {
-		return nil, err
-	}
-
-	return ssu2Transport, nil
+	return createSSU2TransportInstance(r, ri, addr)
 }
 
 // applySSU2SessionLimits copies the operator's SSU2 limits into the SSU2
