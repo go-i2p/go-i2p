@@ -42,6 +42,8 @@ func (e *StandardEmbeddedRouter) HardStop() {
 // under the mutex. Returns the router instance, or nil if stop is not needed.
 
 func (e *StandardEmbeddedRouter) prepareHardStop() router.Lifecycle {
+	e.interruptStart()
+
 	e.mu.Lock()
 
 	if !e.running {
@@ -104,7 +106,7 @@ func (e *StandardEmbeddedRouter) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.running {
+	if e.running || e.starting != nil {
 		return oops.Errorf("cannot close running router - call Stop() first")
 	}
 

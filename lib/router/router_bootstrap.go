@@ -46,7 +46,7 @@ func (r *Router) ensureNetDBReady() error {
 	if r.netdb == nil {
 		return oops.Errorf("StdNetDB is nil (router may be shutting down)")
 	}
-	if err := r.netdb.Ensure(); err != nil {
+	if err := r.netdb.EnsureWithContext(r.lifecycleContext()); err != nil {
 		log.WithError(err).Error("Failed to ensure NetDB")
 		return err
 	}
@@ -71,6 +71,15 @@ func (r *Router) ensureNetDBReady() error {
 		return r.reseedUntilReady()
 	}
 	return nil
+}
+
+// lifecycleContext returns the context of the current run, or a background
+// context if the router was never started.
+func (r *Router) lifecycleContext() context.Context {
+	if r.ctx == nil {
+		return context.Background()
+	}
+	return r.ctx
 }
 
 // reseedWithoutFloor performs a single best-effort bootstrap for a router that

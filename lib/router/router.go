@@ -178,6 +178,10 @@ type Router struct {
 	// startup-critical initialization (NetDB, I2CP, I2PControl). Start()
 	// blocks on this channel so callers get a synchronous error report.
 	startupErr chan error
+	// startupDone is closed once the mainloop starts no further subsystems,
+	// after success or failure. Stop waits for it, so that nothing is started
+	// behind its back. Protected by runMux (Lock 1).
+	startupDone chan struct{}
 }
 
 // CreateRouter creates a router with the provided configuration.

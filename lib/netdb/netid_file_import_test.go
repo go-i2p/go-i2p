@@ -5,6 +5,7 @@
 package netdb
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,7 +50,7 @@ func TestLoadExistingRouterInfos_RejectsForeignNetID(t *testing.T) {
 	ownHash := writeRouterInfoFileToNetDB(t, db, ownRI)
 	foreignHash := writeRouterInfoFileToNetDB(t, db, foreignRI)
 
-	require.NoError(t, db.loadExistingRouterInfos())
+	require.NoError(t, db.loadExistingRouterInfos(context.Background()))
 
 	_, ownLoaded := db.riCache.get(ownHash)
 	assert.True(t, ownLoaded, "own-network RouterInfo should load from disk")
@@ -72,7 +73,7 @@ func TestLoadExistingRouterInfos_RespectsConfiguredNetID(t *testing.T) {
 	testnetHash := writeRouterInfoFileToNetDB(t, db, testnetRI)
 	prodHash := writeRouterInfoFileToNetDB(t, db, prodRI)
 
-	require.NoError(t, db.loadExistingRouterInfos())
+	require.NoError(t, db.loadExistingRouterInfos(context.Background()))
 
 	_, testnetLoaded := db.riCache.get(testnetHash)
 	assert.True(t, testnetLoaded, "testnet RouterInfo should load when netdb.net_id=3")

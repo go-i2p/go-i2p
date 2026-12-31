@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"time"
 
 	"github.com/samber/oops"
 
@@ -19,6 +20,16 @@ import (
 // before blocking on the mainloop's startup-error channel.
 // See also [Router], [CreateRouter].
 func (r *Router) Start() error {
+	return r.StartWithContext(context.Background())
+}
+
+// StartWithContext is Start, but gives up when ctx is cancelled before the
+// router is up. It then stops what was already started and returns
+// ErrStartInterrupted. Once it has returned nil, ctx has no effect.
+func (r *Router) StartWithContext(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ErrStartInterrupted
+	}
 	r.runMux.Lock()
 
 	if err := r.validateSubsystems(); err != nil {
@@ -53,7 +64,7 @@ func (r *Router) Start() error {
 	// Stop() can proceed if called while we wait.
 	r.runMux.Unlock()
 
-	return r.awaitStartupResult()
+	return r.awaitStartupResult(ctx)
 }
 
 // validateSubsystems checks that CreateRouter has fully initialized the router.
@@ -133,65 +144,80 @@ func (r *Router) initializeRouterInfoProvider() {
 // launchMainloop starts the main event loop in a tracked goroutine.
 func (r *Router) launchMainloop() {
 	r.startupErr = make(chan error, 1)
+	startupDone := make(chan struct{})
+	r.startupDone = startupDone
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		r.mainloop()
+		r.mainloop(startupDone)
 	}()
 }
 
-// awaitStartupResult blocks until the mainloop reports startup success or failure,
-// or until the router context is cancelled (e.g. by Stop()).
-func (r *Router) awaitStartupResult() error {
+// startAbortJoinTimeout bounds the wait for goroutines after a start that did
+// not succeed. Readers of open transport sessions only end with Close.
+const startAbortJoinTimeout = time.Second
+
+// awaitStartupResult blocks until the mainloop reports startup success or
+// failure, or until ctx or the router context is cancelled (e.g. by Stop()).
+// Unless the start succeeded, all subsystems are down when it returns.
+func (r *Router) awaitStartupResult(ctx context.Context) error {
+	var err error
 	select {
-	case err := <-r.startupErr:
-		if err != nil {
-			log.WithError(err).WithFields(logger.Fields{
-				"at":     "(Router) Start",
-				"phase":  "startup",
-				"reason": "startup-critical subsystem failed",
-			}).Error("router startup failed")
-			return err
-		}
+	case err = <-r.startupErr:
+	case <-ctx.Done():
+		err = ErrStartInterrupted
+	case <-r.ctx.Done():
+		err = ErrStartInterrupted
+	}
+	if err == nil {
+		r.logStarted()
+		return nil
+	}
+
+	fields := logger.Fields{"at": "(Router) Start", "phase": "startup"}
+	if ctx.Err() != nil || r.ctx.Err() != nil {
+		err = ErrStartInterrupted
+		log.WithFields(fields).Warn("router startup interrupted by shutdown")
+	} else {
+		log.WithError(err).WithFields(fields).Error("router startup failed")
+	}
+	r.abortStart()
+	return err
+}
+
+// abortStart stops what a failed or interrupted start has started. If another
+// Stop is already doing that, it waits for it.
+func (r *Router) abortStart() {
+	stopped := r.Stopped()
+	ctx, cancel := context.WithTimeout(context.Background(), startAbortJoinTimeout)
+	defer cancel()
+	if err := r.StopWithContext(ctx); err != nil {
+		log.WithError(err).WithField("at", "(Router) Start").Debug("goroutines still running after the aborted start")
+	}
+	<-stopped
+}
+
+// logStarted logs the successful start and the modes that limit the router.
+func (r *Router) logStarted() {
+	log.WithFields(logger.Fields{
+		"at":     "(Router) Start",
+		"phase":  "running",
+		"reason": "all startup-critical subsystems initialized",
+	}).Info("router started successfully")
+	if r.cfg != nil && r.cfg.Testnet {
 		log.WithFields(logger.Fields{
 			"at":     "(Router) Start",
 			"phase":  "running",
-			"reason": "all startup-critical subsystems initialized",
-		}).Info("router started successfully")
-		if r.cfg != nil && r.cfg.Testnet {
-			log.WithFields(logger.Fields{
-				"at":     "(Router) Start",
-				"phase":  "running",
-				"reason": "testnet mode active",
-				"floor":  noPeerFloor,
-			}).Info("router is in testnet mode: no bootstrap peer floor, startup is not gated on NetDB size")
-		}
-		if r.cfg != nil && r.cfg.Hidden {
-			log.WithFields(logger.Fields{
-				"at":     "(Router) Start",
-				"phase":  "running",
-				"reason": "hidden mode active",
-				"caps":   "NUH (no transit, no inbound from network)",
-			}).Info("router is in hidden mode: refusing transit, publishing no transport addresses")
-		}
-		return nil
-	case <-func() <-chan struct{} {
-		if r.ctx != nil {
-			return r.ctx.Done()
-		}
-		ch := make(chan struct{})
-		return ch
-	}():
-		if r.ctx != nil && r.ctx.Err() != nil {
-			log.WithFields(logger.Fields{
-				"at":     "(Router) Start",
-				"phase":  "startup",
-				"reason": "startup interrupted by shutdown",
-			}).Warn("router startup interrupted by shutdown")
-			return r.ctx.Err()
-		}
-		// Context was nil when select started; startupErr must have fired.
-		// This branch is unreachable in practice but kept for completeness.
-		return oops.Errorf("router startup interrupted")
+			"reason": "testnet mode active",
+			"floor":  noPeerFloor,
+		}).Info("router is in testnet mode: no bootstrap peer floor, startup is not gated on NetDB size")
+	}
+	if r.cfg != nil && r.cfg.Hidden {
+		log.WithFields(logger.Fields{
+			"at":     "(Router) Start",
+			"phase":  "running",
+			"reason": "hidden mode active",
+			"caps":   "NUH (no transit, no inbound from network)",
+		}).Info("router is in hidden mode: refusing transit, publishing no transport addresses")
 	}
 }
