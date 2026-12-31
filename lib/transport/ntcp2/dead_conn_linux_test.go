@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/go-i2p/logger"
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,28 @@ func TestNewSession_LimitsUnackedData(t *testing.T) {
 	}
 }
 
+// dropAllSegments makes the system drop everything that arrives for conn before
+// TCP sees it, by expecting MD5 signatures the other side does not send. Unlike
+// a socket filter, this needs no privileges on newer kernels.
+func dropAllSegments(t *testing.T, conn net.Conn) {
+	t.Helper()
+	sig := struct {
+		family            uint16
+		port              uint16
+		addr              [4]byte
+		_                 [120]byte
+		flags, prefixSize uint8
+		keySize           uint16
+		_                 uint32
+		key               [80]byte
+	}{family: syscall.AF_INET, keySize: 1}
+	copy(sig.addr[:], tcpConnOf(conn).RemoteAddr().(*net.TCPAddr).IP.To4())
+	onSocket(t, conn, func(fd int) error {
+		option := unsafe.Slice((*byte)(unsafe.Pointer(&sig)), unsafe.Sizeof(sig))
+		return syscall.SetsockoptString(fd, syscall.IPPROTO_TCP, syscall.TCP_MD5SIG, string(option))
+	})
+}
+
 // TestSession_ClosesWhenPeerVanishes verifies that a session ends when its peer
 // stops acknowledging without closing the connection.
 func TestSession_ClosesWhenPeerVanishes(t *testing.T) {
@@ -59,10 +82,7 @@ func TestSession_ClosesWhenPeerVanishes(t *testing.T) {
 	t.Cleanup(func() { _ = session.Close() })
 	require.NoError(t, limitUnacked(dialed, time.Second))
 
-	// A filter that accepts no bytes drops all segments before TCP sees them.
-	onSocket(t, accepted, func(fd int) error {
-		return syscall.AttachLsf(fd, []syscall.SockFilter{*syscall.LsfStmt(syscall.BPF_RET|syscall.BPF_K, 0)})
-	})
+	dropAllSegments(t, accepted)
 	require.NoError(t, session.QueueSendI2NP(i2np.NewDataMessage([]byte("lost"))))
 
 	waitUntil(t, 30*time.Second, "the session to end", func() bool { return !session.IsAlive() })
