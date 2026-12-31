@@ -393,9 +393,10 @@ func (rsp *routerStatsProvider) collectNetDBStats(stats *RouterInfoStats) {
 	}
 
 	stats.KnownPeers = netdbReader.GetRouterInfoCount()
-	stats.ActivePeersCount = netdbReader.GetActivePeerCount()
-	stats.FastPeersCount = netdbReader.GetFastPeerCount()
-	stats.HighCapacityPeersCount = netdbReader.GetHighCapacityPeerCount()
+	peers := concreteNetDB.GetPeerCounts()
+	stats.ActivePeersCount = peers.Active
+	stats.FastPeersCount = peers.Fast
+	stats.HighCapacityPeersCount = peers.HighCapacity
 
 	storeStats := concreteNetDB.GetRouterInfoStoreStats()
 	stats.RouterInfoAcceptCount = storeStats.AcceptedCount

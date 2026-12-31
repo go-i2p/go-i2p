@@ -208,3 +208,21 @@ func TestMultiplePeerClassifications(t *testing.T) {
 	assert.Equal(t, 1, db.GetFastPeerCount(), "Should be fast")
 	assert.Equal(t, 1, db.GetHighCapacityPeerCount(), "Should be high capacity")
 }
+
+// TestGetPeerCounts tests that one pass counts every class, and only peers that are in the cache
+func TestGetPeerCounts(t *testing.T) {
+	db, fast, slow, stale := setupPeerClassificationDB(t, 110, 120, 130)
+	unknown := testPeerHash(140)
+
+	now := time.Now()
+	for hash, stats := range map[common.Hash]*PeerStats{
+		fast:    {SuccessCount: 5, TotalAttempts: 5, LastSuccess: now, AvgResponseTimeMs: 200},
+		slow:    {SuccessCount: 4, TotalAttempts: 5, LastSuccess: now.Add(-2 * time.Hour), AvgResponseTimeMs: 900},
+		stale:   {SuccessCount: 20, TotalAttempts: 23, LastSuccess: now, AvgResponseTimeMs: 300, ConsecutiveFails: 3},
+		unknown: {SuccessCount: 5, TotalAttempts: 5, LastSuccess: now, AvgResponseTimeMs: 200},
+	} {
+		db.PeerTracker.stats[hash] = stats
+	}
+
+	assert.Equal(t, PeerCounts{Active: 2, Fast: 2, HighCapacity: 2}, db.GetPeerCounts())
+}

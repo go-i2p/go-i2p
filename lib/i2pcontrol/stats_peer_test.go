@@ -255,3 +255,24 @@ func TestGetRouterInfo_PeerStats_VariedQuality(t *testing.T) {
 	// High capacity peers: >= 80% success rate, < 1000ms, not stale (0-4)
 	assert.Equal(t, 5, stats.HighCapacityPeersCount, "Expected 5 high-capacity peers")
 }
+
+// TestGetRouterInfo_PeerStats_OnePass tests that the peers are counted without copying the
+// statistics of every peer for every class
+func TestGetRouterInfo_PeerStats_OnePass(t *testing.T) {
+	db := netdb.NewStdNetDB(t.TempDir())
+	require.NoError(t, db.Create())
+	defer db.Stop()
+
+	const peers = 250
+	for i := range peers {
+		hash := testHash(byte(i))
+		db.TestInsertRouterInfo(hash, netdb.Entry{})
+		db.PeerTracker.RecordAttempt(hash)
+		db.PeerTracker.RecordSuccess(hash, 100)
+	}
+	provider := NewRouterStatsProvider(&mockRouterAccessForPeerStats{netdb: db}, "0.1.0-test")
+	require.Equal(t, peers, provider.GetRouterInfo().ActivePeersCount)
+
+	allocs := testing.AllocsPerRun(10, func() { provider.GetRouterInfo() })
+	assert.Less(t, allocs, float64(peers), "allocations must not grow with the number of peers")
+}

@@ -1985,35 +1985,59 @@ func (db *StdNetDB) IsFloodfill() bool {
 	return cfg.NetDB.FloodfillEnabled
 }
 
+// PeerCounts holds how many known peers fall into each class. A peer can be in
+// several classes.
+type PeerCounts struct {
+	Active       int
+	Fast         int
+	HighCapacity int
+}
+
+// GetPeerCounts counts the peers of every class in one pass over the peers that
+// have been tried. Peers without a RouterInfo in the cache are not counted.
+func (db *StdNetDB) GetPeerCounts() PeerCounts {
+	var counts PeerCounts
+	if db.PeerTracker == nil {
+		return counts
+	}
+
+	hourAgo := time.Now().Add(-StalenessCheckWindow)
+
+	db.riCache.mu.RLock()
+	defer db.riCache.mu.RUnlock()
+	db.PeerTracker.mu.RLock()
+	defer db.PeerTracker.mu.RUnlock()
+
+	for hash, stats := range db.PeerTracker.stats {
+		if _, known := db.riCache.entries[hash]; !known {
+			continue
+		}
+		if stats.LastSuccess.After(hourAgo) {
+			counts.Active++
+		}
+		if stats.isFast() {
+			counts.Fast++
+		}
+		if stats.isHighCapacity() && !db.PeerTracker.isLikelyStaleLocked(stats, hash) {
+			counts.HighCapacity++
+		}
+	}
+
+	log.WithFields(logger.Fields{
+		"active_peers":        counts.Active,
+		"fast_peers":          counts.Fast,
+		"high_capacity_peers": counts.HighCapacity,
+	}).Debug("Counted peers")
+
+	return counts
+}
+
 // GetActivePeerCount returns the number of peers with successful connections in the last hour.
 // Active peers are those we have successfully communicated with recently, indicating they are
 // currently online and reachable. This is useful for monitoring network connectivity and
 // determining the health of our peer connections.
 func (db *StdNetDB) GetActivePeerCount() int {
-	if db.PeerTracker == nil {
-		return 0
-	}
-
-	hourAgo := time.Now().Add(-StalenessCheckWindow)
-	count := 0
-
-	// Iterate through all tracked peers and count those with recent successful connections
-	db.riCache.mu.RLock()
-	defer db.riCache.mu.RUnlock()
-
-	for hash := range db.riCache.entries {
-		stats := db.PeerTracker.GetStats(hash)
-		if stats != nil && !stats.LastSuccess.IsZero() && stats.LastSuccess.After(hourAgo) {
-			count++
-		}
-	}
-
-	log.WithFields(logger.Fields{
-		"active_peers": count,
-		"threshold":    "1 hour",
-	}).Debug("Counted active peers")
-
-	return count
+	return db.GetPeerCounts().Active
 }
 
 // GetFastPeerCount returns the number of peers with low latency (fast response times).
@@ -2023,34 +2047,7 @@ func (db *StdNetDB) GetActivePeerCount() int {
 // - Average response time < 500ms
 // - Minimum 3 successful connections for statistical significance
 func (db *StdNetDB) GetFastPeerCount() int {
-	if db.PeerTracker == nil {
-		return 0
-	}
-
-	const fastThresholdMs = 500
-	const minAttempts = 3
-	count := 0
-
-	db.riCache.mu.RLock()
-	defer db.riCache.mu.RUnlock()
-
-	for hash := range db.riCache.entries {
-		stats := db.PeerTracker.GetStats(hash)
-		if stats != nil &&
-			stats.TotalAttempts >= minAttempts &&
-			stats.AvgResponseTimeMs > 0 &&
-			stats.AvgResponseTimeMs < fastThresholdMs {
-			count++
-		}
-	}
-
-	log.WithFields(logger.Fields{
-		"fast_peers":   count,
-		"threshold_ms": fastThresholdMs,
-		"min_attempts": minAttempts,
-	}).Debug("Counted fast peers")
-
-	return count
+	return db.GetPeerCounts().Fast
 }
 
 // GetHighCapacityPeerCount returns the number of high-capacity peers.
@@ -2062,43 +2059,7 @@ func (db *StdNetDB) GetFastPeerCount() int {
 // - Average response time < 1000ms (1 second)
 // - Not marked as stale
 func (db *StdNetDB) GetHighCapacityPeerCount() int {
-	if db.PeerTracker == nil {
-		return 0
-	}
-
-	const minSuccessRate = 0.80
-	const maxResponseMs = 1000
-	const minAttempts = 5
-	count := 0
-
-	db.riCache.mu.RLock()
-	defer db.riCache.mu.RUnlock()
-
-	for hash := range db.riCache.entries {
-		stats := db.PeerTracker.GetStats(hash)
-		if stats == nil || stats.TotalAttempts < minAttempts {
-			continue
-		}
-
-		successRate := float64(stats.SuccessCount) / float64(stats.TotalAttempts)
-		isStale := db.PeerTracker.IsLikelyStale(hash)
-
-		if successRate >= minSuccessRate &&
-			stats.AvgResponseTimeMs > 0 &&
-			stats.AvgResponseTimeMs < maxResponseMs &&
-			!isStale {
-			count++
-		}
-	}
-
-	log.WithFields(logger.Fields{
-		"high_capacity_peers": count,
-		"min_success_rate":    minSuccessRate,
-		"max_response_ms":     maxResponseMs,
-		"min_attempts":        minAttempts,
-	}).Debug("Counted high-capacity peers")
-
-	return count
+	return db.GetPeerCounts().HighCapacity
 }
 
 // riRefreshCooldownDuration is the minimum time between RouterInfo cache
