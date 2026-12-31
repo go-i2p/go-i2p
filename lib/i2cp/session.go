@@ -1774,6 +1774,9 @@ func (s *Session) Stop() {
 		s.maintWg.Wait()
 
 		s.closeGarlicSessions()
+		if s.clientNetDB != nil {
+			s.clientNetDB.Stop()
+		}
 
 		// Drain incoming message queue. Bound the drain by the channel
 		// capacity so a producer racing with Stop (which observed

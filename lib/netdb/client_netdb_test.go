@@ -4,9 +4,14 @@
 package netdb
 
 import (
+	"context"
+	"os"
 	"testing"
 
+	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/lease_set"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestClientNetDB_Isolation tests that ClientNetDB only exposes LeaseSet operations.
@@ -66,4 +71,24 @@ func TestClientNetDB_SharedStdNetDB(t *testing.T) {
 	// Both should be able to initialize the same database
 	assert.NoError(t, clientDB.Ensure())
 	assert.NoError(t, routerDB.Ensure())
+}
+
+// TestClientNetDB_StopInMemory verifies that stopping an in-memory database
+// writes no files, and that late lookups and a second Stop neither hang nor panic.
+func TestClientNetDB_StopInMemory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	stdDB := NewStdNetDB("")
+	clientDB := NewClientNetDB(stdDB)
+	stdDB.lsCache.entries[common.Hash{1}] = Entry{LeaseSet: &lease_set.LeaseSet{}}
+
+	clientDB.Stop()
+	clientDB.Stop()
+
+	assert.ErrorIs(t, stdDB.ctx.Err(), context.Canceled)
+	_, ok := <-clientDB.GetLeaseSet(common.Hash{2})
+	assert.False(t, ok)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, files)
 }

@@ -32,6 +32,12 @@ func NewClientNetDB(db *StdNetDB) *ClientNetDB {
 	}
 }
 
+// Stop ends the background expiration cleaner of the underlying database.
+// Nothing is written to disk.
+func (c *ClientNetDB) Stop() {
+	c.db.Stop()
+}
+
 // GetLeaseSet retrieves a LeaseSet by its hash.
 // Returns a channel that yields the LeaseSet if found, nil if not found or expired.
 func (c *ClientNetDB) GetLeaseSet(hash common.Hash) chan lease_set.LeaseSet {
