@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	noise "github.com/go-i2p/go-noise"
 	"github.com/go-i2p/go-noise/ntcp2"
 	"github.com/samber/oops"
 )
@@ -154,9 +155,13 @@ func handshakeSourceKey(addr net.Addr) string {
 	for addr != nil {
 		// Unwrap the layers go-noise puts between the socket and the transport:
 		// *ntcp2.Conn -> *ntcp2.Addr (which carries a placeholder router hash in
-		// String()) -> *net.TCPAddr.
+		// String()) -> *noise.NoiseAddr -> *net.TCPAddr.
 		if na, ok := addr.(*ntcp2.Addr); ok {
 			addr = na.UnderlyingAddr()
+			continue
+		}
+		if na, ok := addr.(*noise.NoiseAddr); ok {
+			addr = na.Underlying()
 			continue
 		}
 		if tcp, ok := addr.(*net.TCPAddr); ok {
