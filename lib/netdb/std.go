@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-i2p/logger"
@@ -37,6 +38,13 @@ type StdNetDB struct {
 	// Generic entry caches for RouterInfos and LeaseSets
 	riCache *entryCache
 	lsCache *entryCache
+
+	// riUpdateMu makes the comparison with the cached RouterInfo and the
+	// replacement one step. Readers of riCache do not wait for it.
+	riUpdateMu sync.Mutex
+
+	// riLoad is the load of the RouterInfo files, nil when none is running.
+	riLoad atomic.Pointer[routerInfoLoad]
 
 	// ownLeaseSets tracks hashes of LeaseSets created locally by I2CP sessions.
 	// These are stored for local re-publication but NOT served to external lookups.
@@ -605,34 +613,7 @@ func (db *StdNetDB) parseAndCacheRouterInfo(hash common.Hash, data []byte) (rout
 		return router_info.RouterInfo{}, oops.Errorf("failed to parse RouterInfo: %w", err)
 	}
 
-	// Add to cache, or replace if newer
-	if entry, ok := db.riCache.get(hash); ok {
-		// Compare timestamps: only replace if the new entry is strictly newer
-		if entry.RouterInfo != nil {
-			existPub := entry.RouterInfo.Published()
-			newPub := ri.Published()
-			if existPub != nil && newPub != nil && !newPub.Time().After(existPub.Time()) {
-				log.WithFields(logger.Fields{
-					"at":     "StdNetDB.parseAndCacheRouterInfo",
-					"reason": "existing_entry_same_or_newer",
-				}).Debug("skipping RouterInfo update — cached version is same or newer")
-				return ri, nil
-			}
-		}
-		log.WithFields(logger.Fields{
-			"at":     "StdNetDB.parseAndCacheRouterInfo",
-			"reason": "replacing_stale_entry",
-		}).Debug("replacing stale RouterInfo in memory cache")
-	} else {
-		log.WithFields(logger.Fields{
-			"at":     "StdNetDB.parseAndCacheRouterInfo",
-			"reason": "new_entry",
-		}).Debug("adding RouterInfo to memory cache")
-	}
-	db.riCache.put(hash, Entry{
-		RouterInfo: &ri,
-	})
-
+	db.addRouterInfoToCache(hash, ri)
 	return ri, nil
 }
 
@@ -916,6 +897,11 @@ func (db *StdNetDB) Reseed(b bootstrap.Bootstrap, minRouters int) (err error) {
 // ReseedWithContext performs a reseed with cancellation support.
 // Returns error if reseed failed or the context is canceled.
 func (db *StdNetDB) ReseedWithContext(ctx context.Context, b bootstrap.Bootstrap, minRouters int) (err error) {
+	if db.Size() <= minRouters {
+		if err := db.waitForRouterInfos(ctx); err != nil {
+			return err
+		}
+	}
 	if !db.isReseedRequired(minRouters) {
 		return nil
 	}
@@ -1116,25 +1102,26 @@ func verifyRouterInfoHash(key common.Hash, ri router_info.RouterInfo) error {
 
 // addRouterInfoToCache adds a RouterInfo entry to the in-memory cache.
 // If an entry already exists, it is replaced only if the new RouterInfo
-// has a more recent Published timestamp. Returns true if the entry was
-// added or updated.
+// has a more recent Published timestamp. The expiration time is set with it.
+// Returns true if the entry was added or updated.
 func (db *StdNetDB) addRouterInfoToCache(key common.Hash, ri router_info.RouterInfo) bool {
-	if existing, exists := db.riCache.get(key); exists {
-		// Replace only if the new entry is newer.
-		if existing.RouterInfo != nil {
-			existPub := existing.RouterInfo.Published()
-			newPub := ri.Published()
-			if existPub != nil && newPub != nil && !newPub.Time().After(existPub.Time()) {
-				log.WithField("hash", key).Debug("RouterInfo already exists with same or newer timestamp, skipping")
-				return false
-			}
+	published := ri.Published()
+	db.riUpdateMu.Lock()
+	defer db.riUpdateMu.Unlock()
+
+	if existing, _ := db.riCache.get(key); existing.RouterInfo != nil {
+		existPub := existing.RouterInfo.Published()
+		if existPub != nil && published != nil && !published.Time().After(existPub.Time()) {
+			log.WithField("hash", key).Debug("RouterInfo already exists with same or newer timestamp, skipping")
+			return false
 		}
 		log.WithField("hash", key).Debug("Replacing stale RouterInfo with newer version")
 	}
 
-	db.riCache.put(key, Entry{
-		RouterInfo: &ri,
-	})
+	db.riCache.put(key, Entry{RouterInfo: &ri})
+	if published != nil && !published.Time().IsZero() {
+		db.riCache.setExpiry(key, published.Time().Add(RouterInfoMaxAge))
+	}
 	return true
 }
 
@@ -1224,6 +1211,7 @@ func (db *StdNetDB) storeRouterInfoFromMessageInternal(key common.Hash, data []b
 		return err
 	}
 
+	db.loadStoredRouterInfo(key)
 	if err := db.admitRouterInfoIntroduction(key, ri, source); err != nil {
 		db.routerInfoStoreStats.rejectedAdmissionCount.Add(1)
 		return err
@@ -1254,6 +1242,7 @@ func (db *StdNetDB) storeRouterInfoLocalInternal(hash common.Hash, data []byte) 
 		return err
 	}
 
+	db.loadStoredRouterInfo(hash)
 	if !db.addRouterInfoToCache(hash, ri) {
 		db.routerInfoStoreStats.duplicateOrStaleCount.Add(1)
 		return nil
@@ -1544,89 +1533,6 @@ func (db *StdNetDB) Ensure() (err error) {
 	return err
 }
 
-// loadExistingRouterInfos scans the NetDB directory and loads all RouterInfo files into memory.
-func (db *StdNetDB) loadExistingRouterInfos() error {
-	basePath := db.Path()
-	loaded := 0
-	errors := 0
-
-	log.WithField("path", basePath).Info("Loading existing RouterInfos from NetDB")
-
-	// First, check the root directory (some implementations store files there)
-	loaded, errors = db.scanDirectoryForRouterInfos(basePath, loaded, errors)
-
-	// Walk through all r* subdirectories in the skiplist
-	for _, c := range base64.I2PEncodeAlphabet {
-		dirPath := filepath.Join(basePath, fmt.Sprintf("r%c", c))
-		loaded, errors = db.scanDirectoryForRouterInfos(dirPath, loaded, errors)
-	}
-
-	log.WithFields(logger.Fields{
-		"loaded": loaded,
-		"errors": errors,
-		"total":  loaded + errors,
-	}).Info("Completed loading RouterInfos from NetDB")
-
-	return nil
-}
-
-// scanDirectoryForRouterInfos scans a single directory for RouterInfo files and loads them into memory
-// scanDirectoryForRouterInfos scans a directory for RouterInfo files and loads them into memory.
-// Returns the updated count of successfully loaded files and error count.
-func (db *StdNetDB) scanDirectoryForRouterInfos(dirPath string, loaded, errors int) (int, int) {
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		// Skip if directory doesn't exist or can't be read
-		return loaded, errors
-	}
-
-	for _, entry := range entries {
-		loadedOne, hadError := db.processRouterInfoEntry(dirPath, entry)
-		if loadedOne {
-			loaded++
-		}
-		if hadError {
-			errors++
-		}
-	}
-
-	return loaded, errors
-}
-
-// processRouterInfoEntry processes a single directory entry and attempts to load it as a RouterInfo.
-// Returns whether a RouterInfo was successfully loaded and whether an error occurred.
-func (db *StdNetDB) processRouterInfoEntry(dirPath string, entry os.DirEntry) (loaded, hadError bool) {
-	if !db.isValidRouterInfoFile(entry) {
-		return false, false
-	}
-
-	hash, err := db.extractHashFromFilename(entry.Name())
-	if err != nil {
-		log.WithError(err).WithField("filename", entry.Name()).Debug("Failed to decode hash from filename")
-		return false, true
-	}
-
-	if db.isRouterInfoAlreadyLoaded(hash) {
-		return false, false
-	}
-
-	filePath := filepath.Join(dirPath, entry.Name())
-	ri, err := db.loadAndParseRouterInfo(filePath)
-	if err != nil {
-		log.WithError(err).WithField("file", filePath).Debug("Failed to load RouterInfo")
-		return false, true
-	}
-
-	contentHash, err := db.computeRouterInfoHash(ri, filePath)
-	if err != nil {
-		log.WithError(err).WithField("file", filePath).Debug("Failed to compute RouterInfo hash")
-		return false, true
-	}
-
-	db.storeRouterInfo(contentHash, ri)
-	return true, false
-}
-
 // isValidRouterInfoFile checks if a directory entry is a valid RouterInfo file.
 func (db *StdNetDB) isValidRouterInfoFile(entry os.DirEntry) bool {
 	if entry.IsDir() {
@@ -1701,29 +1607,6 @@ func (db *StdNetDB) loadAndParseRouterInfo(filePath string) (*router_info.Router
 	}
 
 	return entry.RouterInfo, nil
-}
-
-// computeRouterInfoHash computes the identity hash from a RouterInfo's content.
-func (db *StdNetDB) computeRouterInfoHash(ri *router_info.RouterInfo, filePath string) (common.Hash, error) {
-	var contentHash common.Hash
-
-	identHash, err := ri.IdentHash()
-	if err != nil {
-		return contentHash, err
-	}
-
-	identHashBytes := identHash.Bytes()
-	copy(contentHash[:], identHashBytes[:])
-
-	return contentHash, nil
-}
-
-// storeRouterInfo adds a RouterInfo to the in-memory cache.
-func (db *StdNetDB) storeRouterInfo(hash common.Hash, ri *router_info.RouterInfo) {
-	db.riCache.put(hash, Entry{
-		RouterInfo: ri,
-	})
-	db.trackRouterInfoPublishedDate(hash, *ri)
 }
 
 // leaseSetLoadCounts tracks the running totals during LeaseSet loading.

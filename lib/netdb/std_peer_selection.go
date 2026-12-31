@@ -828,6 +828,7 @@ func logConnectedBias(connectedCount, otherCount, requested int) {
 //   - Slice of RouterInfo for closest floodfill routers (may be less than count if insufficient floodfills available)
 //   - Error if no floodfill routers are available in NetDB
 func (db *StdNetDB) SelectFloodfillRouters(targetHash common.Hash, count int) ([]router_info.RouterInfo, error) {
+	db.loadRouterInfosNear(targetHash)
 	log.WithFields(logger.Fields{
 		"target_hash": logutil.HashPrefixPlain(targetHash),
 		"count":       count,
