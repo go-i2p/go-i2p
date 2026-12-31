@@ -399,6 +399,22 @@ func (pt *PeerTracker) GetSuccessRate(hash common.Hash) float64 {
 	return float64(stats.SuccessCount) / float64(stats.TotalAttempts)
 }
 
+// isFast reports an average response time under 500ms over at least 3 attempts.
+func (s *PeerStats) isFast() bool {
+	const thresholdMs, minAttempts = 500, 3
+	return s.TotalAttempts >= minAttempts &&
+		s.AvgResponseTimeMs > 0 && s.AvgResponseTimeMs < thresholdMs
+}
+
+// isHighCapacity reports a success rate of at least 80% and an average response
+// time under 1000ms over at least 5 attempts.
+func (s *PeerStats) isHighCapacity() bool {
+	const minSuccessRate, maxResponseMs, minAttempts = 0.80, 1000, 5
+	return s.TotalAttempts >= minAttempts &&
+		float64(s.SuccessCount)/float64(s.TotalAttempts) >= minSuccessRate &&
+		s.AvgResponseTimeMs > 0 && s.AvgResponseTimeMs < maxResponseMs
+}
+
 // IsLikelyStale determines if a peer is likely offline/stale based on failure patterns.
 // A peer is considered stale if:
 // - It has 3+ consecutive failures, OR
@@ -413,6 +429,11 @@ func (pt *PeerTracker) IsLikelyStale(hash common.Hash) bool {
 		return false // No data - assume peer is fine
 	}
 
+	return pt.isLikelyStaleLocked(stats, hash)
+}
+
+// isLikelyStaleLocked is IsLikelyStale for callers that hold pt.mu.
+func (pt *PeerTracker) isLikelyStaleLocked(stats *PeerStats, hash common.Hash) bool {
 	// Define the checks to perform on the peer.
 	// All checks have the same signature: func(*PeerStats, common.Hash) bool
 	checks := []func(*PeerStats, common.Hash) bool{
