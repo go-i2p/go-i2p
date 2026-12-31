@@ -47,7 +47,9 @@ type BootstrapConfig struct {
 	// These paths are populated at runtime based on the operating system.
 	LocalNetDBPaths []string
 	// MinReseedServers is the minimum number of successful reseed servers required.
-	// If fewer servers respond successfully, the reseed operation fails.
+	// If fewer servers respond successfully, the reseed operation fails. With the
+	// default value one server is enough when every other server was asked and
+	// gave no usable answer, except with the "intersection" strategy.
 	// Default: DefaultMinReseedServers (2), matching Java I2P MIN_RESEED_SERVERS
 	// for enhanced security through multi-server confirmation.
 	MinReseedServers int

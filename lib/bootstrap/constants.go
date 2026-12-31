@@ -124,10 +124,19 @@ const (
 	minReseedFileSizeBytes = 100
 
 	// maxConcurrentReseedServers is how many reseed servers are contacted at once.
-	// The cap keeps a bootstrap with many configured servers from flooding the
+	// More are added only while none of them responds, see reseedHedgeDelay. The
+	// cap keeps a bootstrap with many configured servers from flooding the
 	// network — and from revealing the full server list in one burst — while still
 	// finishing promptly.
 	maxConcurrentReseedServers = 3
+
+	// reseedHedgeDelay is how long the servers asked so far may be silent before
+	// more are asked.
+	reseedHedgeDelay = 2 * time.Second
+
+	// reseedSecondSourceGrace is how long a single good answer waits for a second
+	// one after every server was asked.
+	reseedSecondSourceGrace = 3 * time.Second
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
