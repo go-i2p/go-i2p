@@ -678,21 +678,12 @@ func (s *NTCP2Session) processNextInboundMessageFromBlocks(unframer *BlockUnfram
 		return s.handleReadResult(err)
 	}
 
-	if !s.allowInboundMessage(msg) {
+	// While this waits nothing is read, so TCP slows the peer down.
+	if s.WaitInbound(msg) != nil {
 		return false
 	}
 
 	return s.queueReceivedMessage(msg)
-}
-
-func (s *NTCP2Session) allowInboundMessage(msg i2np.Message) bool {
-	if s.InboundLimiter().Allow() {
-		return true
-	}
-	s.Logger().WithField("message_type", msg.Type()).Warn("Inbound I2NP rate limit exceeded, closing session")
-	// setError schedules the teardown itself; no separate Close here.
-	s.setError(oops.Errorf("inbound I2NP rate limit exceeded"))
-	return false
 }
 
 // handleReadResult evaluates a read error and returns true if the loop should continue
