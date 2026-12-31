@@ -16,6 +16,16 @@ const (
 	// answer, Java I2P and go-i2p about 2.
 	minPathAckTimeout = 8 * time.Second
 	maxPathAckTimeout = 15 * time.Second
+	// pathAckInterval is how long an acknowledged path is used before the
+	// destination is asked to acknowledge a message again.
+	pathAckInterval = 3 * time.Second
+	// pathAckRepeat is how often a destination is asked while its acknowledgement
+	// for the path in use is awaited.
+	pathAckRepeat = 500 * time.Millisecond
+	// minPathAckWait is the least time to wait for an acknowledgement before
+	// other paths are tried too. A SYN is repeated after 3 seconds, which should
+	// already go another way.
+	minPathAckWait = 2500 * time.Millisecond
 	// pathFailureTTL is how long a path that lost messages is avoided.
 	pathFailureTTL = 10 * time.Minute
 	// pathIdleTTL is when the path to a destination is forgotten.
@@ -46,6 +56,7 @@ type destinationPath struct {
 	path     sendPath               // path in use, if kept
 	kept     bool                   // whether the destination acknowledged a message on path
 	ackedAt  time.Time              // last acknowledgement on path
+	askedAt  time.Time              // last request on path
 	asked    map[sendPath]time.Time // first request on each path since its last acknowledgement
 	failed   map[sendPath]time.Time // paths that lost messages
 	lastUsed time.Time
@@ -54,13 +65,19 @@ type destinationPath struct {
 	ackVariance time.Duration // how much that time varies
 }
 
-// ackTimeout is how long to wait for an acknowledgement, and how long an
-// acknowledged path is used before the destination is asked again.
+// ackTimeout is how long to wait for an acknowledgement.
 func (d *destinationPath) ackTimeout() time.Duration {
 	if d.ackTime == 0 {
 		return maxPathAckTimeout
 	}
 	return min(max(2*d.ackTime+4*d.ackVariance, minPathAckTimeout), maxPathAckTimeout)
+}
+
+// overdue reports whether the acknowledgement for the path in use takes longer than
+// usual.
+func (d *destinationPath) overdue(now time.Time) bool {
+	askedAt, asked := d.asked[d.path]
+	return asked && now.Sub(askedAt) >= min(max(d.ackTime+4*d.ackVariance, minPathAckWait), minPathAckTimeout)
 }
 
 // measured adds the time that an acknowledgement took to the average, with the
@@ -78,8 +95,9 @@ func (d *destinationPath) measured(took time.Duration) {
 }
 
 // sendPaths keeps the messages of a session on paths that the destinations
-// acknowledge. Until one is acknowledged, messages are spread over all of them, so
-// that a dead one doesn't lose everything sent to a destination.
+// acknowledge. Until one is acknowledged, and while an acknowledgement is overdue,
+// messages are spread over all of them, so that a dead one doesn't lose everything
+// sent to a destination.
 type sendPaths struct {
 	mu    sync.Mutex
 	dests map[common.Hash]*destinationPath
@@ -139,10 +157,14 @@ func (s *sendPaths) choose(dest common.Hash, tunnels []*tunnel.TunnelState, leas
 	if d.kept {
 		for _, t := range tunnels {
 			for _, lease := range leases {
-				if newSendPath(t, lease) == d.path {
-					_, asked := d.asked[d.path]
-					return t, lease, asked || now.Sub(d.ackedAt) >= d.ackTimeout()
+				if newSendPath(t, lease) != d.path {
+					continue
 				}
+				if d.overdue(now) {
+					t, lease = d.pick(tunnels, leases, now)
+					return t, lease, true
+				}
+				return t, lease, now.Sub(d.ackedAt) >= pathAckInterval && now.Sub(d.askedAt) >= pathAckRepeat
 			}
 		}
 	}
@@ -215,10 +237,14 @@ func (s *sendPaths) sent(dest common.Hash, path sendPath, ackRequested bool, now
 	if _, asked := d.asked[path]; !asked {
 		d.asked[path] = now
 	}
+	if d.path == path {
+		d.askedAt = now
+	}
 }
 
 // acked records that dest received a message sent on path at sentAt. The first path
-// that is acknowledged is used from then on.
+// that is acknowledged is used from then on, until its own acknowledgement is
+// overdue and another path is acknowledged.
 func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -227,14 +253,14 @@ func (s *sendPaths) acked(dest common.Hash, path sendPath, sentAt, now time.Time
 	if d == nil {
 		return
 	}
-	d.measured(now.Sub(sentAt))
 	_, asked := d.asked[path]
 	_, failed := d.failed[path]
-	delete(d.asked, path)
-	delete(d.failed, path)
-	if !d.kept && (asked || failed) {
+	if (!d.kept || d.overdue(now)) && (asked || failed) {
 		d.path, d.kept = path, true
 	}
+	d.measured(now.Sub(sentAt))
+	delete(d.asked, path)
+	delete(d.failed, path)
 	if d.kept && d.path == path {
 		d.ackedAt, d.answered = now, true
 	}
