@@ -136,6 +136,9 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 		return err
 	}
 
+	if resolver, ok := mr.leaseResolver.(*LeaseResolver); ok && req.Session.sendPaths.needsLookup(req.DestinationHash, time.Now()) {
+		resolver.RefreshNow(req.DestinationHash)
+	}
 	leases, leaseErr := mr.resolveDestinationLeases(req.Session, req.DestinationHash)
 	key := req.DestinationPubKey
 	if leaseErr == nil {

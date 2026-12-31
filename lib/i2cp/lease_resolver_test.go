@@ -330,4 +330,8 @@ func TestLeaseResolver_RefreshesLeaseSetInUse(t *testing.T) {
 	}
 	resolve()
 	assert.Never(t, func() bool { return len(fetcher.refreshes) > 0 }, 50*time.Millisecond, 10*time.Millisecond)
+
+	r.RefreshNow(createTestHash())
+	resolve()
+	assert.Eventually(t, func() bool { return len(fetcher.refreshes) > 0 }, 5*time.Second, 10*time.Millisecond)
 }

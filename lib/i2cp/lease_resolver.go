@@ -154,6 +154,16 @@ func (r *LeaseResolver) resolvedBefore(destHash common.Hash) bool {
 	return known
 }
 
+// RefreshNow makes the next use of destHash look up its LeaseSet again, no matter
+// when that was last done.
+func (r *LeaseResolver) RefreshNow(destHash common.Hash) {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	if _, known := r.refreshedAt[destHash]; known {
+		r.refreshedAt[destHash] = r.currentTime().Add(-leaseSetRefreshInterval)
+	}
+}
+
 // resolveStored returns the live leases of the LeaseSet the fetcher holds. It
 // returns errNoLiveLease if there is one but all its leases have expired.
 func (r *LeaseResolver) resolveStored(destHash common.Hash) ([]LeaseTarget, error) {
