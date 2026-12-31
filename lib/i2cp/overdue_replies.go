@@ -4,7 +4,6 @@ import (
 	"time"
 
 	common "github.com/go-i2p/common/data"
-	"github.com/go-i2p/crypto/types"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	noiseratchet "github.com/go-i2p/go-noise/ratchet"
 	"github.com/samber/oops"
@@ -58,12 +57,18 @@ func (mr *MessageRouter) sendOverdueReplies(session *Session) {
 }
 
 func (mr *MessageRouter) sendEmptyReply(session *Session, to noiseratchet.ResponseOwed) error {
-	// Sessions we opened are stored under the peer's destination hash, and those
-	// the peer opened under the hash of its key.
-	dest := common.Hash(to.PeerHash)
-	if to.PeerHash == types.SHA256(to.PeerKey[:]) {
-		var ok bool
-		if dest, ok = session.received.destinationOf(to.PeerHash); !ok {
+	var dest common.Hash
+	var known bool
+	err := session.WithGarlicSessions(func(g *i2np.GarlicSessionManager) error {
+		dest, known = g.OpenedTo(to.PeerHash)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !known {
+		// Sessions the peer opened are stored under the hash of its key.
+		if dest, known = session.received.destinationOf(to.PeerHash); !known {
 			return oops.Errorf("the peer did not say who it is")
 		}
 	}

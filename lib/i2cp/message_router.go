@@ -155,9 +155,10 @@ func (mr *MessageRouter) RouteOutboundMessage(req RouteRequest) error {
 	var usedPath atomic.Pointer[sendPath]
 	var onAck func()
 	if askAck {
+		sentAt := time.Now()
 		onAck = func() {
 			if path := usedPath.Load(); path != nil {
-				paths.acked(req.DestinationHash, *path, time.Now())
+				paths.acked(req.DestinationHash, *path, sentAt, time.Now())
 			}
 		}
 	}
@@ -576,6 +577,7 @@ func (mr *MessageRouter) resolveDestinationLeases(session *Session, destinationH
 	}
 
 	if targets, ok := session.receivedLeases(destinationHash); ok {
+		mr.refreshReceivedLeaseSet(session, destinationHash)
 		return targets, nil
 	}
 	targets, err := mr.leaseResolver.ResolveLeases(destinationHash)
@@ -593,6 +595,21 @@ func (mr *MessageRouter) resolveDestinationLeases(session *Session, destinationH
 		return nil, oops.Errorf("destination %x has an empty lease", destinationHash[:8])
 	}
 	return targets, nil
+}
+
+// refreshReceivedLeaseSet replaces the LeaseSet that a destination sent us with a
+// newer one from the network. A destination that was restarted can't send it, as
+// our messages go to its old tunnels.
+func (mr *MessageRouter) refreshReceivedLeaseSet(session *Session, destinationHash common.Hash) {
+	resolver, ok := mr.leaseResolver.(*LeaseResolver)
+	if !ok {
+		return
+	}
+	resolver.RefreshInUse(destinationHash, func(data []byte) {
+		if err := session.StoreReceivedLeaseSet(destinationHash, data, nil); err != nil {
+			log.WithError(err).WithField("destination", logutil.HashPrefixPlain(destinationHash)).Debug("could not store refreshed LeaseSet")
+		}
+	})
 }
 
 // logSuccessfulRouting logs successful message routing.

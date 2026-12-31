@@ -88,6 +88,54 @@ func TestLookupLeaseSet_UnresponsiveFloodfills(t *testing.T) {
 	assert.True(t, resolver.LookupLeaseSet(ctx, target))
 }
 
+// TestLookupLeaseSet_SlowFloodfillsDoNotFillEverySlot verifies that further
+// floodfills are asked when all those in flight are slow to answer.
+func TestLookupLeaseSet_SlowFloodfillsDoNotFillEverySlot(t *testing.T) {
+	target := common.Hash{0xCE}
+	db := newMockNetworkDatabase()
+	for range MaxConcurrentQueries + 1 {
+		ri, _ := newTestFloodfill(t)
+		db.StoreRouterInfo(ri)
+	}
+	ranked, err := db.SelectFloodfillRouters(RoutingKey(target, time.Now()), MaxConcurrentQueries+1)
+	require.NoError(t, err)
+	holderHash, err := ranked[MaxConcurrentQueries].IdentHash()
+	require.NoError(t, err)
+
+	transport := &mockLookupTransport{
+		sendFunc: func(ctx context.Context, peerRI router_info.RouterInfo, _ *i2np.DatabaseLookup) ([]byte, int, error) {
+			if hash, _ := peerRI.IdentHash(); hash == holderHash {
+				return nil, i2np.I2NPMessageTypeDatabaseStore, nil
+			}
+			<-ctx.Done()
+			return nil, 0, ctx.Err()
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*leaseSetNextPeerDelay)
+	defer cancel()
+	resolver := NewKademliaResolverWithTransport(db, nil, transport, common.Hash{1})
+	assert.True(t, resolver.LookupLeaseSet(ctx, target))
+}
+
+// TestLookupLeaseSet_SlowAnswerCounts verifies that a floodfill may still answer
+// after another one was asked.
+func TestLookupLeaseSet_SlowAnswerCounts(t *testing.T) {
+	target := common.Hash{0xCF}
+	db := newMockNetworkDatabase()
+	ri, _ := newTestFloodfill(t)
+	db.StoreRouterInfo(ri)
+
+	transport := &mockLookupTransport{
+		sendFunc: func(context.Context, router_info.RouterInfo, *i2np.DatabaseLookup) ([]byte, int, error) {
+			time.Sleep(leaseSetNextPeerDelay + 100*time.Millisecond)
+			return nil, i2np.I2NPMessageTypeDatabaseStore, nil
+		},
+	}
+	resolver := NewKademliaResolverWithTransport(db, nil, transport, common.Hash{1})
+	assert.True(t, resolver.LookupLeaseSet(context.Background(), target))
+}
+
 // slowDialer never finishes connecting until released.
 type slowDialer struct {
 	release chan struct{}

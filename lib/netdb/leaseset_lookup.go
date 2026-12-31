@@ -21,6 +21,10 @@ const (
 
 	// leaseSetPeerQueryTimeout bounds one floodfill's answer, connecting included.
 	leaseSetPeerQueryTimeout = 5 * time.Second
+
+	// leaseSetNextPeerDelay is how long a floodfill may take before another one
+	// is asked as well. A later answer still counts.
+	leaseSetNextPeerDelay = 1500 * time.Millisecond
 )
 
 // leaseSetQueryResult is one floodfill's answer to a LeaseSet lookup.
@@ -32,9 +36,9 @@ type leaseSetQueryResult struct {
 
 // LookupLeaseSet asks the floodfills closest to target for its LeaseSet,
 // following the closer ones they suggest, and reports whether it was found.
-// It keeps MaxConcurrentQueries queries in flight so that an unresponsive
-// floodfill does not hold up the others. The message processor stores a
-// received LeaseSet before the answer reaches this lookup.
+// It keeps MaxConcurrentQueries queries in flight, not counting floodfills that
+// are slow to answer, so that these do not hold up the others. The message
+// processor stores a received LeaseSet before the answer reaches this lookup.
 func (kr *KademliaResolver) LookupLeaseSet(ctx context.Context, target common.Hash) bool {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -51,18 +55,22 @@ func (kr *KademliaResolver) LookupLeaseSet(ctx context.Context, target common.Ha
 
 	suggestedBy := make(map[common.Hash]common.Hash)
 	results := make(chan leaseSetQueryResult, maxLeaseSetLookupQueries)
+	slow := make(chan common.Hash, maxLeaseSetLookupQueries)
+	waiting := make(map[common.Hash]bool) // queries in flight that are not slow yet
 	sent, inFlight := 0, 0
 
 	for {
-		for inFlight < MaxConcurrentQueries && sent < maxLeaseSetLookupQueries {
+		for len(waiting) < MaxConcurrentQueries && sent < maxLeaseSetLookupQueries {
 			next := kr.selectClosestUnqueried(rk, state.unqueried, 1)
 			if len(next) == 0 {
 				break
 			}
 			peer, suggester := next[0], suggestedBy[next[0]]
 			state.markQueried(peer)
+			waiting[peer] = true
 			sent++
 			inFlight++
+			time.AfterFunc(leaseSetNextPeerDelay, func() { slow <- peer })
 			safeGo("LookupLeaseSet", func() {
 				result := leaseSetQueryResult{peer: peer}
 				defer func() { results <- result }()
@@ -76,6 +84,7 @@ func (kr *KademliaResolver) LookupLeaseSet(ctx context.Context, target common.Ha
 		select {
 		case result := <-results:
 			inFlight--
+			delete(waiting, result.peer)
 			if result.found {
 				return true
 			}
@@ -85,6 +94,8 @@ func (kr *KademliaResolver) LookupLeaseSet(ctx context.Context, target common.Ha
 					suggestedBy[peer] = result.peer
 				}
 			}
+		case peer := <-slow:
+			delete(waiting, peer)
 		case <-ctx.Done():
 			return false
 		}

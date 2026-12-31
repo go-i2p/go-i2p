@@ -2019,6 +2019,7 @@ func (s *Server) dispatchToMessageRouter(caller string, session *Session, messag
 		return
 	}
 
+	session.awaitTunnels(expiration)
 	err := s.messageRouter.RouteOutboundMessage(RouteRequest{
 		Session:           session,
 		MessageID:         messageID,

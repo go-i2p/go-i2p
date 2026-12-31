@@ -2,8 +2,10 @@ package i2cp
 
 import (
 	"testing"
+	"time"
 
 	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/lease"
 	"github.com/go-i2p/common/lease_set2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,6 +60,54 @@ func TestReceivedLeaseSetIsUsed(t *testing.T) {
 	key, err := server.resolveDestinationKeyForPeer(session, &dest, hash)
 	require.NoError(t, err)
 	assert.Equal(t, ls.EncryptionKeys()[0].KeyData, key[:])
+}
+
+// TestReceivedLeaseSetIsRefreshed verifies that a newer LeaseSet from the network
+// replaces the one a destination sent us, as it can't send another after a
+// restart. Destinations that were never found on the network are not looked up.
+func TestReceivedLeaseSetIsRefreshed(t *testing.T) {
+	peer, bytes := createTestSessionWithLeaseSet(t)
+	defer peer.Stop()
+	hash, err := leaseSetPublicationKey(LeaseSetStoreTypeLeaseSet2, bytes)
+	require.NoError(t, err)
+	now := time.Now()
+	withTunnel := func(id uint32) []byte {
+		return leaseSet2WithLeases(t, peer, bytes, []lease.Lease2{mustLease2(t, common.Hash{1}, id, now.Add(9*time.Minute))})
+	}
+
+	for name, published := range map[string]bool{"server": true, "client": false} {
+		t.Run(name, func(t *testing.T) {
+			fetcher := &refreshingFetcher{newer: withTunnel(2), refreshes: make(chan common.Hash, 2)}
+			fetcher.ls2 = withTunnel(1)
+			resolver := NewLeaseResolver(fetcher)
+			resolver.now = func() time.Time { return now }
+			router := NewMessageRouter(nil, nil)
+			router.SetLeaseResolver(resolver)
+			session, err := NewSession(1, nil, nil)
+			require.NoError(t, err)
+			defer session.Stop()
+
+			tunnelInUse := func() uint32 {
+				targets, err := router.resolveDestinationLeases(session, hash)
+				require.NoError(t, err)
+				return targets[0].TunnelID
+			}
+			if published {
+				tunnelInUse()
+			}
+			require.NoError(t, session.StoreReceivedLeaseSet(hash, withTunnel(1), nil))
+			assert.Equal(t, uint32(1), tunnelInUse())
+
+			now = now.Add(leaseSetRefreshInterval)
+			usesNew := func() bool { return tunnelInUse() == 2 }
+			if published {
+				assert.Eventually(t, usesNew, 5*time.Second, 10*time.Millisecond)
+			} else {
+				assert.Never(t, usesNew, 100*time.Millisecond, 10*time.Millisecond)
+				assert.Empty(t, fetcher.refreshes)
+			}
+		})
+	}
 }
 
 // TestStoreReceivedLeaseSetRejects verifies that only a peer's own valid
