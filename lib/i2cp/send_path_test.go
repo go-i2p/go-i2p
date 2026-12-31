@@ -30,15 +30,67 @@ func TestSendPaths_KeepsAcknowledgedPath(t *testing.T) {
 	paths.sent(dest, path, true, now)
 	paths.acked(dest, path, now, now.Add(time.Second))
 
-	for i := range 7 {
-		at := now.Add(time.Duration(i+1) * time.Second)
+	now = now.Add(time.Second)
+	for at := now; at.Before(now.Add(pathAckInterval)); at = at.Add(pathAckInterval / 10) {
 		out, lease, ask = paths.choose(dest, tunnels, leases, at)
 		require.Equal(t, path, newSendPath(out, lease))
 		require.False(t, ask)
 	}
-	out, lease, ask = paths.choose(dest, tunnels, leases, now.Add(time.Second+minPathAckTimeout))
+	now = now.Add(pathAckInterval)
+	out, lease, ask = paths.choose(dest, tunnels, leases, now)
 	assert.Equal(t, path, newSendPath(out, lease))
 	assert.True(t, ask, "a path in use must be checked again")
+
+	paths.sent(dest, path, true, now)
+	_, _, ask = paths.choose(dest, tunnels, leases, now)
+	assert.False(t, ask, "not every message must be acknowledged")
+	_, _, ask = paths.choose(dest, tunnels, leases, now.Add(pathAckRepeat))
+	assert.True(t, ask, "a lost request must be repeated")
+}
+
+// TestSendPaths_TriesOtherPathsWhileOverdue verifies that a path that goes silent is
+// replaced by the first other one that is acknowledged, but only then.
+func TestSendPaths_TriesOtherPathsWhileOverdue(t *testing.T) {
+	for name, tc := range map[string]struct{ took, wait time.Duration }{
+		"quick destination": {time.Second, minPathAckWait},
+		"slow destination":  {8 * time.Second, 8 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var paths sendPaths
+			dest, now := common.Hash{9}, time.Now()
+			tunnels, leases := testPathOptions(now)
+			path, other := newSendPath(tunnels[0], leases[0]), newSendPath(tunnels[1], leases[1])
+			for range 15 {
+				paths.choose(dest, tunnels, leases, now)
+				paths.sent(dest, path, true, now)
+				paths.acked(dest, path, now, now.Add(tc.took))
+				now = now.Add(tc.took)
+			}
+			usedAt := func(at time.Time) map[sendPath]bool {
+				used := make(map[sendPath]bool)
+				for range 200 {
+					out, lease, _ := paths.choose(dest, tunnels, leases, at)
+					used[newSendPath(out, lease)] = true
+				}
+				return used
+			}
+
+			paths.sent(dest, path, true, now)
+			require.Equal(t, map[sendPath]bool{path: true}, usedAt(now.Add(tc.wait*9/10)), "gave up too early")
+			late := now.Add(tc.wait * 11 / 10)
+			require.Len(t, usedAt(late), len(tunnels)*len(leases))
+
+			paths.acked(dest, path, now, late)
+			require.Equal(t, map[sendPath]bool{path: true}, usedAt(late), "a late path must be kept")
+
+			paths.sent(dest, path, true, late)
+			later := late.Add(tc.wait * 13 / 10)
+			usedAt(later)
+			paths.sent(dest, other, true, later)
+			paths.acked(dest, other, later, later)
+			assert.Equal(t, map[sendPath]bool{other: true}, usedAt(later))
+		})
+	}
 }
 
 func TestSendPaths_LeavesUnacknowledgedPath(t *testing.T) {
@@ -79,10 +131,10 @@ func TestSendPaths_WaitsAsLongAsDestinationNeeds(t *testing.T) {
 			}
 
 			paths.sent(dest, path, true, now)
-			out, lease, _ = paths.choose(dest, tunnels, leases, now.Add(tc.timeout-time.Millisecond))
-			require.Equal(t, path, newSendPath(out, lease), "gave up too early")
-			out, lease, _ = paths.choose(dest, tunnels, leases, now.Add(tc.timeout))
-			assert.NotEqual(t, path, newSendPath(out, lease), "a silent path must be left")
+			paths.choose(dest, tunnels, leases, now.Add(tc.timeout-time.Millisecond))
+			require.NotContains(t, paths.dests[dest].failed, path, "gave up too early")
+			paths.choose(dest, tunnels, leases, now.Add(tc.timeout))
+			assert.Contains(t, paths.dests[dest].failed, path, "a silent path must be left")
 		})
 	}
 }
