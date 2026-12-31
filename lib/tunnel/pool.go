@@ -1296,7 +1296,7 @@ func (p *Pool) logBuildFailure(err error, retry, maxRetries int, req *BuildTunne
 		"max_retries":    maxRetries,
 		"hop_count":      req.HopCount,
 		"is_inbound":     req.IsInbound,
-		"pool_size":      len(p.tunnels),
+		"pool_size":      p.getTunnelCount(),
 		"excluded_peers": len(req.ExcludePeers),
 	}).Warn("failed to build tunnel")
 }
