@@ -69,6 +69,9 @@ type StandardEmbeddedRouter struct {
 	// running tracks whether the router is currently running
 	running bool
 
+	// starting is the start under way, nil if there is none
+	starting *startAttempt
+
 	// done is the completion signal for the current run. Wait() selects on the
 	// channel inside it instead of capturing and using the router pointer,
 	// avoiding TOCTOU races where Stop()+Close() could nil the pointer between

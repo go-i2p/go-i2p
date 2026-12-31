@@ -1526,26 +1526,35 @@ func (db *StdNetDB) StoreRouterInfoWithError(ri router_info.RouterInfo) error {
 // missing it creates it, otherwise it loads the persisted RouterInfos and
 // LeaseSets back into the in-memory caches.
 // See also [Exists], [Create].
-func (db *StdNetDB) Ensure() (err error) {
+func (db *StdNetDB) Ensure() error {
+	return db.EnsureWithContext(context.Background())
+}
+
+// EnsureWithContext is Ensure, but gives up loading once ctx is cancelled and
+// returns its error. What was not loaded is loaded by the next call.
+func (db *StdNetDB) EnsureWithContext(ctx context.Context) (err error) {
 	if !db.Exists() {
 		log.WithFields(logger.Fields{"at": "Ensure"}).Info("NetDB directory does not exist, creating it")
 		err = db.Create()
 	} else {
 		log.WithFields(logger.Fields{"at": "Ensure"}).Debug("NetDB directory already exists")
 		// Load existing RouterInfos from disk into memory
-		if loadErr := db.loadExistingRouterInfos(); loadErr != nil {
+		if loadErr := db.loadExistingRouterInfos(ctx); loadErr != nil {
 			log.WithError(loadErr).Warn("Failed to load some existing RouterInfos, continuing anyway")
 		}
 		// Load existing LeaseSets from disk into memory (skipping expired ones)
-		if loadErr := db.loadExistingLeaseSets(); loadErr != nil {
+		if loadErr := db.loadExistingLeaseSets(ctx); loadErr != nil {
 			log.WithError(loadErr).Warn("Failed to load some existing LeaseSets, continuing anyway")
 		}
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	return err
 }
 
 // loadExistingRouterInfos scans the NetDB directory and loads all RouterInfo files into memory.
-func (db *StdNetDB) loadExistingRouterInfos() error {
+func (db *StdNetDB) loadExistingRouterInfos(ctx context.Context) error {
 	basePath := db.Path()
 	loaded := 0
 	errors := 0
@@ -1553,12 +1562,12 @@ func (db *StdNetDB) loadExistingRouterInfos() error {
 	log.WithField("path", basePath).Info("Loading existing RouterInfos from NetDB")
 
 	// First, check the root directory (some implementations store files there)
-	loaded, errors = db.scanDirectoryForRouterInfos(basePath, loaded, errors)
+	loaded, errors = db.scanDirectoryForRouterInfos(ctx, basePath, loaded, errors)
 
 	// Walk through all r* subdirectories in the skiplist
 	for _, c := range base64.I2PEncodeAlphabet {
 		dirPath := filepath.Join(basePath, fmt.Sprintf("r%c", c))
-		loaded, errors = db.scanDirectoryForRouterInfos(dirPath, loaded, errors)
+		loaded, errors = db.scanDirectoryForRouterInfos(ctx, dirPath, loaded, errors)
 	}
 
 	log.WithFields(logger.Fields{
@@ -1573,7 +1582,7 @@ func (db *StdNetDB) loadExistingRouterInfos() error {
 // scanDirectoryForRouterInfos scans a single directory for RouterInfo files and loads them into memory
 // scanDirectoryForRouterInfos scans a directory for RouterInfo files and loads them into memory.
 // Returns the updated count of successfully loaded files and error count.
-func (db *StdNetDB) scanDirectoryForRouterInfos(dirPath string, loaded, errors int) (int, int) {
+func (db *StdNetDB) scanDirectoryForRouterInfos(ctx context.Context, dirPath string, loaded, errors int) (int, int) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		// Skip if directory doesn't exist or can't be read
@@ -1581,6 +1590,9 @@ func (db *StdNetDB) scanDirectoryForRouterInfos(dirPath string, loaded, errors i
 	}
 
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		loadedOne, hadError := db.processRouterInfoEntry(dirPath, entry)
 		if loadedOne {
 			loaded++
@@ -1735,7 +1747,7 @@ type leaseSetLoadCounts struct {
 
 // loadExistingLeaseSets scans the NetDB directory and loads all unexpired LeaseSet files into memory.
 // Expired LeaseSets are removed from disk during the scan.
-func (db *StdNetDB) loadExistingLeaseSets() error {
+func (db *StdNetDB) loadExistingLeaseSets(ctx context.Context) error {
 	basePath := db.Path()
 	counts := &leaseSetLoadCounts{}
 
@@ -1743,7 +1755,7 @@ func (db *StdNetDB) loadExistingLeaseSets() error {
 
 	for _, c := range base64.I2PEncodeAlphabet {
 		dirPath := filepath.Join(basePath, fmt.Sprintf("l%c", c))
-		db.loadLeaseSetDirectory(dirPath, counts)
+		db.loadLeaseSetDirectory(ctx, dirPath, counts)
 	}
 
 	log.WithFields(logger.Fields{
@@ -1758,13 +1770,16 @@ func (db *StdNetDB) loadExistingLeaseSets() error {
 
 // loadLeaseSetDirectory scans a single skiplist subdirectory for LeaseSet files
 // and loads valid, unexpired entries into memory.
-func (db *StdNetDB) loadLeaseSetDirectory(dirPath string, counts *leaseSetLoadCounts) {
+func (db *StdNetDB) loadLeaseSetDirectory(ctx context.Context, dirPath string, counts *leaseSetLoadCounts) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return
 	}
 
 	for _, dirEntry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		if !db.isLeaseSetFile(dirEntry) {
 			continue
 		}

@@ -2,7 +2,12 @@ package router
 
 import (
 	"context"
+	"fmt"
 )
+
+// ErrStartInterrupted is returned by a start that a stop request ended. All
+// subsystems it had started are down again by then.
+var ErrStartInterrupted = fmt.Errorf("router stopped during startup: %w", context.Canceled)
 
 // Lifecycle defines the minimal interface for a router instance needed by
 // the embedded façade. This allows StandardEmbeddedRouter to depend on an

@@ -112,6 +112,13 @@ func (r *Router) cancelRouterContext() {
 	}
 }
 
+// awaitStartupEnd blocks until the mainloop starts no further subsystems.
+func awaitStartupEnd(startupDone <-chan struct{}) {
+	if startupDone != nil {
+		<-startupDone
+	}
+}
+
 // Stop initiates router shutdown and waits for all goroutines to complete.
 // This method blocks until the router is fully stopped.
 // It is the primary entry point for graceful shutdown, typically called from
@@ -131,9 +138,11 @@ func (r *Router) Stop() {
 	}
 
 	r.running = false
+	startupDone := r.startupDone
 	r.runMux.Unlock()
 
 	r.cancelRouterContext()
+	awaitStartupEnd(startupDone)
 	r.stopAllSubsystems()
 
 	// Notify supervisors that the stop is underway and its subsystems are down,
@@ -174,9 +183,11 @@ func (r *Router) StopWithContext(ctx context.Context) error {
 	}
 
 	r.running = false
+	startupDone := r.startupDone
 	r.runMux.Unlock()
 
 	r.cancelRouterContext()
+	awaitStartupEnd(startupDone)
 	r.stopAllSubsystems()
 
 	// Signal before the join for the same reason as Stop(): the supervisor can

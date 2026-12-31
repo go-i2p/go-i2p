@@ -53,25 +53,37 @@ func (r *Router) runMainLoop() {
 	}
 }
 
-// run i2p router mainloop
-func (r *Router) mainloop() {
+// mainloop starts the subsystems, reports the result to Start and runs the
+// event loop. It closes startupDone when it starts nothing more.
+func (r *Router) mainloop(startupDone chan<- struct{}) {
+	err := r.startSubsystems()
+	r.startupErr <- err
+	if err != nil {
+		close(startupDone)
+		return
+	}
+	r.startBackgroundServices()
+	close(startupDone)
+
+	r.runMainLoop()
+	log.WithFields(logger.Fields{"at": "mainloop"}).Debug("Exiting router mainloop")
+}
+
+// startSubsystems starts everything Start waits for, in order.
+func (r *Router) startSubsystems() error {
 	// Initialize active sessions map for tracking NTCP2 connections
 	r.activeSessions = make(map[common.Hash]transport.TransportSession)
 	log.WithField("at", "mainloop").Debug("initialized active sessions map")
 
 	log.WithField("at", "mainloop").Debug("step 1: initializing core components (NetDB, I2CP, I2PControl)")
 	if err := r.initializeCoreComponents(); err != nil {
-		r.startupErr <- err
-		r.Stop()
-		return
+		return err
 	}
 	log.WithField("at", "mainloop").Debug("step 2: wiring inbound handler")
 	r.wireInboundHandler()
 	log.WithField("at", "mainloop").Debug("step 3: initializing message router (includes ConstructRouterInfo for identity hash)")
 	if err := r.initializeMessageRouter(); err != nil {
-		r.startupErr <- oops.Wrapf(err, "message router initialization failed")
-		r.Stop()
-		return
+		return oops.Wrapf(err, "message router initialization failed")
 	}
 	// Initialize congestion monitoring AFTER wireParticipantManager (called
 	// inside initializeMessageRouter) so participantManager is fully set
@@ -85,18 +97,14 @@ func (r *Router) mainloop() {
 	}
 	log.WithField("at", "mainloop").Debug("step 4: starting publisher")
 	if err := r.startPublisher(); err != nil {
-		r.startupErr <- oops.Wrapf(err, "publisher startup failed")
-		r.Stop()
-		return
+		return oops.Wrapf(err, "publisher startup failed")
 	}
 	if r.messageRouter != nil && r.publisher != nil {
 		r.messageRouter.GetProcessor().SetDeliveryStatusHandler(r.publisher)
 	}
 	log.WithField("at", "mainloop").Debug("step 5: starting explorer")
 	if err := r.startExplorer(); err != nil {
-		r.startupErr <- oops.Wrapf(err, "explorer startup failed")
-		r.Stop()
-		return
+		return oops.Wrapf(err, "explorer startup failed")
 	}
 	log.WithField("at", "mainloop").Debug("step 6: starting floodfill server")
 	r.startFloodfillServer()
@@ -107,10 +115,11 @@ func (r *Router) mainloop() {
 	log.WithField("at", "mainloop").Debug("step 7c: starting reachability loop")
 	r.startReachabilityLoop()
 
-	// Signal Start() that all startup-critical initialization succeeded
-	log.WithField("at", "mainloop").Debug("signaling startup success")
-	r.startupErr <- nil
+	return nil
+}
 
+// startBackgroundServices starts what Start does not wait for.
+func (r *Router) startBackgroundServices() {
 	// Start health monitor for resource leak detection
 	log.WithField("at", "mainloop").Debug("starting health monitor")
 	r.startHealthMonitor()
@@ -126,9 +135,6 @@ func (r *Router) mainloop() {
 	// Keep critical NetDB services alive and retry I2CP hash wiring after startup.
 	log.WithField("at", "mainloop").Debug("starting NetDB service watchdog")
 	r.startNetDBServiceWatchdog()
-
-	r.runMainLoop()
-	log.WithFields(logger.Fields{"at": "mainloop"}).Debug("Exiting router mainloop")
 }
 
 // initializeCoreComponents initializes NetDB, I2CP, and I2PControl servers in order.
@@ -169,6 +175,9 @@ func (r *Router) initializeCoreComponents() error {
 			"reason": err.Error(),
 		}).Error("NetDB startup failed")
 		return oops.Wrapf(err, "NetDB readiness check failed")
+	}
+	if err := r.lifecycleContext().Err(); err != nil {
+		return oops.Wrapf(err, "stopped before the client services started")
 	}
 
 	if r.cfg.I2CP != nil && r.cfg.I2CP.Enabled {

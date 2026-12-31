@@ -2,9 +2,11 @@ package embedded
 
 import (
 	"context"
+	"errors"
 
 	"github.com/go-i2p/go-i2p/lib/bootstrap"
 	"github.com/go-i2p/go-i2p/lib/config"
+	"github.com/go-i2p/go-i2p/lib/router"
 	"github.com/go-i2p/go-i2p/lib/util/closeables"
 	"github.com/go-i2p/go-i2p/lib/util/signals"
 	"github.com/go-i2p/logger"
@@ -22,7 +24,13 @@ import (
 //
 // The context allows callers to participate in cancellation, though the router
 // will continue running until it receives a SIGINT/SIGTERM signal or Stop() is called.
+// All of these also end a start that is still under way. Run returns nil then.
 func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
+	attempt, err := e.beginStart(ctx)
+	if err != nil {
+		return oops.Wrapf(err, "failed to start router")
+	}
+
 	// Register signal handlers for the lifecycle
 	reloadID := signals.RegisterReloadHandler(func() {
 		e.handleReloadSignal()
@@ -72,7 +80,11 @@ func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
 		"reason": "starting router subsystems",
 	}).Info("starting embedded router")
 
-	if err := e.Start(); err != nil {
+	err = e.finishStart(attempt)
+	if errors.Is(err, router.ErrStartInterrupted) {
+		return e.closeAfterRun()
+	}
+	if err != nil {
 		return oops.Wrapf(err, "failed to start router")
 	}
 
@@ -96,7 +108,11 @@ func (e *StandardEmbeddedRouter) Run(ctx context.Context) error {
 	e.Wait()
 	close(ctxDone)
 
-	// Perform final cleanup
+	return e.closeAfterRun()
+}
+
+// closeAfterRun releases all resources once the router has stopped.
+func (e *StandardEmbeddedRouter) closeAfterRun() error {
 	log.WithFields(logger.Fields{
 		"phase":  "shutdown",
 		"reason": "router shutdown complete, cleaning up",
