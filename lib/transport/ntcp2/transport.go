@@ -1574,7 +1574,7 @@ func (t *NTCP2Transport) UpdateLocalRouterInfo(ri router_info.RouterInfo) {
 // goroutine that dials (no hot-path lock needed because the pointer is set
 // once before any sessions are created).
 func (t *NTCP2Transport) SetPeerConnNotifier(n transport.PeerConnNotifier) {
-	t.peerConnNotifier.Store(n)
+	t.peerConnNotifier.Store(transport.IgnoreOwnOutages(n))
 }
 
 // getPeerConnNotifier returns the current PeerConnNotifier, or nil if none is set.

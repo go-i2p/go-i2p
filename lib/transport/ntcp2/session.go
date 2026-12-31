@@ -83,6 +83,9 @@ func NewNTCP2SessionDeferred(conn net.Conn, ctx context.Context, logger *logger.
 		conn:        conn,
 		rekeyState:  newRekeyState(),
 	}
+	if err := limitUnacked(conn, unackedTimeout); err != nil {
+		sessionLogger.WithError(err).Debug("Failed to limit the time data may stay unacknowledged")
+	}
 	now := time.Now().UnixNano()
 	atomic.StoreInt64(&session.createdAtUnixNano, now)
 	atomic.StoreInt64(&session.lastSendUnixNano, now)
