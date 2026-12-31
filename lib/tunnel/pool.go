@@ -275,7 +275,8 @@ type BuilderInterface interface {
 type PoolConfig struct {
 	// MinTunnels is the minimum number of tunnels to maintain
 	MinTunnels int
-	// MaxTunnels is the maximum number of tunnels to allow
+	// MaxTunnels is the maximum number of tunnels to build up to, not counting
+	// those that expire within RebuildThreshold
 	MaxTunnels int
 	// TunnelLifetime is how long tunnels should live before expiring
 	TunnelLifetime time.Duration

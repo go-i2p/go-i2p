@@ -1139,7 +1139,7 @@ func (s *Session) collectActiveTunnels() ([]*tunnel.TunnelState, error) {
 	if len(tunnels) == 0 {
 		return nil, oops.Errorf("session %d has no active inbound tunnels", s.id)
 	}
-	return tunnels, nil
+	return longestLived(tunnels), nil
 }
 
 // buildLeasesFromTunnels creates Lease2 structures from active tunnel data.
