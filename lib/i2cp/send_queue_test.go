@@ -17,15 +17,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// slowFirstResolver holds up the first lookup until release is closed.
+// slowFirstResolver holds up the first lookup until release is closed, and may
+// panic then.
 type slowFirstResolver struct {
 	release chan struct{}
+	panics  atomic.Bool
 	lookups atomic.Int32
 }
 
 func (r *slowFirstResolver) ResolveDestination(common.Hash) ([32]byte, error) {
 	if r.lookups.Add(1) == 1 {
 		<-r.release
+		if r.panics.Load() {
+			panic("bad message")
+		}
 	}
 	return [32]byte{1}, nil
 }
@@ -52,8 +57,11 @@ type sendQueueTest struct {
 	server  *Server
 	session *Session
 	conn    *syncBufConn
+	keys    *slowFirstResolver
 	release func()
 	sent    payloadRecorder
+
+	protocol byte // of the messages
 }
 
 func newSendQueueTest(t *testing.T) *sendQueueTest {
@@ -67,7 +75,8 @@ func newSendQueueTest(t *testing.T) *sendQueueTest {
 	server.sessionConns[session.ID()], server.connWriteMu[session.ID()] = conn, &sync.Mutex{}
 	release := make(chan struct{})
 	q := &sendQueueTest{
-		t: t, server: server, session: session, conn: conn,
+		t: t, server: server, session: session, conn: conn, protocol: protocolStreaming,
+		keys:    &slowFirstResolver{release: release},
 		release: sync.OnceFunc(func() { close(release) }), sent: make(payloadRecorder, 2*maxQueuedMessages),
 	}
 	t.Cleanup(q.release)
@@ -77,7 +86,7 @@ func newSendQueueTest(t *testing.T) *sendQueueTest {
 	router := NewMessageRouter(q.sent, func(common.Hash, i2np.Message) error { return nil })
 	router.SetLeaseResolver(oneLease{})
 	server.SetMessageRouter(router)
-	server.SetDestinationResolver(&slowFirstResolver{release: release})
+	server.SetDestinationResolver(q.keys)
 	return q
 }
 
@@ -92,7 +101,8 @@ func (q *sendQueueTest) destination() *destination.Destination {
 // and returns the status of the answer.
 func (q *sendQueueTest) send(dest *destination.Destination, n int, expires time.Duration) uint8 {
 	q.t.Helper()
-	payload, nonce := fmt.Appendf(nil, "message %d", n), uint32(n+1)
+	header := []byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, q.protocol}
+	payload, nonce := fmt.Appendf(header, "message %d", n), uint32(n+1)
 	var response *Message
 	var err error
 	if expires == 0 {
@@ -184,7 +194,7 @@ func TestSendQueue_LimitsBytes(t *testing.T) {
 	start, ok = queues.add(dest, queuedMessage{size: 1})
 	assert.False(t, start || ok)
 
-	_, ok = queues.next(dest)
+	_, ok = queues.next(dest, 0)
 	require.True(t, ok)
 	start, ok = queues.add(dest, queuedMessage{size: maxQueuedBytes})
 	assert.False(t, start, "it is already being sent")
@@ -257,5 +267,75 @@ func TestSendQueue_WaitsForTunnelsOnce(t *testing.T) {
 			assert.Equal(t, MessageStatusNoTunnels, frame.Status)
 		}
 		q.assertNoQueues()
+	})
+}
+
+// TestSendQueue_LimitsSessionBytes verifies that a session can't fill the memory
+// with messages to many destinations, and that sent messages make room again.
+func TestSendQueue_LimitsSessionBytes(t *testing.T) {
+	var queues sendQueues
+	full := maxQueuedSessionBytes / maxQueuedBytes
+	for n := range full {
+		_, ok := queues.add(common.Hash{byte(n)}, queuedMessage{size: maxQueuedBytes, send: func() {}})
+		require.True(t, ok)
+	}
+	last := common.Hash{byte(full)}
+	_, ok := queues.add(last, queuedMessage{size: 1})
+	assert.False(t, ok)
+
+	queues.run(common.Hash{0})
+	_, ok = queues.add(last, queuedMessage{size: maxQueuedBytes})
+	assert.True(t, ok)
+}
+
+// TestSendQueue_GoesOnAfterPanic verifies that a message that can't be handled does
+// not hold up those behind it.
+func TestSendQueue_GoesOnAfterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newSendQueueTest(t)
+		q.keys.panics.Store(true)
+		dest := q.destination()
+		for n := range 3 {
+			q.send(dest, n, 0)
+		}
+		q.release()
+		assert.Equal(t, []string{"message 1", "message 2"}, q.taken())
+		q.assertNoQueues()
+	})
+}
+
+// TestDatagramsDontWait verifies that only the packets of streams wait for earlier
+// messages to their destination.
+func TestDatagramsDontWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newSendQueueTest(t)
+		dest := q.destination()
+		q.send(dest, 0, 0)
+		q.send(dest, 1, 0)
+		require.Empty(t, q.taken())
+		for n, protocol := range []byte{0, 17, 18, 19} {
+			q.protocol = protocol
+			q.send(dest, n+2, 0)
+			assert.Equal(t, []string{fmt.Sprintf("message %d", n+2)}, q.taken(), "protocol %d", protocol)
+		}
+		q.release()
+		assert.Equal(t, []string{"message 0", "message 1"}, q.taken())
+	})
+}
+
+// TestMessageIDs_DifferFromNonces verifies that a client that looks for its nonce in
+// the message ID finds no other message.
+func TestMessageIDs_DifferFromNonces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newSendQueueTest(t)
+		q.release()
+		dest := q.destination()
+		for n := range 100 {
+			q.send(dest, n, 0)
+		}
+		require.Len(t, q.taken(), 100)
+		for _, frame := range decodeStatusFrames(q.conn.snapshot()) {
+			assert.Greater(t, frame.MessageID, uint32(100))
+		}
 	})
 }

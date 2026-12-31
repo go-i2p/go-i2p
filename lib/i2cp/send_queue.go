@@ -12,16 +12,27 @@ const (
 	maxQueuedMessages = 512
 	// maxQueuedBytes is how much payload to one destination may wait.
 	maxQueuedBytes = 2 << 20
+	// maxQueuedSessionBytes is how much payload of a session may wait or be on its way.
+	maxQueuedSessionBytes = 16 << 20
 	// maxQueueTime is how long a message without an expiration may wait.
 	maxQueueTime = time.Minute
+
+	// protocolStreaming marks the packets of streams in the header of a payload.
+	protocolStreaming = 6
 )
 
+// needsOrder returns whether a payload belongs to a stream. Streams take reordered
+// packets for lost ones and slow down.
+func needsOrder(payload []byte) bool {
+	return len(payload) >= 10 && payload[9] == protocolStreaming
+}
+
 // sendQueues sends the messages to a destination one after the other, in the
-// order of the client. Streams take reordered packets for lost ones and slow
-// down. Messages to other destinations don't wait.
+// order of the client. Messages to other destinations don't wait.
 type sendQueues struct {
 	mu     sync.Mutex
 	queues map[common.Hash]*sendQueue
+	bytes  int
 	closed bool
 }
 
@@ -41,7 +52,7 @@ func (q *sendQueues) add(destination common.Hash, msg queuedMessage) (start, ok 
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if q.closed {
+	if q.closed || q.bytes+msg.size > maxQueuedSessionBytes {
 		return false, false
 	}
 	queue, running := q.queues[destination]
@@ -57,25 +68,26 @@ func (q *sendQueues) add(destination common.Hash, msg queuedMessage) (start, ok 
 	}
 	queue.waiting = append(queue.waiting, msg)
 	queue.bytes += msg.size
+	q.bytes += msg.size
 	return !running, true
 }
 
 // run sends the messages to destination until none is left.
 func (q *sendQueues) run(destination common.Hash) {
-	for {
-		msg, ok := q.next(destination)
-		if !ok {
-			return
-		}
+	msg, ok := q.next(destination, 0)
+	for ok {
 		msg.send()
+		msg, ok = q.next(destination, msg.size)
 	}
 }
 
 // next takes the next message to destination, or removes its queue if it is empty.
-func (q *sendQueues) next(destination common.Hash) (queuedMessage, bool) {
+// sent is the size of the message before it.
+func (q *sendQueues) next(destination common.Hash, sent int) (queuedMessage, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	q.bytes -= sent
 	queue := q.queues[destination]
 	if queue == nil || len(queue.waiting) == 0 {
 		delete(q.queues, destination)

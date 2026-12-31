@@ -255,6 +255,11 @@ func isLoopbackAddr(addr, network string) bool {
 	return false
 }
 
+// firstMessageID keeps message IDs apart from the nonces of clients, which mostly
+// count from 1. Older versions of go-streaming take one for the other, and then
+// don't resend a lost packet.
+const firstMessageID = 1 << 30
+
 // NewServer creates a new I2CP server
 func NewServer(config *ServerConfig) (*Server, error) {
 	if config == nil {
@@ -269,7 +274,7 @@ func NewServer(config *ServerConfig) (*Server, error) {
 	}).Info("creating_i2cp_server")
 
 	// Warn if I2CP is bound to a non-loopback address
-	// Message IDs are sequential (1,2,3...) and predictable; this is acceptable
+	// Message IDs are sequential and predictable; this is acceptable
 	// for local interface (default), but should be flagged for non-loopback deployment.
 	if !isLoopbackAddr(config.ListenAddr, config.Network) {
 		log.WithFields(logger.Fields{
@@ -300,7 +305,7 @@ func NewServer(config *ServerConfig) (*Server, error) {
 		}).Warn("failed_to_initialize_default_hostname_resolver")
 	}
 
-	return &Server{
+	server := &Server{
 		config:            config,
 		manager:           NewSessionManager(),
 		sessionConns:      make(map[uint16]net.Conn),
@@ -311,7 +316,9 @@ func NewServer(config *ServerConfig) (*Server, error) {
 		hostnameResolver:  hostnameResolver,
 		ctx:               ctx,
 		cancel:            cancel,
-	}, nil
+	}
+	server.nextMessageID.Store(firstMessageID)
+	return server, nil
 }
 
 // createAndSecureListener opens the network listener and, for Unix sockets,

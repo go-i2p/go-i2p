@@ -1584,7 +1584,7 @@ func (s *Server) handleSendMessage(msg *Message, sessionPtr **Session) (*Message
 	}
 
 	acceptMsg := s.acceptAndRouteMessage(
-		session, destHash, len(sendMsg.Payload), sendMsg.Nonce,
+		session, destHash, sendMsg.Payload, sendMsg.Nonce,
 		logger.Fields{"at": "i2cp.Server.handleSendMessage"},
 		func(messageID uint32, queuedAt time.Time) {
 			s.routeMessageWithStatus(session, messageID, sendMsg, queuedAt)
@@ -1690,7 +1690,7 @@ func (s *Server) validateOutboundPool(session *Session) error {
 // i2cp.rst:1431-1437: in a messageReliability=none session a nonzero nonce opts
 // back in to the later success/failure status, but not the "accepted" one.
 func (s *Server) acceptAndRouteMessage(
-	session *Session, destination [32]byte, payloadSize int, nonce uint32,
+	session *Session, destination [32]byte, payload []byte, nonce uint32,
 	extraFields logger.Fields, routeAsync func(messageID uint32, queuedAt time.Time),
 ) *Message {
 	messageID := s.nextMessageID.Add(1)
@@ -1699,7 +1699,7 @@ func (s *Server) acceptAndRouteMessage(
 		"sessionID":   session.ID(),
 		"messageID":   messageID,
 		"destination": logutil.HashPrefixPlain(destination),
-		"payloadSize": payloadSize,
+		"payloadSize": len(payload),
 		"nonce":       nonce,
 	}
 	for k, v := range extraFields {
@@ -1708,7 +1708,7 @@ func (s *Server) acceptAndRouteMessage(
 
 	queuedAt := time.Now()
 	status := MessageStatusAccepted
-	if s.queueForRouting(session, destination, payloadSize, func() { routeAsync(messageID, queuedAt) }) {
+	if s.queueForRouting(session, destination, payload, func() { routeAsync(messageID, queuedAt) }) {
 		log.WithFields(fields).Debug("message_accepted")
 	} else {
 		status = MessageStatusOverflow
@@ -1718,28 +1718,35 @@ func (s *Server) acceptAndRouteMessage(
 	if !sendStatusRequested(nonce, session.MessageReliability(), status == MessageStatusAccepted) {
 		return nil
 	}
-	return buildMessageStatusResponse(session.ID(), messageID, status, uint32(payloadSize), nonce)
+	return buildMessageStatusResponse(session.ID(), messageID, status, uint32(len(payload)), nonce)
 }
 
-// queueForRouting calls route once the earlier messages of the session to the
-// destination are routed. It returns false if too many of them wait.
-func (s *Server) queueForRouting(session *Session, destination common.Hash, payloadSize int, route func()) bool {
-	start, ok := session.sendQueues.add(destination, queuedMessage{size: payloadSize, send: func() {
+// queueForRouting calls route on another goroutine. A packet of a stream waits until
+// the earlier ones of the session to the destination are routed. It returns false if
+// too many of them wait.
+func (s *Server) queueForRouting(session *Session, destination common.Hash, payload []byte, route func()) bool {
+	send := func() {
 		// I2P-E-1: route parses/decrypts client-supplied destination data
 		// (routeMessageWithStatus) on its own goroutine with no upstream recover
 		// seam; a panic there would crash the whole router process. Recover and
 		// log so one malformed message cannot take down the server.
 		defer s.recoverFromRoutingPanic(session)
 		route()
-	}})
-	if start {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			session.sendQueues.run(destination)
-		}()
 	}
-	return ok
+	run := send
+	if needsOrder(payload) {
+		start, ok := session.sendQueues.add(destination, queuedMessage{size: len(payload), send: send})
+		if !start {
+			return ok
+		}
+		run = func() { session.sendQueues.run(destination) }
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		run()
+	}()
+	return true
 }
 
 // sendStatusRequested decides whether a MessageStatusMessage_ is sent to the
@@ -1794,7 +1801,7 @@ func (s *Server) handleSendMessageExpires(msg *Message, sessionPtr **Session) (*
 	}
 
 	acceptMsg := s.acceptAndRouteMessage(
-		session, destHash, len(sendMsgExpires.Payload), sendMsgExpires.Nonce,
+		session, destHash, sendMsgExpires.Payload, sendMsgExpires.Nonce,
 		logger.Fields{
 			"at":         "i2cp.Server.handleSendMessageExpires",
 			"nonce":      sendMsgExpires.Nonce,
