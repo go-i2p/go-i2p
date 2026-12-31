@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +42,11 @@ type GarlicSessionManager struct {
 	// See EncryptToPeer.
 	repliedMu sync.Mutex
 	repliedTo map[[32]byte]time.Time
+
+	// opened records which destination each session that EncryptToPeer opened is
+	// for, by session hash.
+	openedMu sync.Mutex
+	opened   map[[32]byte]openedSession
 }
 
 const (
@@ -49,6 +55,8 @@ const (
 	garlicSessionReplaceAge = 3 * time.Minute
 	// garlicReplyRecordTTL outlives any unconfirmed session.
 	garlicReplyRecordTTL = 15 * time.Minute
+	// openedSessionTTL outlives any idle session.
+	openedSessionTTL = 15 * time.Minute
 )
 
 // garlicEncryptionCacheSize is the package-level cap on active garlic sessions
@@ -215,7 +223,42 @@ func (sm *GarlicSessionManager) EncryptToPeer(
 		return msg, requested, nil
 	}
 	ownHash := types.SHA256(append(destinationHash[:], destinationPubKey[:]...))
+	sm.noteOpened(ownHash, destinationHash)
 	return sm.encryptGarlicMessage(ownHash, destinationPubKey, cloves, onAck)
+}
+
+type openedSession struct {
+	destination common.Hash
+	lastUsed    time.Time
+}
+
+func (sm *GarlicSessionManager) noteOpened(sessionHash [32]byte, destination common.Hash) {
+	sm.openedMu.Lock()
+	defer sm.openedMu.Unlock()
+
+	now := time.Now()
+	if _, known := sm.opened[sessionHash]; !known {
+		maps.DeleteFunc(sm.opened, func(_ [32]byte, s openedSession) bool {
+			return now.Sub(s.lastUsed) > openedSessionTTL
+		})
+	}
+	if sm.opened == nil {
+		sm.opened = make(map[[32]byte]openedSession)
+	}
+	sm.opened[sessionHash] = openedSession{destination, now}
+}
+
+// OpenedTo returns the destination of a session that EncryptToPeer opened.
+func (sm *GarlicSessionManager) OpenedTo(sessionHash [32]byte) (common.Hash, bool) {
+	sm.openedMu.Lock()
+	defer sm.openedMu.Unlock()
+
+	s, ok := sm.opened[sessionHash]
+	if ok {
+		s.lastUsed = time.Now()
+		sm.opened[sessionHash] = s
+	}
+	return s.destination, ok
 }
 
 func (sm *GarlicSessionManager) replyOnce(peerHash [32]byte, payload []byte) ([]byte, bool) {
