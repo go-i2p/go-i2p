@@ -115,6 +115,59 @@ func TestHandshakeAdmission_SourceKeyIgnoresPortAndUnwrapsNTCP2Addr(t *testing.T
 	assert.Empty(t, handshakeSourceKey(nil), "a nil address must not panic")
 }
 
+// TestHandshakeSourceKey_AcceptedConnections keys the addresses a real listener
+// reports, which carry more wrappers than a hand-built address.
+func TestHandshakeSourceKey_AcceptedConnections(t *testing.T) {
+	for _, tc := range []struct{ name, listen, dialHost, want string }{
+		{"IPv4", "127.0.0.1:0", "127.0.0.1", "127.0.0.1"},
+		{"IPv4 on a dual-stack listener", "[::]:0", "127.0.0.1", "127.0.0.1"},
+		{"IPv6", "[::1]:0", "::1", "::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcpLn, err := net.Listen("tcp", tc.listen)
+			if err != nil {
+				t.Skipf("cannot listen on %s: %v", tc.listen, err)
+			}
+			ln, err := ntcp2.NewNTCP2Listener(tcpLn, newNTCP2TestKeyPair(t).responderConfig)
+			require.NoError(t, err)
+			defer ln.Close()
+
+			_, port, err := net.SplitHostPort(tcpLn.Addr().String())
+			require.NoError(t, err)
+			client, err := net.Dial("tcp", net.JoinHostPort(tc.dialHost, port))
+			require.NoError(t, err)
+			defer client.Close()
+			conn, err := ln.Accept()
+			require.NoError(t, err)
+			defer conn.Close()
+
+			assert.Equal(t, tc.want, handshakeSourceKey(conn.RemoteAddr()))
+		})
+	}
+}
+
+// TestAccept_PerSourceLimitAppliesToRealConnections opens more idle connections
+// from one host than it may hold and expects the surplus to be closed.
+func TestAccept_PerSourceLimitAppliesToRealConnections(t *testing.T) {
+	const perSource, surplus = 2, 3
+
+	transport := newNTCP2PeerPair(t).a
+	setAdmissionLimits(t, transport, 64, perSource)
+	go func() { _, _ = transport.Accept() }()
+
+	for i := 0; i < perSource+surplus; i++ {
+		client, err := net.Dial("tcp", transport.Addr().String())
+		require.NoError(t, err)
+		defer client.Close()
+	}
+
+	require.Eventually(t, func() bool {
+		return transport.metrics.handshakeRefusedSource.Load() == surplus
+	}, 10*time.Second, 10*time.Millisecond, "connections above the per-source limit must be refused")
+	assert.EqualValues(t, perSource, transport.admission.current())
+	assert.Equal(t, perSource, transport.admission.sourceCount(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}))
+}
+
 // TestAdmitInboundHandshake_RefusedConnectionClosesWithoutHandshake is the
 // regression test for the pre-auth cost in finding 004: a connection that
 // arrives while the handshake budget is spent must be closed immediately and
