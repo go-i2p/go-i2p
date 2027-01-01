@@ -147,6 +147,25 @@ func TestAcceptWithTimeoutExpires(t *testing.T) {
 		"Timeout should occur at approximately the specified duration")
 }
 
+// A wait that was given up must not lose the connection that arrives afterwards.
+func TestAcceptWithContext_KeepsLateConnection(t *testing.T) {
+	late := &mockConn{}
+	muxer := Mux(&mockTransport{acceptDelay: 50 * time.Millisecond, acceptConn: late})
+	defer muxer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, err := muxer.AcceptWithContext(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, conn)
+
+	time.Sleep(100 * time.Millisecond)
+	conn, err = muxer.AcceptWithContext(context.Background())
+	require.NoError(t, err)
+	assert.Same(t, late, conn.(*TrackedConn).Conn)
+	assert.False(t, late.closed)
+}
+
 // TestAcceptWithTimeoutTransportError tests error propagation from underlying transport.
 // With the persistent accept loop, transport errors cause retries with backoff.
 // If the transport keeps failing, the timeout fires and DeadlineExceeded is returned.

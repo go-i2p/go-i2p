@@ -718,11 +718,18 @@ func (tmux *TransportMuxer) Addr() net.Addr {
 // connection limit has been reached.
 // Returns nil and any other error from the underlying transport Accept().
 func (tmux *TransportMuxer) AcceptWithTimeout(timeout time.Duration) (net.Conn, error) {
-	tmux.logMuxerMethod("AcceptWithTimeout", logger.Fields{
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return tmux.AcceptWithContext(ctx)
+}
+
+// AcceptWithContext is Accept, but returns the error of ctx when ctx ends first.
+// A connection that arrives later is kept for the next call, or closed by Close.
+func (tmux *TransportMuxer) AcceptWithContext(ctx context.Context) (net.Conn, error) {
+	tmux.logMuxerMethod("AcceptWithContext", logger.Fields{
 		"reason":          "awaiting_connection",
-		"timeout_ms":      timeout.Milliseconds(),
 		"transport_count": len(tmux.trans),
-	}, "debug", "accepting connection with timeout from all transports")
+	}, "debug", "accepting connection from all transports until the context ends")
 
 	if err := tmux.validateTransports(); err != nil {
 		return nil, err
@@ -730,23 +737,17 @@ func (tmux *TransportMuxer) AcceptWithTimeout(timeout time.Duration) (net.Conn, 
 
 	tmux.ensureAcceptLoop()
 
-	return tmux.waitForConnection(timeout)
+	return tmux.waitForConnection(ctx)
 }
 
-// waitForConnection blocks until a connection is accepted, the timeout expires,
-// or the muxer is closed.
-func (tmux *TransportMuxer) waitForConnection(timeout time.Duration) (net.Conn, error) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
+// waitForConnection blocks until a connection is accepted, ctx ends, or the
+// muxer is closed.
+func (tmux *TransportMuxer) waitForConnection(ctx context.Context) (net.Conn, error) {
 	select {
 	case res, ok := <-tmux.acceptChan:
-		return tmux.handleAcceptResultCommon(res, ok, "AcceptWithTimeout")
-	case <-timer.C:
-		tmux.logMuxerMethod("AcceptWithTimeout", logger.Fields{
-			"reason": "timeout_exceeded",
-		}, "debug", "accept timed out")
-		return nil, context.DeadlineExceeded
+		return tmux.handleAcceptResultCommon(res, ok, "AcceptWithContext")
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-tmux.acceptDone:
 		return nil, oops.Errorf("transport muxer closed")
 	}

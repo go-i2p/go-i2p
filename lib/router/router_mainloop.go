@@ -2,7 +2,6 @@ package router
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -208,21 +207,22 @@ func (r *Router) wireInboundHandler() {
 // This is the entry point for the session monitoring subsystem.
 func (r *Router) startSessionMonitors() {
 	log.WithFields(logger.Fields{"at": "startSessionMonitors"}).Debug("Starting session monitors")
+	ctx := r.ctx
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		r.monitorInboundSessions()
+		r.monitorInboundSessions(ctx)
 	}()
 }
 
 // monitorInboundSessions continuously accepts new inbound NTCP2 connections
 // and spawns a message processor goroutine for each new session.
-// This loop runs until the router is stopped.
-func (r *Router) monitorInboundSessions() {
+// This loop runs until ctx, the context of the run, ends.
+func (r *Router) monitorInboundSessions(ctx context.Context) {
 	log.WithFields(logger.Fields{"at": "monitorInboundSessions"}).Debug("Starting inbound session monitor")
 
-	for r.shouldContinueMonitoring() {
-		if conn := r.acceptInboundConnection(); conn != nil {
+	for ctx.Err() == nil {
+		if conn := r.acceptInboundConnection(ctx); conn != nil {
 			r.handleNewConnection(conn)
 		}
 	}
@@ -237,16 +237,16 @@ func (r *Router) shouldContinueMonitoring() bool {
 	return r.running
 }
 
-// acceptInboundConnection attempts to accept a new connection with timeout.
-// Returns nil if timeout occurs, connection fails, or TransportMuxer is nil (during shutdown).
-func (r *Router) acceptInboundConnection() net.Conn {
+// acceptInboundConnection waits for a new connection until ctx ends.
+// Returns nil if ctx ends, the connection fails, or TransportMuxer is nil (during shutdown).
+func (r *Router) acceptInboundConnection(ctx context.Context) net.Conn {
 	muxer := r.transports.Load()
 	if muxer == nil {
 		return nil
 	}
-	conn, err := muxer.AcceptWithTimeout(5 * time.Second)
+	conn, err := muxer.AcceptWithContext(ctx)
 	if err != nil {
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() == nil {
 			log.WithError(err).Warn("Failed to accept inbound connection")
 		}
 		return nil
