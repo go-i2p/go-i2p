@@ -36,6 +36,22 @@ type Reseed struct {
 	// Reusing the same client across multiple reseed operations allows TCP connection
 	// reuse and reduces TLS handshake overhead.
 	httpClient *http.Client
+	// OnData, if set, is called each time a part of a response arrives.
+	OnData func()
+}
+
+// dataReader calls onData after each read that returned data.
+type dataReader struct {
+	io.Reader
+	onData func()
+}
+
+func (d dataReader) Read(p []byte) (int, error) {
+	n, err := d.Reader.Read(p)
+	if n > 0 && d.onData != nil {
+		d.onData()
+	}
+	return n, err
 }
 
 // SingleReseed fetches and parses an SU3 reseed bundle from the given URI, returning the extracted RouterInfos.
@@ -54,7 +70,7 @@ func (r *Reseed) SingleReseedWithContext(ctx context.Context, uri string) ([]rou
 	}
 	defer response.Body.Close()
 
-	su3file, err := r.readSU3File(response.Body)
+	su3file, err := r.readSU3File(dataReader{response.Body, r.OnData})
 	if err != nil {
 		return nil, err
 	}

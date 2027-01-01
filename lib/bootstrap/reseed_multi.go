@@ -2,8 +2,9 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
-	"sync"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/go-i2p/common/router_info"
@@ -145,118 +146,116 @@ func (rb *ReseedBootstrap) rankServersByHealth() []*config.ReseedConfig {
 	return ranked
 }
 
-// fetchState holds the shared state for concurrent server fetching operations.
-type fetchState struct {
-	results    []ReseedResult
-	resultsMu  sync.Mutex
-	wg         sync.WaitGroup
+// reseedRound asks reseed servers in order and collects their answers. Only the
+// goroutine running fetchFromServers uses it; fetches report through the channels.
+type reseedRound struct {
+	rb         *ReseedBootstrap
+	servers    []*config.ReseedConfig
+	minServers int
+	asked      int
 	success    int
-	minServers int                // cancel context when this many servers succeed
-	cancelFunc context.CancelFunc // cancel remaining fetches when enough succeed
+	results    []ReseedResult
+	answers    chan ReseedResult
+	progress   chan struct{}
 }
 
-// appendResult safely appends a result to the fetch state and updates the success count.
-// When enough servers have succeeded, cancels the context to stop remaining fetches.
-func (fs *fetchState) appendResult(result ReseedResult) {
-	fs.resultsMu.Lock()
-	defer fs.resultsMu.Unlock()
-	fs.results = append(fs.results, result)
-	if result.Error == nil && len(result.RouterInfos) > 0 {
-		fs.success++
-		// Cancel remaining fetches when we have enough successful responses.
-		// This prevents contacting more reseed servers than necessary.
-		if fs.success >= fs.minServers && fs.cancelFunc != nil {
-			fs.cancelFunc()
-		}
+// open reports whether the round still needs, and can get, an answer.
+func (r *reseedRound) open() bool {
+	return r.success < r.minServers && len(r.results) < r.asked
+}
+
+// ask contacts up to n servers that were not asked yet, unless enough answered.
+func (r *reseedRound) ask(ctx context.Context, n int) {
+	ctx = httptrace.WithClientTrace(ctx, r.connectTrace())
+	for ; n > 0 && r.success < r.minServers && r.asked < len(r.servers); n-- {
+		server := r.servers[r.asked]
+		r.asked++
+		go func() { r.answers <- r.rb.fetchFromSingleServer(ctx, server, r.signOfLife) }()
 	}
 }
 
-// hasEnoughSuccess checks if the minimum number of successful servers has been reached.
-func (fs *fetchState) hasEnoughSuccess(minServers int) bool {
-	fs.resultsMu.Lock()
-	defer fs.resultsMu.Unlock()
-	return fs.success >= minServers
+// connectTrace reports each connection step a server completes, so that a slow
+// network is not mistaken for silent servers.
+func (r *reseedRound) connectTrace() *httptrace.ClientTrace {
+	step := func(err error) {
+		if err == nil {
+			r.signOfLife()
+		}
+	}
+	return &httptrace.ClientTrace{
+		ConnectDone:      func(_, _ string, err error) { step(err) },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { step(err) },
+	}
 }
 
-// isContextCancelled checks if the context has been cancelled.
-func isContextCancelled(ctx context.Context) bool {
+func (r *reseedRound) signOfLife() {
 	select {
-	case <-ctx.Done():
-		return true
+	case r.progress <- struct{}{}:
 	default:
-		return false
 	}
 }
 
-// logMinimumServersReached logs when the minimum number of successful servers is reached.
-func logMinimumServersReached(success, minServers int) {
-	// Logging consolidated to error paths only
-}
-
-// fetchFromServerAsync performs an async fetch from a single server with semaphore control.
-func (rb *ReseedBootstrap) fetchFromServerAsync(ctx context.Context, srv *config.ReseedConfig, semaphore chan struct{}, fs *fetchState) {
-	defer fs.wg.Done()
-
-	// Acquire semaphore or handle context cancellation
-	select {
-	case semaphore <- struct{}{}:
-		defer func() { <-semaphore }()
-	case <-ctx.Done():
-		fs.appendResult(ReseedResult{
-			ServerURL: srv.URL,
-			Error:     ctx.Err(),
-		})
-		return
+func (r *reseedRound) record(result ReseedResult) {
+	r.results = append(r.results, result)
+	if result.Error == nil && len(result.RouterInfos) > 0 {
+		r.success++
 	}
-
-	result := rb.fetchFromSingleServer(ctx, srv)
-	fs.appendResult(result)
 }
 
-// fetchFromServers fetches from servers concurrently until minServers succeed or all fail.
-// It uses a semaphore to limit concurrent requests and cancels remaining requests
-// once enough servers have responded successfully to avoid unnecessary network exposure.
+// collect gathers answers until minServers are good, every server has answered, or
+// the time limit is reached. A silent server does not hold its slot: more servers
+// are asked when nothing happens for reseedHedgeDelay.
+func (r *reseedRound) collect(ctx context.Context) {
+	silence := time.NewTimer(reseedHedgeDelay)
+	defer silence.Stop()
+	for r.open() {
+		select {
+		case result := <-r.answers:
+			r.record(result)
+			r.ask(ctx, 1)
+		case <-r.progress:
+		case <-silence.C:
+			r.ask(ctx, maxConcurrentReseedServers)
+		case <-ctx.Done():
+			return
+		}
+		silence.Reset(reseedHedgeDelay)
+	}
+}
+
+// fetchFromServers fetches from servers concurrently, see collect for when it stops,
+// and returns one result per server asked. Requests still running at the end are
+// cancelled to avoid unnecessary network exposure.
 func (rb *ReseedBootstrap) fetchFromServers(ctx context.Context, servers []*config.ReseedConfig, minServers int) []ReseedResult {
-	fs := &fetchState{
-		results:    make([]ReseedResult, 0, len(servers)),
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	round := &reseedRound{
+		rb:         rb,
+		servers:    servers,
 		minServers: minServers,
+		answers:    make(chan ReseedResult, len(servers)),
+		progress:   make(chan struct{}, 1),
 	}
+	round.ask(ctx, maxConcurrentReseedServers)
+	round.collect(ctx)
 
-	// Create a cancellable context: cancelled when enough servers succeed.
-	// This prevents contacting more servers than necessary (privacy concern).
-	fetchCtx, fetchCancel := context.WithCancel(ctx)
-	defer fetchCancel()
-	fs.cancelFunc = fetchCancel
-
-	// Limit concurrent requests to avoid overwhelming the network
-	semaphore := make(chan struct{}, maxConcurrentReseedServers)
-
-	for _, server := range servers {
-		if isContextCancelled(fetchCtx) {
-			break
-		}
-
-		if fs.hasEnoughSuccess(minServers) {
-			logMinimumServersReached(fs.success, minServers)
-			break
-		}
-
-		fs.wg.Add(1)
-		go rb.fetchFromServerAsync(fetchCtx, server, semaphore, fs)
+	cancel()
+	for len(round.results) < round.asked {
+		round.record(<-round.answers)
 	}
-
-	fs.wg.Wait()
-	return fs.results
+	return round.results
 }
 
-// fetchFromSingleServer fetches RouterInfos from a single reseed server.
+// fetchFromSingleServer fetches RouterInfos from a single reseed server and calls
+// onData, if set, while the answer arrives.
 //
 // The request is bounded by a per-server timeout (reseedRequestTimeout) derived from the
 // passed context, so a slow or unresponsive server is cut off rather than blocking the
 // whole reseed. Because the derived context is also cancelled when the parent context is
 // cancelled (the overall ReseedTimeout, or the early-exit cancel once enough servers
 // succeed), in-flight requests are actually aborted in both cases.
-func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig) ReseedResult {
+func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig, onData func()) ReseedResult {
 	startTime := time.Now()
 
 	log.WithFields(logger.Fields{
@@ -283,6 +282,7 @@ func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *co
 	defer cancel()
 
 	reseeder := reseed.NewReseed()
+	reseeder.OnData = onData
 	routerInfos, err := reseeder.SingleReseedWithContext(reseedCtx, server.URL)
 	duration := time.Since(startTime)
 
