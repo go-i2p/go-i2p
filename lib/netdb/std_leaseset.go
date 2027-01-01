@@ -469,8 +469,9 @@ func (db *StdNetDB) fetchLeaseSetBytes(
 ) ([]byte, error) {
 	log.WithField("hash", hash).Debug("Getting " + typeName + " bytes")
 
-	// Check memory cache first
-	if data, err := db.checkCacheForLeaseSet(hash, typeName, cacheCheck); data != nil || err != nil {
+	// Check memory cache first. Callers try each type in turn, so if the cache has
+	// another one, neither the disk nor the network has anything to add.
+	if data, cached, err := db.checkCacheForLeaseSet(hash, typeName, cacheCheck); cached {
 		return data, err
 	}
 
@@ -484,7 +485,7 @@ func (db *StdNetDB) fetchLeaseSetBytes(
 		// .b32.i2p destination we have never contacted) actually query the
 		// network instead of returning not-found immediately.
 		if db.tryNetworkLeaseSetLookup(hash) {
-			if data, cacheErr := db.checkCacheForLeaseSet(hash, typeName, cacheCheck); data != nil || cacheErr != nil {
+			if data, cached, cacheErr := db.checkCacheForLeaseSet(hash, typeName, cacheCheck); cached {
 				return data, cacheErr
 			}
 		}
@@ -502,32 +503,32 @@ func (db *StdNetDB) fetchLeaseSetBytes(
 	return data, nil
 }
 
-// checkCacheForLeaseSet checks the memory cache for a LeaseSet entry.
+// checkCacheForLeaseSet checks the memory cache for a LeaseSet entry, and reports
+// whether there is one. An entry of another type than the wanted one is an error.
 func (db *StdNetDB) checkCacheForLeaseSet(
 	hash common.Hash,
 	typeName string,
 	cacheCheck func(Entry) ([]byte, error),
-) ([]byte, error) {
+) (data []byte, cached bool, err error) {
 	db.lsCache.mu.RLock()
 	defer db.lsCache.mu.RUnlock()
 
 	entry, ok := db.lsCache.entries[hash]
 	if !ok {
-		return nil, nil
+		return nil, false, nil
 	}
 
-	data, err := cacheCheck(entry)
-	if data == nil && err == nil {
-		return nil, nil
-	}
-
+	data, err = cacheCheck(entry)
 	if err != nil {
 		log.WithError(err).Error("Failed to serialize cached " + typeName)
-		return nil, oops.Errorf("failed to serialize %s: %w", typeName, err)
+		return nil, true, oops.Errorf("failed to serialize %s: %w", typeName, err)
+	}
+	if data == nil {
+		return nil, true, oops.Errorf("%s not found: the cached entry has another type", typeName)
 	}
 
 	log.WithFields(logger.Fields{"at": "GetLeaseSet", "type": typeName}).Debug("found in memory cache")
-	return data, nil
+	return data, true, nil
 }
 
 // GetLeaseSetBytes retrieves LeaseSet data as bytes from the database.

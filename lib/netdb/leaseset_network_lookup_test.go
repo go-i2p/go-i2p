@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/lease_set2"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -76,4 +77,22 @@ func TestTryNetworkLeaseSetLookup_NilProvider(t *testing.T) {
 	db := NewStdNetDB(t.TempDir())
 	var hash common.Hash
 	assert.False(t, db.tryNetworkLeaseSetLookup(hash))
+}
+
+// TestGetLeaseSetBytes_OtherTypeInMemory verifies that the network is not searched
+// for one type of LeaseSet while another is in memory. A destination has only one.
+func TestGetLeaseSetBytes_OtherTypeInMemory(t *testing.T) {
+	db := NewStdNetDB(t.TempDir())
+	hash := common.Hash{0xAB}
+	db.lsCache.put(hash, Entry{LeaseSet2: &lease_set2.LeaseSet2{}})
+
+	called := false
+	db.SetLeaseSetNetworkLookup(func(common.Hash) bool {
+		called = true
+		return false
+	})
+
+	_, err := db.GetLeaseSetBytes(hash)
+	assert.Error(t, err)
+	assert.False(t, called, "searched the network for a LeaseSet that is in memory")
 }

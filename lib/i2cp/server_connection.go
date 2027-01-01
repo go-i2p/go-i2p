@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	common "github.com/go-i2p/common/data"
 	"github.com/go-i2p/logger"
 	"github.com/samber/oops"
 	"golang.org/x/time/rate"
@@ -494,14 +496,28 @@ func (s *Server) processOneMessage(conn net.Conn, sessionPtr **Session) bool {
 	}
 
 	if msg.Type == MessageTypeHostLookup {
+		lookups := s.getOrCreateConnectionState(conn).lookups
+		select {
+		case lookups <- struct{}{}:
+		case <-s.ctx.Done():
+			return false
+		}
 		session := *sessionPtr
 		s.wg.Add(1)
-		go s.answerHostLookup(conn, msg, session)
+		go func() {
+			defer func() { <-lookups }()
+			s.answerHostLookup(conn, msg, session)
+		}()
 		return true
 	}
 
 	return s.processAndRespond(conn, msg, sessionPtr)
 }
+
+// maxLookupsAtOnce is how many lookups of a client are answered at the same
+// time. Network lookups alone can reach 160, as each takes up to 10 seconds. A
+// client that doesn't read its replies has to wait once it has this many.
+const maxLookupsAtOnce = 256
 
 // answerHostLookup handles a HostLookup and sends the reply. It runs on its own
 // goroutine, since a network lookup takes up to 10 seconds, and the messages and
@@ -707,6 +723,7 @@ func (s *Server) getOrCreateConnectionState(conn net.Conn) *connectionState {
 			messageCount:      0,
 			bytesRead:         0,
 			hostLookupLimiter: rate.NewLimiter(hostLookupLimit, hostLookupBurst),
+			lookups:           make(chan struct{}, maxLookupsAtOnce),
 		}
 		s.connStates[conn] = state
 	}
@@ -794,6 +811,10 @@ func (s *Server) allowHostLookup(conn net.Conn, msg *Message) (*Message, bool) {
 		return nil, true
 	}
 
+	if s.answersFromMemory(msg.Payload) {
+		return nil, true
+	}
+
 	state := s.getOrCreateConnectionState(conn)
 	if state.hostLookupLimiter.Allow() {
 		return nil, true
@@ -822,6 +843,34 @@ func (s *Server) allowHostLookup(conn net.Conn, msg *Message) (*Message, bool) {
 	}
 
 	return response, false
+}
+
+// answersFromMemory reports whether a HostLookup sends nothing to other routers.
+// The limit is there to protect those. Clients look up a name and its address
+// again for each connection, so a page with many images needs a lot of lookups.
+func (s *Server) answersFromMemory(payload []byte) bool {
+	lookup, err := ParseHostLookupPayload(payload)
+	if err != nil {
+		return false
+	}
+
+	var hash common.Hash
+	switch lookup.LookupType {
+	case HostLookupTypeHash:
+		copy(hash[:], lookup.Hash)
+	case HostLookupTypeHostname:
+		if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(lookup.Query)), ".b32.i2p") {
+			return true
+		}
+		var ok bool
+		if hash, ok = hashFromB32Address(lookup.Query); !ok {
+			return false
+		}
+	default:
+		return false
+	}
+	db, ok := s.netdb.(interface{ HasLeaseSetLocal(common.Hash) bool })
+	return ok && db.HasLeaseSetLocal(hash)
 }
 
 func extractHostLookupRequestID(payload []byte) uint32 {

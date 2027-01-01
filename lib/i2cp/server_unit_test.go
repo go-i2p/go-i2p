@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -713,7 +714,7 @@ func TestAllowHostLookup_RateLimitedPerConnection(t *testing.T) {
 	payload, err := (&HostLookupPayload{
 		RequestID:  77,
 		LookupType: HostLookupTypeHostname,
-		Query:      "forum.i2p",
+		Query:      strings.Repeat("a", 52) + ".b32.i2p",
 	}).MarshalBinary()
 	require.NoError(t, err)
 

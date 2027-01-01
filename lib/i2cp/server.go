@@ -58,7 +58,8 @@ func shouldCloseConnection(err error) bool {
 type HostnameResolver interface {
 	// ResolveHostname resolves an I2P hostname (e.g., "forum.i2p") to the raw
 	// Destination bytes. Returns the destination bytes and nil on success,
-	// or nil and an error if the hostname cannot be resolved.
+	// or nil and an error if the hostname cannot be resolved. It must not search
+	// the network, except for .b32.i2p names: lookups of others are not limited.
 	ResolveHostname(hostname string) ([]byte, error)
 }
 
@@ -131,7 +132,8 @@ type connectionState struct {
 	messageCount      int
 	bytesRead         uint64
 	hostLookupLimiter *rate.Limiter
-	authenticated     atomic.Bool // true if this connection has been authenticated (or auth not required)
+	lookups           chan struct{} // Holds an entry for each HostLookup being answered
+	authenticated     atomic.Bool   // true if this connection has been authenticated (or auth not required)
 }
 
 // Server is an I2CP protocol server that accepts client connections
