@@ -131,8 +131,9 @@ const (
 	maxConcurrentReseedServers = 3
 
 	// reseedHedgeDelay is how long the servers asked so far may be silent before
-	// more are asked.
-	reseedHedgeDelay = 2 * time.Second
+	// more are asked. With 2 seconds, healthy downloads at 20 KB/s were taken for
+	// silent servers, and the extra downloads slowed them down.
+	reseedHedgeDelay = 3 * time.Second
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
