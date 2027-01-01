@@ -898,6 +898,26 @@ func TestMessageIDGeneration(t *testing.T) {
 	assert.Len(t, ids, 100, "unique IDs")
 }
 
+// TestMessageIDsApartFromNonces verifies that the router's IDs don't match the nonces
+// of a client, which count from 1. Some clients take one for the other.
+func TestMessageIDsApartFromNonces(t *testing.T) {
+	server, session, _ := newStatusTestServer(t)
+	session.SetOutboundPool(tunnel.NewTunnelPool(&mockPeerSelector{}))
+	dest, err := createTestDestination()
+	require.NoError(t, err)
+
+	const messages = 100
+	for nonce := uint32(1); nonce <= messages; nonce++ {
+		msg := buildSendMessageMessage(t, session, &SendMessagePayload{
+			Destination: *dest, Payload: []byte("message"), Nonce: nonce,
+		})
+		accepted, err := server.handleSendMessage(msg, &session)
+		require.NoError(t, err)
+		assert.Greater(t, binary.BigEndian.Uint32(accepted.Payload[2:6]), uint32(messages))
+	}
+	server.wg.Wait()
+}
+
 // TestMessageStatusPayloadFormat verifies the exact wire format specification.
 func TestMessageStatusPayloadFormat(t *testing.T) {
 	// According to I2CP spec v0.9.67, MessageStatus payload is:
