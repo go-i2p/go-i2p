@@ -3,20 +3,29 @@
 package ntcp2
 
 import (
-	"syscall"
+	"net"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// tcpUserTimeout is TCP_USER_TIMEOUT, which package syscall lacks on some
-// architectures.
-const tcpUserTimeout = 0x12
-
-// setUnackedTimeout makes the system close a connection whose data stays
-// unacknowledged for d. The limit also applies to keepalive probes, so they are
-// repeated every second or a single lost one would end an idle session.
-func setUnackedTimeout(fd uintptr, d time.Duration) error {
-	if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL, 1); err != nil {
-		return err
+// unansweredData returns how often the system repeated the oldest unacknowledged
+// data of conn in a row, and how long ago the peer last acknowledged anything.
+func unansweredData(conn net.Conn) (retries int, silence time.Duration) {
+	tcp := tcpConnOf(conn)
+	if tcp == nil {
+		return 0, 0
 	}
-	return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpUserTimeout, int(d.Milliseconds()))
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0, 0
+	}
+	var info *unix.TCPInfo
+	_ = raw.Control(func(fd uintptr) {
+		info, _ = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+	})
+	if info == nil || info.Unacked == 0 {
+		return 0, 0
+	}
+	return int(info.Backoff), time.Duration(info.Last_ack_recv) * time.Millisecond
 }
