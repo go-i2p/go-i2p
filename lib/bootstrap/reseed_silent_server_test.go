@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -64,12 +65,17 @@ func newFakeReseed(t *testing.T) *fakeReseed {
 	return &fakeReseed{t: t, key: key}
 }
 
-func (f *fakeReseed) add(handler http.HandlerFunc) {
+func (f *fakeReseed) add(handler http.HandlerFunc) { f.addSlow(0, handler) }
+
+// addSlow adds a server whose link needs the given time for each larger write.
+func (f *fakeReseed) addSlow(perWrite time.Duration, handler http.HandlerFunc) {
 	asked := &atomic.Int32{}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked.Add(1)
 		handler(w, r)
 	}))
+	server.Listener = slowListener{server.Listener, perWrite}
+	server.StartTLS()
 	f.t.Cleanup(server.Close)
 	f.asked = append(f.asked, asked)
 	f.servers = append(f.servers, &config.ReseedConfig{URL: server.URL + "/"})
@@ -81,17 +87,38 @@ func (f *fakeReseed) addGood(n int) {
 	f.add(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(bundle) })
 }
 
-// addTrickling adds a server that spreads its bundle over the given time.
-func (f *fakeReseed) addTrickling(n int, over time.Duration) {
+// slowConn needs the given time for each larger write, as on a slow link where a
+// single TLS record takes seconds.
+type slowConn struct {
+	net.Conn
+	perWrite time.Duration
+}
+
+func (c slowConn) Write(p []byte) (int, error) {
 	const parts = 20
-	bundle := f.bundle(n)
-	f.add(func(w http.ResponseWriter, _ *http.Request) {
-		for i := range parts {
-			_, _ = w.Write(bundle[len(bundle)*i/parts : len(bundle)*(i+1)/parts])
-			_ = http.NewResponseController(w).Flush()
-			time.Sleep(over / parts)
+	if len(p) < 500 {
+		return c.Conn.Write(p)
+	}
+	for i := range parts {
+		if _, err := c.Conn.Write(p[len(p)*i/parts : len(p)*(i+1)/parts]); err != nil {
+			return 0, err
 		}
-	})
+		time.Sleep(c.perWrite / parts)
+	}
+	return len(p), nil
+}
+
+type slowListener struct {
+	net.Listener
+	perWrite time.Duration
+}
+
+func (l slowListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return slowConn{conn, l.perWrite}, nil
 }
 
 func (f *fakeReseed) addFailing() {
@@ -162,8 +189,9 @@ func TestGetPeers_SilentReseedServers(t *testing.T) {
 // of life: no more servers are asked while it runs.
 func TestMultiServerReseed_SlowDownload(t *testing.T) {
 	f := newFakeReseed(t)
+	bundle := f.bundle(2)
 	for range maxConcurrentReseedServers {
-		f.addTrickling(2, 2*reseedHedgeDelay)
+		f.addSlow(reseedHedgeDelay*5/4, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(bundle) })
 	}
 	f.addFailing()
 	rb := f.bootstrap()

@@ -2,9 +2,7 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/hex"
-	"net/http/httptrace"
 	"time"
 
 	"github.com/go-i2p/common/router_info"
@@ -166,7 +164,6 @@ func (r *reseedRound) open() bool {
 
 // ask contacts up to n servers that were not asked yet, unless enough answered.
 func (r *reseedRound) ask(ctx context.Context, n int) {
-	ctx = httptrace.WithClientTrace(ctx, r.connectTrace())
 	for ; n > 0 && r.success < r.minServers && r.asked < len(r.servers); n-- {
 		server := r.servers[r.asked]
 		r.asked++
@@ -174,20 +171,8 @@ func (r *reseedRound) ask(ctx context.Context, n int) {
 	}
 }
 
-// connectTrace reports each connection step a server completes, so that a slow
-// network is not mistaken for silent servers.
-func (r *reseedRound) connectTrace() *httptrace.ClientTrace {
-	step := func(err error) {
-		if err == nil {
-			r.signOfLife()
-		}
-	}
-	return &httptrace.ClientTrace{
-		ConnectDone:      func(_, _ string, err error) { step(err) },
-		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { step(err) },
-	}
-}
-
+// signOfLife reports that a server accepted the connection or sent data, so that a
+// slow network is not mistaken for silent servers.
 func (r *reseedRound) signOfLife() {
 	select {
 	case r.progress <- struct{}{}:
@@ -248,14 +233,14 @@ func (rb *ReseedBootstrap) fetchFromServers(ctx context.Context, servers []*conf
 }
 
 // fetchFromSingleServer fetches RouterInfos from a single reseed server and calls
-// onData, if set, while the answer arrives.
+// onProgress, if set, while the server connects and answers.
 //
 // The request is bounded by a per-server timeout (reseedRequestTimeout) derived from the
 // passed context, so a slow or unresponsive server is cut off rather than blocking the
 // whole reseed. Because the derived context is also cancelled when the parent context is
 // cancelled (the overall ReseedTimeout, or the early-exit cancel once enough servers
 // succeed), in-flight requests are actually aborted in both cases.
-func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig, onData func()) ReseedResult {
+func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig, onProgress func()) ReseedResult {
 	startTime := time.Now()
 
 	log.WithFields(logger.Fields{
@@ -282,7 +267,7 @@ func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *co
 	defer cancel()
 
 	reseeder := reseed.NewReseed()
-	reseeder.OnData = onData
+	reseeder.OnProgress = onProgress
 	routerInfos, err := reseeder.SingleReseedWithContext(reseedCtx, server.URL)
 	duration := time.Since(startTime)
 

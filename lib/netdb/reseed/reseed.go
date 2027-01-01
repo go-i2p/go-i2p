@@ -36,22 +36,34 @@ type Reseed struct {
 	// Reusing the same client across multiple reseed operations allows TCP connection
 	// reuse and reduces TLS handshake overhead.
 	httpClient *http.Client
-	// OnData, if set, is called each time a part of a response arrives.
-	OnData func()
+	// OnProgress, if set, is called when a server accepts the connection and each
+	// time data arrives from it.
+	OnProgress func()
 }
 
-// dataReader calls onData after each read that returned data.
-type dataReader struct {
-	io.Reader
-	onData func()
+// progressConn calls onProgress after each read that returned data. It sits below
+// TLS because on a slow link one TLS record can take seconds to arrive.
+type progressConn struct {
+	net.Conn
+	onProgress func()
 }
 
-func (d dataReader) Read(p []byte) (int, error) {
-	n, err := d.Reader.Read(p)
-	if n > 0 && d.onData != nil {
-		d.onData()
+func (c progressConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.onProgress()
 	}
 	return n, err
+}
+
+// dialContext connects to a reseed server and reports the progress to OnProgress.
+func (r *Reseed) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := r.Dialer.DialContext(ctx, network, addr)
+	if err != nil || r.OnProgress == nil {
+		return conn, err
+	}
+	r.OnProgress()
+	return progressConn{conn, r.OnProgress}, nil
 }
 
 // SingleReseed fetches and parses an SU3 reseed bundle from the given URI, returning the extracted RouterInfos.
@@ -70,7 +82,7 @@ func (r *Reseed) SingleReseedWithContext(ctx context.Context, uri string) ([]rou
 	}
 	defer response.Body.Close()
 
-	su3file, err := r.readSU3File(dataReader{response.Body, r.OnData})
+	su3file, err := r.readSU3File(response.Body)
 	if err != nil {
 		return nil, err
 	}
