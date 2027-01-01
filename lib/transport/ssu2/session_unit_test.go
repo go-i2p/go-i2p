@@ -601,5 +601,41 @@ func TestHandleRetransmissions_RetransmitsExpired(t *testing.T) {
 	// At minimum, the function should not panic.
 }
 
+// TestReadFrame_SilentPeer verifies that a peer that only acknowledges our messages
+// keeps the session open at the read deadline, and a silent one doesn't.
+func TestReadFrame_SilentPeer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping loopback test in short mode")
+	}
+	for name, tc := range map[string]struct {
+		peerAcks bool
+		want     receiveAction
+	}{
+		"acknowledges": {true, receiveRetry},
+		"silent":       {false, receiveFatal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			serverConn, clientConn := loopbackPair(t, ctx)
+			defer serverConn.CloseImmediate()
+			defer clientConn.CloseImmediate()
+			s := NewSSU2SessionDeferred(serverConn, ctx, newTestLogger("silent_peer"))
+
+			time.Sleep(200 * time.Millisecond) // the ACKs of the handshake
+			almost := time.Now().Add(500*time.Millisecond - ssu2ReadDeadline).UnixNano()
+			atomic.StoreInt64(&s.lastHeardNano, almost)
+			if tc.peerAcks {
+				data, err := marshalI2NPShort(newTestI2NPMessage([]byte("hello")))
+				require.NoError(t, err)
+				require.NoError(t, s.sendTrackedBlocks(data, []*ssu2noise.SSU2Block{ssu2noise.NewSSU2Block(ssu2noise.BlockTypeI2NPMessage, data)}))
+			}
+
+			_, action := s.readFrame(make([]byte, maxI2NPMessageSize))
+			assert.Equal(t, tc.want, action)
+		})
+	}
+}
+
 // Satisfy the compiler: ensure i2np import is used.
 var _ = i2np.I2NPMessageTypeDeliveryStatus

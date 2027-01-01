@@ -70,6 +70,7 @@ type SSU2Session struct {
 	maxRetransmit   int
 	lastSendNano    int64 // atomic unix-nano of most recent Write call
 	lastUsedNano    int64 // atomic unix-nano of the last message sent or received
+	lastHeardNano   int64 // atomic unix-nano of the last message from the peer or ACK of one of ours
 
 	// peerTestLimiter enforces a per-session cap on PeerTest (Bob-role) relays.
 	// Burst of 3 with a sustained rate of 1/s (I2P spec allows infrequent tests).
@@ -114,6 +115,7 @@ func NewSSU2SessionDeferred(conn *ssu2noise.SSU2Conn, ctx context.Context, logge
 		packetToPending: make(map[uint32]uint64),
 		maxRetransmit:   DefaultMaxRetransmissions,
 		lastUsedNano:    time.Now().UnixNano(),
+		lastHeardNano:   time.Now().UnixNano(),
 	}
 	s.peerTestLimiter = rate.NewLimiter(rate.Limit(perSessionPeerTestRateLimit), perSessionPeerTestBurst)
 	s.wireDataHandlerCallbacks()
@@ -357,6 +359,16 @@ func (s *SSU2Session) WriteBlocks(blocks []*ssu2noise.SSU2Block) error {
 
 func (s *SSU2Session) markUsed() {
 	atomic.StoreInt64(&s.lastUsedNano, time.Now().UnixNano())
+}
+
+func (s *SSU2Session) markHeard() {
+	atomic.StoreInt64(&s.lastHeardNano, time.Now().UnixNano())
+}
+
+// silenceDeadline returns when the session is closed if the peer stays silent.
+// Keepalives don't count: they would keep an unused session open.
+func (s *SSU2Session) silenceDeadline() time.Time {
+	return time.Unix(0, atomic.LoadInt64(&s.lastHeardNano)).Add(ssu2ReadDeadline)
 }
 
 // idleFor returns the time since the session last sent or received a message.
@@ -883,6 +895,7 @@ func (s *SSU2Session) ackPendingByPackets(packetNums []uint32) {
 	}
 	s.pendingMsgsMu.Unlock()
 	if ackedBytes > 0 {
+		s.markHeard()
 		s.congestionCtrl.OnAck(ackedBytes)
 	}
 }
@@ -891,7 +904,8 @@ func (s *SSU2Session) discardRemainingMessages() {
 	s.SessionCore.DiscardRemaining()
 }
 
-// ssu2ReadDeadline is the maximum time to wait for a message before checking session state.
+// ssu2ReadDeadline is how long a session stays open without a message from the peer
+// or an ACK of one of ours.
 const ssu2ReadDeadline = 5 * time.Minute
 
 // maxI2NPMessageSize is the maximum reassembled I2NP message size (I2NP spec
@@ -1073,14 +1087,21 @@ func (s *SSU2Session) readFrame(buf []byte) (int, receiveAction) {
 	if conn == nil {
 		return 0, receiveFatal
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(ssu2ReadDeadline)); err != nil {
+	deadline := s.silenceDeadline()
+	if err := conn.SetReadDeadline(deadline); err != nil {
 		s.Logger().WithError(err).Error("Failed to set read deadline")
 		return 0, receiveFatal
 	}
 	n, err := conn.Read(buf)
 	if err != nil {
+		// The peer had no message for us but acknowledged ours.
+		if !time.Now().Before(deadline) && s.silenceDeadline().After(deadline) {
+			recordSSU2ReadTimeoutRetry()
+			return 0, receiveRetry
+		}
 		return 0, s.handleReadError(err)
 	}
+	s.markHeard()
 	return n, -1 // proceed to dispatch
 }
 
