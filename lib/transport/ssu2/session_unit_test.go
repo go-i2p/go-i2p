@@ -424,6 +424,57 @@ func TestSession_DropsDuplicateMessages(t *testing.T) {
 	}
 }
 
+// TestSession_ResendsWhileWaitingForWindow verifies that a session whose window is
+// full of lost messages resends them and then sends the next one.
+func TestSession_ResendsWhileWaitingForWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping loopback test in short mode")
+	}
+	server, client, cancel := makeTestSession(t)
+	defer cancel()
+	defer server.Close()
+	defer client.Close()
+
+	lost, next := newTestI2NPMessage([]byte("lost")), newTestI2NPMessage([]byte("next"))
+	data, err := marshalI2NPShort(lost)
+	require.NoError(t, err)
+	blocks, err := fragmentSSU2Short(data, maxSSU2PayloadIPv6)
+	require.NoError(t, err)
+	server.congestionCtrl.OnPacketSent(server.congestionCtrl.GetCWND())
+	server.trackPendingBlocks(data, blocks)
+
+	require.NoError(t, server.QueueSendI2NP(next))
+	for _, want := range []i2np.Message{lost, next} {
+		got, err := client.ReadNextI2NP()
+		require.NoError(t, err, "the session is stuck")
+		assert.Equal(t, want.MessageID(), got.MessageID())
+	}
+}
+
+// TestSession_CloseWhileWaitingForWindow verifies that a session that waits for its
+// window can be closed.
+func TestSession_CloseWhileWaitingForWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping loopback test in short mode")
+	}
+	server, client, cancel := makeTestSession(t)
+	defer cancel()
+	defer client.Close()
+
+	server.congestionCtrl.OnPacketSent(server.congestionCtrl.GetCWND())
+	require.NoError(t, server.QueueSendI2NP(newTestI2NPMessage([]byte("waiting"))))
+	require.Eventually(t, func() bool { return server.SendQueueSize() == 0 }, 5*time.Second, time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- server.Close() }()
+	select {
+	case err := <-closed:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
 // TestIsDuplicate_ForgetsOldMessages verifies how long message IDs are remembered.
 func TestIsDuplicate_ForgetsOldMessages(t *testing.T) {
 	s := newTrackingOnlySession()
