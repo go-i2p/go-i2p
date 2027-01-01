@@ -59,12 +59,12 @@ func (p *pendingSends) take(peer common.Hash) []pendingSend {
 	return sends
 }
 
-// sendWhenConnected sends msg to a peer without waiting for a connection. If
-// there is none yet, the message is queued and failed is called later if it
-// can't be sent.
+// sendWhenConnected sends msg to a peer without waiting for a connection or for
+// a slow peer. If there is no connection yet, the message is queued and failed is
+// called later if it can't be sent.
 func (r *Router) sendWhenConnected(peer common.Hash, msg i2np.Message, failed func(error)) error {
 	if session, err := r.getSessionByHash(peer); err == nil {
-		return session.QueueSendI2NP(msg)
+		return session.QueueRelayI2NP(msg)
 	}
 	first, err := r.pendingSends.add(peer, pendingSend{msg, failed})
 	if err != nil || !first {

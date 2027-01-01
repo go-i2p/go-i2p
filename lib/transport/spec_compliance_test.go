@@ -118,10 +118,11 @@ func TestTransportSessionInterface_BidirectionalI2NP(t *testing.T) {
 
 	// Required methods for bidirectional I2NP exchange
 	requiredMethods := map[string]string{
-		"QueueSendI2NP": "send direction — queue I2NP message for outbound delivery",
-		"ReadNextI2NP":  "receive direction — blocking read of next inbound I2NP message",
-		"SendQueueSize": "send queue depth monitoring",
-		"Close":         "session lifecycle cleanup",
+		"QueueSendI2NP":  "send direction — queue I2NP message for outbound delivery",
+		"QueueRelayI2NP": "send direction — pass on a message for other routers without waiting",
+		"ReadNextI2NP":   "receive direction — blocking read of next inbound I2NP message",
+		"SendQueueSize":  "send queue depth monitoring",
+		"Close":          "session lifecycle cleanup",
 	}
 
 	for method, purpose := range requiredMethods {
@@ -489,6 +490,10 @@ type bidirectionalMockSession struct {
 	sentMessages []i2np.Message
 	recvQueue    chan i2np.Message
 	mu           sync.Mutex
+}
+
+func (s *bidirectionalMockSession) QueueRelayI2NP(msg i2np.Message) error {
+	return s.QueueSendI2NP(msg)
 }
 
 func (s *bidirectionalMockSession) QueueSendI2NP(msg i2np.Message) error {
