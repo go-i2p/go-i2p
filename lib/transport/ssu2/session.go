@@ -939,7 +939,9 @@ func (s *SSU2Session) dispatchReceived(frame []byte) error {
 		s.Logger().WithField("message_id", msg.MessageID()).Debug("Dropping duplicate I2NP message")
 		return nil
 	}
-	if err := s.checkInboundRateLimit(msg); err != nil {
+	// While this waits, go-noise still answers the peer and drops what no longer
+	// fits in its queue.
+	if err := s.WaitInbound(msg); err != nil {
 		return err
 	}
 	return s.deliverMessage(msg)
@@ -956,15 +958,6 @@ func (s *SSU2Session) isDuplicate(messageID int, now time.Time) bool {
 	_, older := s.olderMessages[messageID]
 	s.recentMessages[messageID] = struct{}{}
 	return recent || older
-}
-
-func (s *SSU2Session) checkInboundRateLimit(msg i2np.Message) error {
-	if s.InboundLimiter().Allow() {
-		return nil
-	}
-	s.Logger().WithField("message_type", msg.Type()).Warn("Inbound I2NP rate limit exceeded, closing session")
-	safeGo("SSU2Session.inboundRateLimit", func() { _ = s.Close() })
-	return oops.Errorf("inbound I2NP rate limit exceeded")
 }
 
 // updateRTTEstimate updates the RTT estimate using time since last send as a rough proxy.

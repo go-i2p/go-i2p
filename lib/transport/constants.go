@@ -23,16 +23,20 @@ const (
 	// and the receive channel.
 	defaultSessionQueueDepth = 256
 
-	// defaultInboundRateLimit is the sustained messages-per-second an inbound
-	// session may deliver before the limiter starts throttling it. It matches
-	// the queue depth so one full receive queue can be drained in a second.
-	defaultInboundRateLimit = 256
+	// tunnelMessageSize is about what one tunnel message takes up.
+	tunnelMessageSize = config.BytesPerKiB
 
-	// defaultInboundRateBurst is how many messages the inbound limiter lets
-	// through instantaneously before falling back to the sustained rate: twice
-	// the sustained rate, so a burst that merely fills the receive queue is not
-	// immediately throttled.
-	defaultInboundRateBurst = 512
+	// defaultInboundRateLimit is how many tunnel messages per second one peer may
+	// deliver: enough to fill the default bandwidth limit alone.
+	defaultInboundRateLimit = config.DefaultMaxBandwidthBytesPerSec / tunnelMessageSize
+
+	// defaultInboundRateBurst is two seconds' worth.
+	defaultInboundRateBurst = 2 * defaultInboundRateLimit
+
+	// inboundCostOther is what a message outside a tunnel counts for. Build
+	// requests and netDb messages take at least four times the CPU of relaying a
+	// tunnel message, so a peer may send 256 of them per second.
+	inboundCostOther = 4
 )
 
 // ──────────────────────────────────────────────────────────────────────────────

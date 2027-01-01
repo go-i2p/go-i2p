@@ -100,7 +100,7 @@ type SessionCore struct {
 	cleanedUp       bool
 	cleanupOnce     sync.Once
 
-	// Per-session inbound I2NP rate limiter: 256 msg/s sustained, burst 512.
+	// Per-session inbound I2NP rate limiter, counted in tunnel messages.
 	// Protects against message-flood DoS from a single peer.
 	inboundLimiter *rate.Limiter
 
@@ -319,10 +319,24 @@ func (sc *SessionCore) WaitGroup() *sync.WaitGroup {
 	return &sc.wg
 }
 
-// InboundLimiter returns the rate limiter for inbound I2NP messages.
-// Callers can use it to enforce per-session rate limits.
-func (sc *SessionCore) InboundLimiter() *rate.Limiter {
-	return sc.inboundLimiter
+// WaitInbound holds back a receive worker until the peer may deliver msg. It
+// returns an error if the session closes first.
+func (sc *SessionCore) WaitInbound(msg i2np.Message) error {
+	return sc.inboundLimiter.WaitN(sc.ctx, inboundCost(msg))
+}
+
+// inboundCost is how many tunnel messages msg counts for.
+func inboundCost(msg i2np.Message) int {
+	switch msg.Type() {
+	case i2np.I2NPMessageTypeTunnelData:
+		return 1
+	case i2np.I2NPMessageTypeTunnelGateway:
+		// The gateway splits it into tunnel messages.
+		if carrier, ok := msg.(i2np.DataCarrier); ok {
+			return 1 + len(carrier.GetData())/tunnelMessageSize
+		}
+	}
+	return inboundCostOther
 }
 
 // SendQueue returns the send queue channel for direct access by send workers.
