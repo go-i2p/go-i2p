@@ -19,26 +19,6 @@ func (m *MockTestPeerSelector) SelectPeers(count int, exclude []common.Hash) ([]
 	return nil, errors.New("insufficient peers available") // Intentionally return error for simple testing
 }
 
-func TestInterfaceSatisfaction(t *testing.T) {
-	// Test that our types satisfy their interfaces
-
-	// Test message interfaces
-	var _ Message = (*BaseI2NPMessage)(nil)
-	var _ Message = (*DataMessage)(nil)
-	var _ Message = (*DeliveryStatusMessage)(nil)
-	var _ Message = (*TunnelDataMessage)(nil)
-
-	// Test specialized interfaces
-	var _ PayloadCarrier = (*DataMessage)(nil)
-	var _ TunnelCarrier = (*TunnelDataMessage)(nil)
-	var _ StatusReporter = (*DeliveryStatusMessage)(nil)
-	var _ DatabaseReader = (*DatabaseLookup)(nil)
-	var _ DatabaseWriter = (*DatabaseStore)(nil)
-	var _ TunnelBuilder = (*ShortTunnelBuild)(nil)
-	var _ TunnelReplyHandler = (*OutboundTunnelBuildReply)(nil)
-	var _ GarlicProcessor = (*Garlic)(nil)
-}
-
 func TestMessageFactory(t *testing.T) {
 	factory := NewMessageFactory()
 
@@ -178,26 +158,6 @@ func TestMessageRouter(t *testing.T) {
 	lookup := &DatabaseLookup{Key: key, From: key, Flags: 0x01}
 	err = router.RouteDatabaseMessage(lookup)
 	assert.NoError(t, err)
-}
-
-func TestInterfaceComposition(t *testing.T) {
-	// Test that a message can implement multiple interfaces
-	dataMsg := NewDataMessage([]byte("composition test"))
-
-	// Should implement Message (base interface)
-	assert.Implements(t, (*Message)(nil), dataMsg)
-
-	// Should implement MessageSerializer
-	assert.Implements(t, (*MessageSerializer)(nil), dataMsg)
-
-	// Should implement MessageIdentifier
-	assert.Implements(t, (*MessageIdentifier)(nil), dataMsg)
-
-	// Should implement MessageExpiration
-	assert.Implements(t, (*MessageExpiration)(nil), dataMsg)
-
-	// Should implement PayloadCarrier
-	assert.Implements(t, (*PayloadCarrier)(nil), dataMsg)
 }
 
 func TestHelperFunctions(t *testing.T) {

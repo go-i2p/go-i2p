@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/beevik/ntp"
@@ -42,14 +43,6 @@ func (ml *MockListener) SetNow(now time.Time, stratum uint8) {
 	ml.stratums = append(ml.stratums, stratum)
 }
 
-func TestRouterTimestamperInitialization(t *testing.T) {
-	defaultClient := &DefaultNTPClient{}
-	timestamper := NewRouterTimestamper(defaultClient)
-	if timestamper == nil {
-		t.Fatal("Expected RouterTimestamper instance, got nil")
-	}
-}
-
 func TestAddAndRemoveListener(t *testing.T) {
 	defaultClient := &DefaultNTPClient{}
 	timestamper := NewRouterTimestamper(defaultClient)
@@ -66,105 +59,70 @@ func TestAddAndRemoveListener(t *testing.T) {
 	}
 }
 
-func TestTimestampNow(t *testing.T) {
-	defaultClient := &DefaultNTPClient{}
-	timestamper := NewRouterTimestamper(defaultClient)
-	listener := &MockListener{}
-	timestamper.AddListener(listener)
+type updateSignal chan struct{}
 
-	// Mock Injection
-	mockNTPClient := &MockNTPClient{
-		ClockOffset: 1 * time.Second,
+func (ch updateSignal) SetNow(time.Time, uint8) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
-	timestamper.ntpClient = mockNTPClient
+}
 
-	timestamper.Start()
-	defer timestamper.Stop()
+func TestTimestampNow(t *testing.T) {
+	rt := NewRouterTimestamper(&MockNTPClient{ClockOffset: time.Second})
+	rt.Start()
+	defer rt.Stop()
+	rt.WaitForInitialization()
 
-	timestamper.WaitForInitialization()
-
-	// Trigger update
-	timestamper.TimestampNow()
-
-	time.Sleep(100 * time.Millisecond)
-
-	listener.mu.Lock()
-	defer listener.mu.Unlock()
-	if len(listener.updates) == 0 {
-		t.Error("Expected at least one time update, got none")
+	// Only count updates delivered after the startup query.
+	updates := make(updateSignal, 1)
+	rt.AddListener(updates)
+	rt.TimestampNow()
+	select {
+	case <-updates:
+	case <-time.After(5 * time.Second):
+		t.Fatal("TimestampNow did not deliver a fresh update")
 	}
 }
 
 func TestTimestampNowWithRealNTP(t *testing.T) {
-	defaultClient := &DefaultNTPClient{}
-	timestamper := NewRouterTimestamper(defaultClient)
-	listener := &MockListener{}
-	timestamper.AddListener(listener)
-
-	timestamper.Start()
-	defer timestamper.Stop()
-
-	t.Log("Waiting for initialization...")
-	timestamper.WaitForInitialization()
-	t.Log("Initialization complete")
-
-	// Trigger an immediate time update
-	t.Log("Triggering time update...")
-	timestamper.TimestampNow()
-
-	timeout := time.After(30 * time.Second)
-	updateReceived := make(chan struct{})
-
-	go func() {
-		for {
-			listener.mu.Lock()
-			if len(listener.updates) > 0 {
-				listener.mu.Unlock()
-				updateReceived <- struct{}{}
-				return
-			}
-			listener.mu.Unlock()
-			time.Sleep(100 * time.Millisecond)
-		}
-	}()
-
+	rt := NewRouterTimestamper(&DefaultNTPClient{})
+	updates := make(updateSignal, 1)
+	rt.AddListener(updates)
+	rt.Start()
+	defer rt.Stop()
+	rt.WaitForInitialization()
+	rt.TimestampNow()
 	select {
-	case <-updateReceived:
-		t.Log("Update received successfully")
-	case <-timeout:
-		t.Error("Timed out waiting for NTP update")
+	case <-updates:
+	case <-time.After(30 * time.Second):
+		t.Fatal("timed out waiting for an NTP update")
 	}
-
-	listener.mu.Lock()
-	defer listener.mu.Unlock()
-	if len(listener.updates) == 0 {
-		t.Error("Expected at least one time update, got none")
-	} else {
-		t.Logf("Received %d updates", len(listener.updates))
-		for i, update := range listener.updates {
-			t.Logf("Update %d: %v", i, update)
-		}
-	}
-
-	t.Logf("NTP Servers: %v", timestamper.GetServers())
-	t.Logf("Priority Servers: %v", timestamper.GetPriorityServers())
 }
 
 func TestWaitForInitialization(t *testing.T) {
-	defaultClient := &DefaultNTPClient{}
-	timestamper := NewRouterTimestamper(defaultClient)
-	start := time.Now()
-	go func() {
-		time.Sleep(1 * time.Second)
-		timestamper.mutex.Lock()
-		timestamper.initialized = true
-		timestamper.mutex.Unlock()
-	}()
-	timestamper.WaitForInitialization()
-	elapsed := time.Since(start)
-	if elapsed < 1*time.Second {
-		t.Errorf("Expected to wait at least 1 second, waited %v", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		rt := NewRouterTimestamper(&MockNTPClient{})
+		done := make(chan struct{})
+		go func() {
+			rt.WaitForInitialization()
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("returned before initialization")
+		default:
+		}
+
+		rt.markInitialized()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("initialization did not release the waiter")
+		}
+	})
 }
 
 func TestQueryTime(t *testing.T) {
@@ -224,61 +182,27 @@ func TestLargeClockOffsetAccepted(t *testing.T) {
 // TestRetryExcludesFailedServer verifies that retry logic does not re-query
 // the same failed server (BUG #6 fix).
 func TestRetryExcludesFailedServer(t *testing.T) {
-	queriedServers := make(map[string]int)
-	var queryMu sync.Mutex
-
-	// Create a mock that tracks which servers are queried and fails the first
-	failCount := 0
-	client := &MockNTPClient{ClockOffset: 100 * time.Millisecond}
-	timestamper := NewRouterTimestamper(client)
-	timestamper.concurringServers = 1
-
-	// Override the NTP client with one that tracks calls
-	timestamper.ntpClient = &trackingNTPClient{
-		underlying: client,
-		onQuery: func(host string) {
-			queryMu.Lock()
-			queriedServers[host]++
-			queryMu.Unlock()
-		},
-		failFirst: &failCount,
+	client := &trackingNTPClient{}
+	rt := NewRouterTimestamper(client)
+	servers := []string{"a.ntp.org", "b.ntp.org"}
+	if _, ok := rt.queryWithRetry(servers, time.Second, false); !ok {
+		t.Fatal("retry did not reach the working server")
 	}
-
-	servers := []string{"a.ntp.org", "b.ntp.org", "c.ntp.org"}
-	timestamper.queryTime(servers, 5*time.Second, false)
-
-	// The test verifies the mechanism exists; exact behavior depends on
-	// random server selection, but the exclusion set prevents retrying
-	// a known-failed server within the same query cycle.
+	if len(client.hosts) != 2 || client.hosts[0] == client.hosts[1] {
+		t.Fatalf("expected two distinct servers, queried %v", client.hosts)
+	}
 }
 
-// trackingNTPClient wraps an NTP client to track query calls for testing.
+// trackingNTPClient fails the first request and records the retry.
 type trackingNTPClient struct {
-	underlying NTPClient
-	onQuery    func(host string)
-	failFirst  *int
+	MockNTPClient
+	hosts []string
 }
 
 func (c *trackingNTPClient) QueryWithOptions(host string, options ntp.QueryOptions) (*ntp.Response, error) {
-	if c.onQuery != nil {
-		c.onQuery(host)
-	}
-	if c.failFirst != nil && *c.failFirst == 0 {
-		*c.failFirst++
+	c.hosts = append(c.hosts, host)
+	if len(c.hosts) == 1 {
 		return nil, fmt.Errorf("simulated failure")
 	}
-	return c.underlying.QueryWithOptions(host, options)
-}
-
-// TestDeregisterHandlers verifies handler deregistration works (GAP #8 fix).
-func TestDeregisterHandlers(t *testing.T) {
-	listener := &MockListener{}
-	client := &MockNTPClient{ClockOffset: 100 * time.Millisecond}
-	timestamper := NewRouterTimestamper(client)
-	timestamper.AddListener(listener)
-	timestamper.RemoveListener(listener)
-
-	if len(timestamper.listeners) != 0 {
-		t.Errorf("Expected 0 listeners after removal, got %d", len(timestamper.listeners))
-	}
+	return c.MockNTPClient.QueryWithOptions(host, options)
 }

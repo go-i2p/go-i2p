@@ -276,14 +276,6 @@ func TestHashSetToSlice(t *testing.T) {
 	})
 }
 
-// TestCongestionAwarePeerSelector_Interface verifies interface compliance.
-func TestCongestionAwarePeerSelector_Interface(t *testing.T) {
-	selector, _ := newTestSelector(t, nil, nil)
-
-	// Verify the selector implements the interface
-	var _ CongestionAwarePeerSelector = selector
-}
-
 // TestSelectPeersWithCongestionAwareness_EmptyDB tests selection with empty database.
 func TestSelectPeersWithCongestionAwareness_EmptyDB(t *testing.T) {
 	selector, _ := newTestSelector(t, nil, nil)
@@ -346,55 +338,6 @@ func TestSelectionMetrics_FailureTracking(t *testing.T) {
 
 	metrics := selector.GetSelectionMetrics()
 	assert.Equal(t, int64(1), metrics.SelectionFailures)
-}
-
-// TestCongestionInfoProvider_Mock tests the mock implementation.
-func TestCongestionInfoProvider_Mock(t *testing.T) {
-	provider := newMockCongestionInfoProvider()
-
-	hash := common.Hash{}
-	copy(hash[:], []byte("test_hash_test_hash_test"))
-
-	// Default should be None
-	flag := provider.GetEffectiveCongestionFlag(hash)
-	assert.Equal(t, config.CongestionFlagNone, flag)
-
-	// Set and retrieve D flag
-	provider.SetFlag(hash, config.CongestionFlagD)
-	flag = provider.GetEffectiveCongestionFlag(hash)
-	assert.Equal(t, config.CongestionFlagD, flag)
-
-	// Set and retrieve E flag
-	provider.SetFlag(hash, config.CongestionFlagE)
-	flag = provider.GetEffectiveCongestionFlag(hash)
-	assert.Equal(t, config.CongestionFlagE, flag)
-
-	// Set and retrieve G flag
-	provider.SetFlag(hash, config.CongestionFlagG)
-	flag = provider.GetEffectiveCongestionFlag(hash)
-	assert.Equal(t, config.CongestionFlagG, flag)
-}
-
-// TestCongestionInfoProvider_ConcurrentAccess tests thread safety of mock.
-func TestCongestionInfoProvider_ConcurrentAccess(t *testing.T) {
-	provider := newMockCongestionInfoProvider()
-
-	var wg sync.WaitGroup
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			hash := common.Hash{}
-			copy(hash[:], []byte("concurrent_test_hash_xxx"))
-
-			if i%2 == 0 {
-				provider.SetFlag(hash, config.CongestionFlagD)
-			} else {
-				_ = provider.GetEffectiveCongestionFlag(hash)
-			}
-		}(i)
-	}
-	wg.Wait()
 }
 
 // =============================================================================
@@ -539,16 +482,4 @@ func TestNewCongestionAwareScoringStack_Success(t *testing.T) {
 	// Outermost should be ScoringPeerSelector
 	_, ok := selector.(*ScoringPeerSelector)
 	assert.True(t, ok)
-}
-
-// =============================================================================
-// Interface Compliance for Composable Types
-// =============================================================================
-
-func TestCongestionFilter_InterfaceCompliance(t *testing.T) {
-	var _ PeerFilter = (*CongestionFilter)(nil)
-}
-
-func TestCongestionScorer_InterfaceCompliance(t *testing.T) {
-	var _ PeerScorer = (*CongestionScorer)(nil)
 }

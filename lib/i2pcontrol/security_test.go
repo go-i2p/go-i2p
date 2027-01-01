@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-i2p/go-i2p/lib/config"
@@ -106,18 +107,20 @@ func TestAuthTokenUnpredictability(t *testing.T) {
 
 // TestAuthTokenExpirationBoundary verifies tokens expire correctly at the boundary.
 func TestAuthTokenExpirationBoundary(t *testing.T) {
-	am, token := createAuthManagerWithToken(t, "password", 100*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		am, token := createAuthManagerWithToken(t, "password", 100*time.Millisecond)
 
-	// Token should be valid immediately
-	assert.True(t, am.ValidateToken(token), "Token should be valid immediately after creation")
+		// Token should be valid immediately
+		assert.True(t, am.ValidateToken(token), "Token should be valid immediately after creation")
 
-	// Token should be valid just before expiration
-	time.Sleep(50 * time.Millisecond)
-	assert.True(t, am.ValidateToken(token), "Token should be valid before expiration")
+		// Token should be valid just before expiration
+		time.Sleep(50 * time.Millisecond)
+		assert.True(t, am.ValidateToken(token), "Token should be valid before expiration")
 
-	// Token should be invalid after expiration
-	time.Sleep(100 * time.Millisecond)
-	assert.False(t, am.ValidateToken(token), "Token should be invalid after expiration")
+		// Token should be invalid after expiration
+		time.Sleep(100 * time.Millisecond)
+		assert.False(t, am.ValidateToken(token), "Token should be invalid after expiration")
+	})
 }
 
 // TestAuthSecretIsolation verifies different AuthManager instances have different secrets.

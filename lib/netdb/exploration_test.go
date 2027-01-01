@@ -117,18 +117,3 @@ func TestExplorerCustomConfiguration(t *testing.T) {
 	assert.Equal(t, 10, explorer.concurrency)
 	assert.Equal(t, 60*time.Second, explorer.lookupTimeout)
 }
-
-// TestExplorerInterfaceCompliance tests that Explorer implements expected interface
-func TestExplorerInterfaceCompliance(t *testing.T) {
-	db := newMockNetDB()
-	config := DefaultExplorerConfig()
-	explorer := NewExplorer(db, nil, config)
-
-	// Verify explorer has all expected methods
-	var _ interface {
-		Start() error
-		Stop()
-		ExploreOnce() error
-		GetStats() ExplorerStats
-	} = explorer
-}

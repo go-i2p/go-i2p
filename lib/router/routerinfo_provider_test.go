@@ -92,12 +92,6 @@ func TestRouterInfoProvider_GetRouterInfo(t *testing.T) {
 	assert.NotNil(t, ri, "RouterInfo should be constructed")
 }
 
-// TestRouterInfoProvider_InterfaceCompliance tests interface implementation
-func TestRouterInfoProvider_InterfaceCompliance(t *testing.T) {
-	provider := newTestRouterInfoProvider(t)
-	assert.NotNil(t, provider)
-}
-
 // TestRouterInfoProvider_MultipleCallsReturnValid tests calling GetRouterInfo multiple times
 func TestRouterInfoProvider_MultipleCallsReturnValid(t *testing.T) {
 	provider := newTestRouterInfoProvider(t)

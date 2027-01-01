@@ -61,12 +61,6 @@ func decryptReplySlot(t *testing.T, reply []byte, crypto stbmSlotCrypto, index i
 	return cleartext[201]
 }
 
-func TestBuildReplyForwarderInterface(t *testing.T) {
-	t.Run("interface_compiles", func(t *testing.T) {
-		var _ BuildReplyForwarder = (*mockBuildReplyForwarder)(nil)
-	})
-}
-
 // Validates that an accepted build record is registered and its encrypted
 // reply uses the short-record wire format: 1-byte count + N x 218-byte slots.
 func TestProcessSingleBuildRecord_AcceptedRequest(t *testing.T) {

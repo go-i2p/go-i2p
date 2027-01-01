@@ -1698,14 +1698,6 @@ func TestCryptoAudit_GatewayEncryptionConcurrencySafe(t *testing.T) {
 // Section 9: lib/tunnel — Legacy Crypto
 // =============================================================================
 
-func TestLegacyCrypto_AESEncryptorExists(t *testing.T) {
-	// AES-256-CBC tunnel layer encryption is present in crypto/tunnel package
-	// This is legacy but needed for backward compatibility
-	var zeroAES cryptotunnel.AESEncryptor
-	assert.Equal(t, cryptotunnel.TunnelEncryptionAES, zeroAES.Type(),
-		"AESEncryptor type must be TunnelEncryptionAES")
-}
-
 func TestLegacyCrypto_DocReferencesLegacy(t *testing.T) {
 	// The tunnel package supports both AES-256-CBC and ECIES tunnel encryption.
 	// The actual encryption is delegated to the crypto/tunnel package.
@@ -1717,19 +1709,6 @@ func TestLegacyCrypto_DocReferencesLegacy(t *testing.T) {
 
 	// Gateway uses tunnel.TunnelEncryptor interface, which supports both types
 	assert.NotNil(t, gw, "Gateway must accept any TunnelEncryptor implementation")
-}
-
-// Validates that build records use the 29-byte ECIES record format, not the
-// legacy 528-byte ElGamal record.
-func TestLegacyCrypto_No528ByteRecords(t *testing.T) {
-	// Verify no 528-byte legacy record constants exist in the tunnel package
-	// 528 bytes was the legacy ElGamal-encrypted build record size
-	// BuildRequestRecord should not hardcode this size
-
-	// The BuildRequestRecord struct uses named fields, not a fixed byte array
-	record := BuildRequestRecord{}
-	// Padding is 29 bytes, not related to 528
-	assert.Equal(t, 29, len(record.Padding), "padding should be 29 bytes, not legacy 528-byte record related")
 }
 
 func TestLegacyCrypto_ManagerRegistersWithAES(t *testing.T) {

@@ -16,29 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestTransportInterfaceCompliance verifies that TransportMuxer implements
-// all Transport interface methods. This is a compile-time check that will
-// fail if the interface is not properly implemented.
-func TestTransportInterfaceCompliance(t *testing.T) {
-	// Compile-time interface check is in multi.go: var _ Transport = (*TransportMuxer)(nil)
-
-	// Verify individual method existence on TransportMuxer
-	muxer := &TransportMuxer{}
-
-	// Check all interface methods exist
-	_ = muxer.Accept            // Transport interface
-	_ = muxer.Addr              // Transport interface
-	_ = muxer.SetIdentity       // Transport interface
-	_ = muxer.GetSession        // Transport interface
-	_ = muxer.Compatible        // Transport interface
-	_ = muxer.Close             // Transport interface
-	_ = muxer.Name              // Transport interface
-	_ = muxer.AcceptWithTimeout // Extension method with timeout
-	_ = muxer.GetTransports     // Extension method
-
-	t.Log("TransportMuxer correctly implements Transport interface (verified in multi.go)")
-}
-
 // TestTransportSelectionPriority verifies that transports are tried in the order they are added.
 func TestTransportSelectionPriority(t *testing.T) {
 	// Track which transport was tried

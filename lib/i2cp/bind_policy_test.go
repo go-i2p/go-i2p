@@ -129,7 +129,13 @@ func TestServer_UnixSocketPermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix sockets not supported on Windows")
 	}
-	sockPath := filepath.Join(t.TempDir(), "i2cp.sock")
+	// The default macOS temp path plus the test name can exceed sun_path.
+	dir, err := os.MkdirTemp("", "i2cp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "i2cp.sock")
 	srv, err := NewServer(&ServerConfig{
 		ListenAddr:  sockPath,
 		Network:     "unix",

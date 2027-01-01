@@ -59,11 +59,6 @@ func TestDefaultHandler_Close(t *testing.T) {
 	h.Close()
 }
 
-func TestNTCP2Handler_Interface(t *testing.T) {
-	// Verify DefaultHandler implements NTCP2Handler
-	var _ NTCP2Handler = (*DefaultHandler)(nil)
-}
-
 func TestDefaultHandler_OnHandshakeError_WithConn(t *testing.T) {
 	h := NewDefaultHandler()
 	defer h.Close()

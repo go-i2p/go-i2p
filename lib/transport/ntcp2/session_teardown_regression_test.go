@@ -65,9 +65,12 @@ func registerTestSession(t *testing.T, tr *NTCP2Transport, conn net.Conn, peerHa
 
 // isClosed reports whether the session closed this frame source.
 func (f *frameSource) isClosed() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.closed
+	select {
+	case <-f.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // waitUntil polls cond until it holds or the timeout expires, so a correct
