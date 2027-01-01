@@ -894,10 +894,6 @@ func (s *SSU2Session) discardRemainingMessages() {
 // ssu2ReadDeadline is the maximum time to wait for a message before checking session state.
 const ssu2ReadDeadline = 5 * time.Minute
 
-// maxI2NPMessageSize is the maximum reassembled I2NP message size (I2NP spec
-// uses a 16-bit length field, ceiling is 65535 bytes).
-const maxI2NPMessageSize = 65536
-
 // receiveAction classifies the outcome of a read error for the receive loop.
 type receiveAction int
 
@@ -920,7 +916,7 @@ func classifyReceiveError(err error) receiveAction {
 // Returns a non-nil error only for fatal session-ending conditions (context done).
 // Parse failures are logged and silently dropped (non-fatal).
 // Frames arrive in SSU2 short-header format (9-byte header + body) from
-// conn.Read(), whether the original message was fragmented or not.
+// the connection, whether the original message was fragmented or not.
 func (s *SSU2Session) dispatchReceived(frame []byte) error {
 	recvAt := time.Now()
 	s.markUsed()
@@ -998,13 +994,12 @@ func (s *SSU2Session) deliverMessage(msg i2np.Message) error {
 
 func (s *SSU2Session) receiveWorker() {
 	defer s.WaitGroup().Done()
-	buf := make([]byte, maxI2NPMessageSize)
 
 	for {
 		if s.isContextCanceled() {
 			return
 		}
-		if s.receiveOneFrameSafe(buf) {
+		if s.receiveOneFrameSafe() {
 			return
 		}
 	}
@@ -1018,7 +1013,7 @@ func (s *SSU2Session) receiveWorker() {
 // false to keep looping); this is a last-resort seam — the frame is lost, but
 // the session and process stay alive. Returns true only when the loop should
 // exit (fatal read error or dispatch error).
-func (s *SSU2Session) receiveOneFrameSafe(buf []byte) (exit bool) {
+func (s *SSU2Session) receiveOneFrameSafe() (exit bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			s.Logger().WithField("panic", r).
@@ -1027,7 +1022,7 @@ func (s *SSU2Session) receiveOneFrameSafe(buf []byte) (exit bool) {
 		}
 	}()
 
-	n, action := s.readFrame(buf)
+	frame, action := s.readFrame()
 	if action == receiveFatal {
 		// Returning here without closing left the session in the transport's
 		// registry: the entry kept answering HasSession, so peer selection kept
@@ -1040,13 +1035,7 @@ func (s *SSU2Session) receiveOneFrameSafe(buf []byte) (exit bool) {
 	if action == receiveRetry {
 		return false
 	}
-	// H8 FIX: Copy the buffer slice before dispatching to prevent silent data
-	// corruption if UnmarshalShortI2NP retains a reference to the slice.
-	// The next readFrame call will overwrite the original buffer, so we must
-	// pass a copy to dispatchReceived.
-	frameCopy := make([]byte, n)
-	copy(frameCopy, buf[:n])
-	if err := s.dispatchReceived(frameCopy); err != nil {
+	if err := s.dispatchReceived(frame); err != nil {
 		return true
 	}
 	return false
@@ -1062,26 +1051,40 @@ func (s *SSU2Session) isContextCanceled() bool {
 	}
 }
 
-// readFrame reads a single frame from the connection with deadline handling.
-// Returns the number of bytes read and an action indicating how to proceed.
+// readFrame waits for the next message, which the caller owns.
 // On success, action is -1 (proceed to dispatch). On error, action is receiveRetry or receiveFatal.
-func (s *SSU2Session) readFrame(buf []byte) (int, receiveAction) {
+func (s *SSU2Session) readFrame() ([]byte, receiveAction) {
 	// Check if conn has been detached.
-	s.connMu.Lock()
-	conn := s.conn
-	s.connMu.Unlock()
+	conn := s.Conn()
 	if conn == nil {
-		return 0, receiveFatal
+		return nil, receiveFatal
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(ssu2ReadDeadline)); err != nil {
-		s.Logger().WithError(err).Error("Failed to set read deadline")
-		return 0, receiveFatal
-	}
-	n, err := conn.Read(buf)
+	frame, err := nextMessage(conn)
 	if err != nil {
-		return 0, s.handleReadError(err)
+		return nil, s.handleReadError(err)
 	}
-	return n, -1 // proceed to dispatch
+	return frame, -1 // proceed to dispatch
+}
+
+// nextMessage returns the next message of an established connection. Unlike
+// conn.Read it needs no buffer for the largest message while it waits.
+func nextMessage(conn *ssu2noise.SSU2Conn) ([]byte, error) {
+	if state := conn.GetState(); state != ssu2noise.StateEstablished {
+		return nil, oops.Errorf("connection not established: %s", state)
+	}
+	timer := time.NewTimer(ssu2ReadDeadline)
+	defer timer.Stop()
+	select {
+	case msg, ok := <-conn.MessageChan():
+		if !ok {
+			return nil, oops.Errorf("connection is already read elsewhere")
+		}
+		return msg, nil
+	case <-conn.CloseChan():
+		return nil, oops.Errorf("connection closed")
+	case <-timer.C:
+		return nil, oops.Errorf("read deadline exceeded")
+	}
 }
 
 // handleReadError classifies a read error and returns the appropriate action.
