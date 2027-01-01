@@ -40,6 +40,44 @@ func (db *StdNetDB) trackRouterInfoExpiration(key common.Hash, publishedTime tim
 	}).Debug("Tracked RouterInfo expiration")
 }
 
+// Routers are looked up at full pace until the NetDB is nearly full and
+// minRecentRouterInfoPct of its capacity was published within
+// recentRouterInfoAge. Many older routers are gone or have moved.
+const (
+	recentRouterInfoAge    = 12 * time.Hour
+	minRecentRouterInfoPct = 50
+)
+
+// enoughRouters reports whether db is nearly full and not getting old. known is
+// false if db can't tell.
+func enoughRouters(db NetworkDatabase) (enough, known bool) {
+	std, ok := db.(interface {
+		GetMaxRouterInfos() int
+		countRouterInfosSince(time.Time) int
+	})
+	if !ok {
+		return false, false
+	}
+	capacity := std.GetMaxRouterInfos()
+	recent := std.countRouterInfosSince(time.Now().Add(-recentRouterInfoAge))
+	return db.Size()*percentWhole >= capacity*routerInfoPressureThresholdPct &&
+		recent*percentWhole >= capacity*minRecentRouterInfoPct, true
+}
+
+// countRouterInfosSince returns how many RouterInfos were published after t.
+func (db *StdNetDB) countRouterInfosSince(t time.Time) int {
+	t = t.Add(RouterInfoMaxAge)
+	db.riCache.mu.RLock()
+	defer db.riCache.mu.RUnlock()
+	n := 0
+	for _, expiryTime := range db.riCache.expiry {
+		if expiryTime.After(t) {
+			n++
+		}
+	}
+	return n
+}
+
 // cleanExpiredRouterInfos removes RouterInfos that have exceeded their maximum age.
 // It preserves at least MinRouterInfoCount entries to prevent the NetDB from becoming
 // empty, which would prevent the router from functioning.

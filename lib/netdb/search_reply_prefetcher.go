@@ -70,6 +70,11 @@ func (p *SearchReplyPrefetcher) HandleSearchReply(key common.Hash, peerHashes []
 	if p == nil || p.resolver == nil || len(peerHashes) == 0 {
 		return
 	}
+	// Each lookup brings new suggestions, and a full NetDB drops a router for
+	// each one it learns, so this would never end.
+	if enough, _ := enoughRouters(p.db); enough {
+		return
+	}
 
 	for _, peerHash := range peerHashes {
 		// Skip suggestions while busy: their lookups bring more suggestions, so
