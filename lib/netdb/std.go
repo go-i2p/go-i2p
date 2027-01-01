@@ -1845,8 +1845,11 @@ const leaseSetEndDateThreshold = 51 * time.Second
 func (db *StdNetDB) isLeaseSetEntryExpired(entry *Entry) bool {
 	// Compare against a cutoff shifted forward by the end-date threshold so that a
 	// LeaseSet is considered expired once now > expiration - leaseSetEndDateThreshold.
-	cutoff := time.Now().Add(leaseSetEndDateThreshold)
+	return leaseSetEntryExpiredAt(entry, time.Now().Add(leaseSetEndDateThreshold))
+}
 
+// leaseSetEntryExpiredAt checks whether a LeaseSet entry has expired at cutoff.
+func leaseSetEntryExpiredAt(entry *Entry, cutoff time.Time) bool {
 	if entry.LeaseSet != nil {
 		exp, err := entry.LeaseSet.NewestExpiration()
 		if err == nil && cutoff.After(exp.Time()) {

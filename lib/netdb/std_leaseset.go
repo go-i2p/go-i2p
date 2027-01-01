@@ -569,6 +569,23 @@ func (db *StdNetDB) HasLeaseSetLocal(hash common.Hash) bool {
 	return exists
 }
 
+// localLeaseSet returns the LeaseSet of any type stored under hash in memory or
+// on disk, unless it has expired. It never searches the network.
+func (db *StdNetDB) localLeaseSet(hash common.Hash) (Entry, bool) {
+	entry, cached := db.lsCache.get(hash)
+	if !cached {
+		stored, err := db.loadLeaseSetEntryFromFile(db.SkiplistFileForLeaseSet(hash))
+		if err != nil {
+			return Entry{}, false
+		}
+		entry = *stored
+	}
+	if leaseSetEntryExpiredAt(&entry, time.Now()) {
+		return Entry{}, false
+	}
+	return entry, true
+}
+
 // verifiableLeaseSet is satisfied by any lease set variant that supports
 // cryptographic signature verification.
 type verifiableLeaseSet interface {
