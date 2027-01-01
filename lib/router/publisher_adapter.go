@@ -127,19 +127,18 @@ func (a *publisherTransportAdapter) ReleaseSession() {
 var _ netdb.SessionProvider = (*publisherTransportAdapter)(nil)
 
 // floodfillTransportAdapter implements netdb.FloodfillTransport by routing
-// I2NP messages via the TransportMuxer, resolving router addresses from StdNetDB.
+// I2NP messages via the Router, resolving router addresses from StdNetDB.
 type floodfillTransportAdapter struct {
-	muxer *transport.TransportMuxer
-	db    *netdb.StdNetDB
+	router *Router
+	db     *netdb.StdNetDB
+	source common.Hash // the peer that asked for the messages, zero if unknown
 }
 
-// SendI2NPMessage looks up the RouterInfo for routerHash in the local NetDB,
-// obtains (or creates) a transport session to that router, and queues msg.
-// Releases the transport pool slot immediately after queuing:
-// the slot was reserved by GetSession but is not needed beyond the send,
-// and the underlying connection remains cached in the transport for reuse.
+// SendI2NPMessage looks up the RouterInfo for routerHash in the local NetDB and
+// sends msg to that router. It usually does not wait for a connection, so a nil
+// error does not tell that msg was sent, see [Router.sendReply].
 func (a *floodfillTransportAdapter) SendI2NPMessage(ctx context.Context, routerHash common.Hash, msg i2np.Message) error {
-	if a.muxer == nil || a.db == nil {
+	if a.router == nil || a.db == nil {
 		return oops.Errorf("floodfill transport not ready")
 	}
 
@@ -156,12 +155,7 @@ func (a *floodfillTransportAdapter) SendI2NPMessage(ctx context.Context, routerH
 		return ctx.Err()
 	}
 
-	session, err := a.muxer.GetSession(ri)
-	if err != nil {
-		return oops.Wrapf(err, "floodfill: get session for %x", routerHash[:8])
-	}
-	defer a.muxer.ReleaseSession() // release slot after send
-	return session.QueueSendI2NP(msg)
+	return a.router.sendReply(a.source, routerHash, ri, msg)
 }
 
 // Compile-time interface check

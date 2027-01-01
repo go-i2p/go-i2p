@@ -5,6 +5,7 @@ import (
 	"time"
 
 	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/common/router_info"
 	"github.com/go-i2p/go-i2p/lib/config"
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/tunnel"
@@ -705,13 +706,18 @@ func (r *Router) initializeGarlicRouter() {
 		workerPoolSize = r.cfg.Performance.WorkerPoolSize
 		queueBuffer = r.cfg.Performance.MessageQueueSize
 	}
+	// Who asked for a message is not known here, so acks and garlic cloves share
+	// one place in the limits of sendReply.
+	send := func(peer common.Hash, routerInfo router_info.RouterInfo, msg i2np.Message) error {
+		return r.sendReply(common.Hash{}, peer, routerInfo, msg)
+	}
 	gr := NewGarlicMessageRouterWithLimits(
-		garlicNetDB,         // NetDB for LeaseSet/RouterInfo lookups
-		r.transports.Load(), // Transport for sending to peer routers
-		tunnelPool,          // Tunnel pool for DESTINATION and TUNNEL delivery
-		routerHash,          // Our identity for reflexive routing
-		workerPoolSize,      // performance.worker_pool_size
-		queueBuffer,         // performance.message_queue_size
+		garlicNetDB,    // NetDB for LeaseSet/RouterInfo lookups
+		send,           // Sends to peer routers
+		tunnelPool,     // Tunnel pool for DESTINATION and TUNNEL delivery
+		routerHash,     // Our identity for reflexive routing
+		workerPoolSize, // performance.worker_pool_size
+		queueBuffer,    // performance.message_queue_size
 	)
 
 	// Set bidirectional references for LOCAL delivery recursion

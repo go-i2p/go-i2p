@@ -83,6 +83,10 @@ type Router struct {
 
 	// pendingSends holds messages that wait for a connection to their peer.
 	pendingSends pendingSends
+	// queuedReplies does the same for replies, and pendingReplies counts them, see
+	// [Router.sendReply].
+	queuedReplies  pendingSends
+	pendingReplies pendingReplies
 
 	// I2CP server for client applications
 	i2cpServer *i2cp.Server

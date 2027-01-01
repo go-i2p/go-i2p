@@ -408,11 +408,15 @@ func (fs *FloodfillServer) Stop() {
 // Returns an error if the lookup cannot be processed or the response cannot be sent.
 func (fs *FloodfillServer) HandleDatabaseLookup(lookup *i2np.DatabaseLookup) error {
 	fs.mu.RLock()
-	enabled := fs.enabled
 	transport := fs.transport
 	fs.mu.RUnlock()
+	return fs.HandleDatabaseLookupVia(lookup, transport)
+}
 
-	if !enabled {
+// HandleDatabaseLookupVia is [FloodfillServer.HandleDatabaseLookup] with a
+// transport for this lookup only, which can know who sent it.
+func (fs *FloodfillServer) HandleDatabaseLookupVia(lookup *i2np.DatabaseLookup, transport FloodfillTransport) error {
+	if !fs.IsEnabled() {
 		log.WithFields(logger.Fields{"at": "HandleDatabaseLookup"}).Debug("Floodfill server not enabled, ignoring lookup")
 		return oops.Errorf("floodfill server not enabled")
 	}
