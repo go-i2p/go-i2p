@@ -167,10 +167,18 @@ func (tmux *TransportMuxer) SetPeerConnNotifier(notifier PeerConnNotifier) {
 }
 
 // SetSessionHandler sets a function that is given every session GetSession
-// returns, so that messages the peer sends back on it are read whoever opened
-// it. The same session can be given more than once. Call it before use.
+// returns, and those a transport opens for itself, so that messages the peer
+// sends back on it are read whoever opened it. The same session can be given
+// more than once. Call it before use.
 func (tmux *TransportMuxer) SetSessionHandler(handler func(peerHash common.Hash, session TransportSession)) {
 	tmux.onSession = handler
+	for _, t := range tmux.trans {
+		if t, ok := t.(interface {
+			SetSessionHandler(func(peerHash common.Hash, session TransportSession))
+		}); ok {
+			t.SetSessionHandler(handler)
+		}
+	}
 }
 
 // ReleaseSession decrements the active session counter.

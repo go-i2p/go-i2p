@@ -330,14 +330,15 @@ func (r *Router) startSessionReader(hash common.Hash, session i2npReader) bool {
 	return true
 }
 
-// readDialedSession registers a session the transport muxer returned, so that
-// replies are also read on sessions opened for lookups and publishing. Whoever
-// opened the session releases its pool slot.
+// readDialedSession registers a session the transport muxer returned or a
+// transport opened, so that replies are also read on sessions opened for
+// lookups, publishing and NAT traversal. Whoever opened the session releases
+// its pool slot.
 func (r *Router) readDialedSession(hash common.Hash, session transport.TransportSession) {
+	// Stop must not start waiting for the readers while one is being added.
 	r.runMux.RLock()
-	running := r.running
-	r.runMux.RUnlock()
-	if running {
+	defer r.runMux.RUnlock()
+	if r.running {
 		r.registerNewSession(hash, session, nil)
 	}
 }

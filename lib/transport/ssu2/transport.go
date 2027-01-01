@@ -96,6 +96,9 @@ type SSU2Transport struct {
 	// Set via SetPeerConnNotifier after construction. Uses atomic.Value for safe concurrent access.
 	peerConnNotifier atomic.Value // stores transport.PeerConnNotifier
 
+	// onSession, if set, is given every session the transport registers.
+	onSession func(peerHash data.Hash, session transport.TransportSession)
+
 	// abandonedRelayTags tracks relay tags allocated but not successfully registered.
 	// Used for monitoring and future cleanup when a release API becomes available.
 	abandonedRelayTagsMu sync.Mutex
@@ -1089,6 +1092,21 @@ func (t *SSU2Transport) SetPeerConnNotifier(n transport.PeerConnNotifier) {
 	t.peerConnNotifier.Store(n)
 }
 
+// SetSessionHandler sets a function that is given every session the transport
+// registers, also those it opens for itself, to test our reachability or to
+// reach a peer through an introducer. Call it before use.
+func (t *SSU2Transport) SetSessionHandler(handler func(peerHash data.Hash, session transport.TransportSession)) {
+	t.onSession = handler
+}
+
+// startSession starts the workers of a registered session and reports it.
+func (t *SSU2Transport) startSession(peerHash data.Hash, session *SSU2Session) {
+	session.StartWorkers()
+	if t.onSession != nil {
+		t.onSession(peerHash, session)
+	}
+}
+
 // AttachTransportCallbacks wires transport-level NAT/relay callbacks into the
 // provided session so inbound sessions created outside transport internals can
 // use the same callback path as transport-managed sessions.
@@ -1448,7 +1466,7 @@ func (t *SSU2Transport) promoteInboundConnection(conn net.Conn, original interfa
 			promoted.SetCleanupCallback(callback)
 		},
 		StartWorkers: func() {
-			promoted.StartWorkers()
+			t.startSession(routerHash, promoted)
 			t.logger.WithFields(map[string]interface{}{
 				"router_hash": logutil.HashPrefix(routerHash),
 			}).Debug("Promoted inbound net.Conn to SSU2Session")
@@ -1770,7 +1788,7 @@ func (t *SSU2Transport) registerOrReuseSession(conn *ssu2noise.SSU2Conn, routerH
 		t.removeSession(routerHash, session)
 	})
 
-	session.StartWorkers()
+	t.startSession(routerHash, session)
 
 	return session, true, nil // New session, slot is used
 }
@@ -1823,7 +1841,7 @@ func (t *SSU2Transport) promoteRawConnToSession(rawConn net.Conn, routerHash dat
 			promoted.SetCleanupCallback(callback)
 		},
 		StartWorkers: func() {
-			promoted.StartWorkers()
+			t.startSession(routerHash, promoted)
 			t.logger.WithFields(map[string]interface{}{
 				"router_hash": logutil.HashPrefix(routerHash),
 			}).Debug("Promoted inbound net.Conn to SSU2Session in registerOrReuseSession")
