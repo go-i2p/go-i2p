@@ -17,6 +17,10 @@ const (
 
 	// MinFloodfillsPerBucket is the minimum desired floodfills per bucket
 	MinFloodfillsPerBucket = 2
+
+	// minExpectedFloodfills is how many floodfills a bucket must get on average
+	// for fewer than MinFloodfillsPerBucket to be a gap instead of chance.
+	minExpectedFloodfills = 8
 )
 
 // BucketStats tracks statistics for a single Kademlia bucket.
@@ -223,8 +227,13 @@ func (s *AdaptiveStrategy) processBucketDistribution(routers []router_info.Route
 }
 
 // identifyBucketGaps finds buckets that are empty or have insufficient floodfill coverage.
+// Each bucket covers half as many routers as the one before it, so most of the
+// 256 stay empty in a network of any size. Those are no gaps.
 func (s *AdaptiveStrategy) identifyBucketGaps() {
 	for i := 0; i < NumKademliaBuckets; i++ {
+		if s.floodfillRouters>>(i+1) < minExpectedFloodfills {
+			break
+		}
 		stats := s.bucketStats[i]
 
 		if stats.TotalRouters == 0 {

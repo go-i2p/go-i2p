@@ -446,7 +446,8 @@ func (e *Explorer) calculateExplorationInterval() time.Duration {
 	netdbSize := e.db.Size()
 
 	// Check if exploration is urgently needed
-	if e.strategy.ShouldExplore(netdbSize) {
+	enough, known := enoughRouters(e.db)
+	if e.strategy.ShouldExplore(netdbSize) || known && !enough {
 		// Use minimum interval for frequent exploration
 		return e.minInterval
 	}
