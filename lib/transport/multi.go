@@ -34,10 +34,15 @@ const (
 type peerFailure struct {
 	last  time.Time
 	count int
+	// ownOutage is set if our own network was down at the last failure.
+	ownOutage bool
 }
 
 // cooldown returns how long after the last failure the peer is left alone.
 func (f peerFailure) cooldown() time.Duration {
+	if f.ownOutage {
+		return ownOutageRetry
+	}
 	d := peerCooldown
 	for i := 1; i < f.count && d < maxPeerCooldown; i++ {
 		d *= 2
@@ -424,10 +429,11 @@ func (tmux *TransportMuxer) recordPeerFailure(peerHash [32]byte, peerAtFault boo
 
 	now := time.Now()
 	failure := tmux.failedPeers[peerHash]
-	if peerAtFault && now.Sub(failure.last) >= failure.cooldown() {
+	ownOutage := ownNetworkDown()
+	if peerAtFault && !ownOutage && now.Sub(failure.last) >= failure.cooldown() {
 		failure.count++
 	}
-	failure.last = now
+	failure.last, failure.ownOutage = now, ownOutage
 	tmux.failedPeers[peerHash] = failure
 	return failure.cooldown()
 }

@@ -274,6 +274,7 @@ func (sc *SessionCore) AddToBytesSent(delta uint64) {
 // Called by transport readers after successful frame reception.
 func (sc *SessionCore) AddToBytesReceived(delta uint64) {
 	addUint64Atomic(&sc.bytesReceived, delta)
+	lastReceived.Store(time.Now().UnixNano())
 }
 
 // AddToSendQueueSize adds delta to the send queue size (atomic).

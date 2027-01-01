@@ -59,6 +59,10 @@ type NTCP2Session struct {
 	createdAtUnixNano int64
 	lastSendUnixNano  int64
 	lastRecvUnixNano  int64
+
+	// unanswered is unansweredData for conn; see [NTCP2Session.peerGone].
+	unanswered      func() (retries int, silence time.Duration)
+	unansweredSince time.Time
 }
 
 // NewNTCP2Session creates a new NTCP2 session and immediately starts background
@@ -82,6 +86,7 @@ func NewNTCP2SessionDeferred(conn net.Conn, ctx context.Context, logger *logger.
 		SessionCore: core,
 		conn:        conn,
 		rekeyState:  newRekeyState(),
+		unanswered:  func() (int, time.Duration) { return unansweredData(conn) },
 	}
 	now := time.Now().UnixNano()
 	atomic.StoreInt64(&session.createdAtUnixNano, now)

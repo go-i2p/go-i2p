@@ -1086,7 +1086,7 @@ func (t *SSU2Transport) Addr() net.Addr {
 // SetPeerConnNotifier wires a connection-outcome notifier into the transport.
 // Call this after construction to enable PeerTracker feedback.
 func (t *SSU2Transport) SetPeerConnNotifier(n transport.PeerConnNotifier) {
-	t.peerConnNotifier.Store(n)
+	t.peerConnNotifier.Store(transport.IgnoreOwnOutages(n))
 }
 
 // AttachTransportCallbacks wires transport-level NAT/relay callbacks into the

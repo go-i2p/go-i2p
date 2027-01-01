@@ -441,6 +441,10 @@ func (t *NTCP2Transport) runIdleMaintenancePass() {
 			}
 			return true
 		}
+		if session.peerGone(now) {
+			session.setError(oops.Wrapf(syscall.ETIMEDOUT, "peer stopped answering"))
+			return true
+		}
 		if session.shouldCloseForIdle(now, expire) {
 			failsafeCloses++
 			if err := session.CloseWithReason(TerminationIdleTimeout); err != nil {
@@ -1447,7 +1451,8 @@ func (t *NTCP2Transport) trackInboundConnection(conn net.Conn) (net.Conn, bool) 
 	peerHash := t.extractPeerHash(conn)
 
 	// Delegate to SessionRegistry for core tracking logic
-	if !t.sessionRegistry.TrackInboundConnection(conn, peerHash) {
+	if !t.sessionRegistry.TrackInboundConnection(conn, peerHash) &&
+		(!t.replaceSilentSession(peerHash) || !t.sessionRegistry.TrackInboundConnection(conn, peerHash)) {
 		// Duplicate detected: unreserve the slot and return the raw connection
 		t.unreserveSessionSlot()
 		t.logger.WithFields(map[string]interface{}{
@@ -1574,7 +1579,7 @@ func (t *NTCP2Transport) UpdateLocalRouterInfo(ri router_info.RouterInfo) {
 // goroutine that dials (no hot-path lock needed because the pointer is set
 // once before any sessions are created).
 func (t *NTCP2Transport) SetPeerConnNotifier(n transport.PeerConnNotifier) {
-	t.peerConnNotifier.Store(n)
+	t.peerConnNotifier.Store(transport.IgnoreOwnOutages(n))
 }
 
 // getPeerConnNotifier returns the current PeerConnNotifier, or nil if none is set.
