@@ -11,7 +11,9 @@ import (
 	"unsafe"
 
 	"github.com/go-i2p/logger"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/go-i2p/go-i2p/lib/i2np"
 	"github.com/go-i2p/go-i2p/lib/transport"
@@ -78,4 +80,16 @@ func TestUnansweredData(t *testing.T) {
 			return retries >= 2 && silence > 0
 		})
 	}
+}
+
+// TestUnansweredIn_DataThatCannotBeSent verifies that data counts that never left
+// this machine, as after its address changed.
+func TestUnansweredIn_DataThatCannotBeSent(t *testing.T) {
+	retries, silence := unansweredIn(&unix.TCPInfo{Backoff: 3, Last_ack_recv: 7000})
+	assert.Equal(t, 3, retries)
+	assert.Equal(t, 7*time.Second, silence)
+
+	retries, silence = unansweredIn(&unix.TCPInfo{Last_ack_recv: 7000})
+	assert.Zero(t, retries)
+	assert.Zero(t, silence)
 }
