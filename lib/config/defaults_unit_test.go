@@ -131,27 +131,6 @@ func TestFloodfillDefaultIsFalse(t *testing.T) {
 	assert.False(t, defaults.NetDB.FloodfillEnabled, "NetDB.FloodfillEnabled default should be false")
 }
 
-// TestNoLegacyCryptoInDefaults verifies no legacy crypto references in defaults.
-// (Moved from caps_test.go — tests Defaults() from defaults.go)
-func TestNoLegacyCryptoInDefaults(t *testing.T) {
-	// Verify that no config defaults reference DSA or ElGamal.
-	// This is a documented audit assertion: the config package deals with
-	// operational parameters, not cryptographic algorithm selection.
-	defaults := Defaults()
-
-	// Confirm ConfigDefaults contains no signature/encryption type fields
-	// by exercising Defaults() without panic.
-	_ = defaults.Router
-	_ = defaults.NetDB
-	_ = defaults.Bootstrap
-	_ = defaults.I2CP
-	_ = defaults.I2PControl
-	_ = defaults.Tunnel
-	_ = defaults.Transport
-	_ = defaults.Performance
-	_ = defaults.Congestion
-}
-
 // TestI2CPDefaultsAddressHasCorrectPort verifies buildI2CPDefaults sets correct port.
 // (Moved from caps_test.go — tests buildI2CPDefaults() from defaults.go)
 func TestI2CPDefaultsAddressHasCorrectPort(t *testing.T) {

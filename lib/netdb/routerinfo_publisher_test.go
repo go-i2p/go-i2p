@@ -170,12 +170,6 @@ func createValidTestRouterInfo(t *testing.T) *router_info.RouterInfo {
 	return ri
 }
 
-// TestRouterInfoProviderInterface tests that the interface is properly defined
-func TestRouterInfoProviderInterface(t *testing.T) {
-	// Verify mockRouterInfoProvider implements RouterInfoProvider
-	var _ RouterInfoProvider = (*mockRouterInfoProvider)(nil)
-}
-
 // TestPublisherRouterInfoProviderNil tests that nil provider is allowed
 func TestPublisherRouterInfoProviderNil(t *testing.T) {
 	db := newMockNetDB()

@@ -173,22 +173,6 @@ func TestPublisherSelectFloodfills(t *testing.T) {
 	assert.LessOrEqual(t, len(floodfills), config.FloodfillCount)
 }
 
-// TestPublisherInterfaceCompliance tests that Publisher implements expected interface
-func TestPublisherInterfaceCompliance(t *testing.T) {
-	db := newMockNetDB()
-	config := DefaultPublisherConfig()
-	publisher := NewPublisher(db, nil, nil, nil, config)
-
-	// Verify publisher has all expected methods
-	var _ interface {
-		Start() error
-		Stop()
-		PublishLeaseSet(hash common.Hash, leaseSetData []byte) error
-		PublishRouterInfo(ri router_info.RouterInfo) error
-		GetStats() PublisherStats
-	} = publisher
-}
-
 // TestPublisherFloodfillCount tests varying floodfill count configurations
 func TestPublisherFloodfillCount(t *testing.T) {
 	testCases := []struct {

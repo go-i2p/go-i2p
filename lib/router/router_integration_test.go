@@ -16,20 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestRouterSessionProviderInterface verifies that Router satisfies the SessionProvider interface
-func TestRouterSessionProviderInterface(t *testing.T) {
-	// Create a minimal router instance for interface verification
-	router := &Router{
-		activeSessions: make(map[common.Hash]transport.TransportSession),
-	}
-
-	// Verify Router implements i2np.SessionProvider interface
-	// This will fail at compile time if the interface is not satisfied
-	var _ i2np.SessionProvider = router
-
-	t.Log("Router successfully implements i2np.SessionProvider interface")
-}
-
 // TestMessageRouterSessionProvider verifies that MessageRouter properly receives and uses SessionProvider
 func TestMessageRouterSessionProvider(t *testing.T) {
 	// Create a router with active sessions

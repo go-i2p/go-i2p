@@ -68,6 +68,12 @@ func TestBindPacketConnWithFallback_OSAssignedPortNATFailure(t *testing.T) {
 	// The connection must be usable, i.e. a live socket rather than a stub.
 	addr, resolveErr := net.ResolveUDPAddr("udp", boundAddr)
 	require.NoError(t, resolveErr)
+	// A wildcard is a bind address, not a routable destination on macOS.
+	if addr.IP.To4() != nil {
+		addr.IP = net.IPv4(127, 0, 0, 1)
+	} else {
+		addr.IP = net.IPv6loopback
+	}
 	_, writeErr := conn.WriteTo([]byte("probe"), addr)
 	require.NoError(t, writeErr, "the fallback connection must be able to send datagrams")
 }

@@ -111,8 +111,3 @@ func TestProcessTunnelDataInvalidMessage(t *testing.T) {
 		t.Fatal("expected error for non-TunnelCarrier message")
 	}
 }
-
-// TestTunnelDataHandlerInterface verifies compile-time interface compliance.
-func TestTunnelDataHandlerInterface(t *testing.T) {
-	var _ TunnelDataHandler = (*mockTunnelDataHandler)(nil)
-}

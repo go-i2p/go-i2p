@@ -496,28 +496,3 @@ func TestPeerSelectorStack_MustBuild_Panic(t *testing.T) {
 		_ = NewPeerSelectorStack(nil).MustBuild()
 	})
 }
-
-// =============================================================================
-// Interface Compliance Tests
-// =============================================================================
-
-func TestPeerSelector_InterfaceCompliance(t *testing.T) {
-	// Verify all implementations satisfy PeerSelector
-	var _ PeerSelector = (*FilteringPeerSelector)(nil)
-	var _ PeerSelector = (*ScoringPeerSelector)(nil)
-	var _ PeerSelector = (*NetDBSelectorAdapter)(nil)
-	var _ PeerSelector = (*mockPeerSelector)(nil)
-}
-
-func TestPeerFilter_InterfaceCompliance(t *testing.T) {
-	var _ PeerFilter = (*FuncFilter)(nil)
-	var _ PeerFilter = (*CompositeFilter)(nil)
-	var _ PeerFilter = (*AnyFilter)(nil)
-	var _ PeerFilter = (*InvertFilter)(nil)
-	var _ PeerFilter = (*alwaysAcceptFilter)(nil)
-	var _ PeerFilter = (*alwaysRejectFilter)(nil)
-}
-
-func TestPeerScorer_InterfaceCompliance(t *testing.T) {
-	var _ PeerScorer = (*constantScorer)(nil)
-}

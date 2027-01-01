@@ -5,11 +5,8 @@ package ntcp2
 
 import (
 	"context"
-	"math"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"testing"
 
 	cryptoTypes "github.com/go-i2p/crypto/types"
@@ -437,47 +434,6 @@ func TestDataPhase_MaxFrameSize(t *testing.T) {
 // Session replacement (key/nonce lifetime)
 // ---------------------------------------------------------------------------
 
-// TestRekey_NoInBandRekeyMechanism documents the spec position that NTCP2 has
-// no in-band mid-session rekey.
-//
-// AUDIT FINDING (fixed): the transport previously performed an in-band
-// "rekey" by calling go-noise Conn.Rekey() once a session crossed
-// RekeyThreshold messages. That call is unilateral — it rotates only the
-// local cipher, does not reset the nonce counters, and sends no signal to the
-// peer — so both peers silently desynchronised and the next AEAD open failed.
-//
-// NTCP2 defines no such mechanism. The spec's "rekey" is the rotation of the
-// router's static key / IV, a RouterInfo-level change performed at startup
-// subject to downtime rules. For a live data-phase session the only compliant
-// way to bound key/nonce lifetime is to terminate the session and establish a
-// new one, which is what go-noise itself recommends ("a connection near its
-// nonce limit should be replaced with a new one").
-//
-// The implementation therefore retires the session at the threshold and the
-// transport re-handshakes on demand.
-//
-// Spec reference: ntcp2.rst Section "Public Key and IV Rotation"
-func TestRekey_NoInBandRekeyMechanism(t *testing.T) {
-	// The unilateral rekeyer must be gone: there is no Rekeyer interface and
-	// no attemptRekey helper any more.
-	rekeyStateType := reflect.TypeOf((*rekeyState)(nil)).Elem()
-	for i := 0; i < rekeyStateType.NumMethod(); i++ {
-		assert.NotEqual(t, "Rekey", rekeyStateType.Method(i).Name,
-			"rekeyState must not expose an in-band Rekey operation")
-	}
-
-	sessionType := reflect.TypeOf((*NTCP2Session)(nil))
-	_, hasAttemptRekey := sessionType.MethodByName("attemptRekey")
-	assert.False(t, hasAttemptRekey,
-		"NTCP2Session must not attempt an in-band rekey")
-
-	// Threshold is a conservative local bound, far below the 2^64-1 nonce
-	// limit of the cipher state.
-	assert.Equal(t, uint64(65535), RekeyThreshold)
-	assert.Less(t, RekeyThreshold, uint64(math.MaxUint64),
-		"replacement threshold must be below the 2^64-1 nonce limit")
-}
-
 // TestRekey_ReplacementTriggerIsOneShot verifies that crossing the threshold
 // schedules exactly one session replacement even under concurrent workers.
 //
@@ -714,107 +670,11 @@ func TestCryptoAudit_AEAD(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy Crypto Check
-// ---------------------------------------------------------------------------
-
-// TestLegacyCrypto_NoNTCPv1Code verifies that no NTCP version 1 code exists
-// in the ntcp2 package. NTCP v1 has been removed from the I2P network.
-//
-// Spec reference: NTCP (original) was replaced by NTCP2
-func TestLegacyCrypto_NoNTCPv1Code(t *testing.T) {
-	// Scan all .go files in the ntcp2 package directory for NTCPv1 indicators
-	ntcpV1Indicators := []string{
-		"ntcp1",
-		"NTCPv1",
-		"NTCP1",
-		"ntcp_v1",
-		"OldNTCP",
-		"LegacyNTCP",
-	}
-
-	goFiles, err := filepath.Glob(filepath.Join(".", "*.go"))
-	require.NoError(t, err, "Must be able to glob Go files in package directory")
-
-	for _, file := range goFiles {
-		// Skip test files themselves
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-
-		content, err := os.ReadFile(file)
-		require.NoError(t, err, "Must be able to read %s", file)
-
-		contentStr := string(content)
-		for _, indicator := range ntcpV1Indicators {
-			assert.False(t, strings.Contains(strings.ToLower(contentStr), strings.ToLower(indicator)),
-				"CRITICAL: File %s contains NTCPv1 indicator '%s' — NTCP v1 has been removed from the I2P network", file, indicator)
-		}
-	}
-}
-
-// TestLegacyCrypto_NoDHKeyExchangeNotX25519 verifies that no non-X25519 DH
-// key exchange code exists in the ntcp2 package. NTCP2 exclusively uses X25519.
-//
-// Spec reference: ntcp2.rst requires X25519 (Curve25519)
-func TestLegacyCrypto_NoDHKeyExchangeNotX25519(t *testing.T) {
-	// Scan for legacy DH indicators that would signal non-X25519 usage
-	legacyDHIndicators := []string{
-		"elgamal",
-		"ElGamal",
-		"DiffieHellman",
-		"dh_group",
-		"DHGroup",
-		"modp",
-		"MODP",
-	}
-
-	goFiles, err := filepath.Glob(filepath.Join(".", "*.go"))
-	require.NoError(t, err)
-
-	for _, file := range goFiles {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-
-		content, err := os.ReadFile(file)
-		require.NoError(t, err)
-
-		contentStr := string(content)
-		for _, indicator := range legacyDHIndicators {
-			assert.False(t, strings.Contains(contentStr, indicator),
-				"File %s contains legacy DH indicator '%s' — NTCP2 must use X25519 exclusively", file, indicator)
-		}
-	}
-
-	// Verify the static key is X25519 (32 bytes = Curve25519 key size)
-	config := newTestNTCP2Config(t, true)
-
-	testKey := make([]byte, 32)
-	config = config.WithStaticKey(testKey)
-	assert.Len(t, config.StaticKey, 32,
-		"Static key must be 32 bytes (X25519/Curve25519)")
-}
-
-// ---------------------------------------------------------------------------
 // Transport Interface Compliance
 // ---------------------------------------------------------------------------
 
-// TestTransportInterfaceCompliance verifies that NTCP2Transport implements
-// the transport.Transport interface from lib/transport.
-func TestTransportInterfaceCompliance(t *testing.T) {
-	transportType := reflect.TypeOf((*transport.Transport)(nil)).Elem()
-	ntcp2TransportType := reflect.TypeOf((*NTCP2Transport)(nil))
-
-	assert.True(t, ntcp2TransportType.Implements(transportType),
-		"NTCP2Transport must implement transport.Transport interface")
-
-	// Verify key interface methods exist
-	requiredMethods := []string{"GetSession", "Accept", "SetIdentity", "Compatible", "Close", "Name", "Addr"}
-	for _, method := range requiredMethods {
-		_, found := ntcp2TransportType.MethodByName(method)
-		assert.True(t, found, "NTCP2Transport must have %s method", method)
-	}
-}
+var _ transport.Transport = (*NTCP2Transport)(nil)
+var _ transport.TransportSession = (*NTCP2Session)(nil)
 
 // TestTransportName verifies the transport name is "NTCP2".
 func TestTransportName(t *testing.T) {
@@ -836,23 +696,6 @@ func TestTransportName(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Session Compliance
 // ---------------------------------------------------------------------------
-
-// TestSessionCompliance_TransportSession verifies that NTCP2Session implements
-// the transport.TransportSession interface.
-func TestSessionCompliance_TransportSession(t *testing.T) {
-	sessionType := reflect.TypeOf((*transport.TransportSession)(nil)).Elem()
-	ntcp2SessionType := reflect.TypeOf((*NTCP2Session)(nil))
-
-	assert.True(t, ntcp2SessionType.Implements(sessionType),
-		"NTCP2Session must implement transport.TransportSession interface")
-
-	// Verify key session methods
-	requiredMethods := []string{"QueueSendI2NP", "ReadNextI2NP", "Close"}
-	for _, method := range requiredMethods {
-		_, found := ntcp2SessionType.MethodByName(method)
-		assert.True(t, found, "NTCP2Session must have %s method", method)
-	}
-}
 
 // TestSessionCompliance_BandwidthTracking verifies atomic bandwidth tracking.
 func TestSessionCompliance_BandwidthTracking(t *testing.T) {

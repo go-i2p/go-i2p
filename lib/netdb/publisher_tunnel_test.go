@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -201,21 +202,23 @@ func setupPublisherWithTunnel(t *testing.T, tunnelID tunnel.TunnelID, extraHops 
 
 // TestSendDatabaseStoreToFloodfill_NoActiveTunnels tests the error case when no tunnels are available
 func TestSendDatabaseStoreToFloodfill_NoActiveTunnels(t *testing.T) {
-	db := newMockNetDB()
-	transport := newMockTransportManager()
-	selector := &mockPeerSelector{}
-	pool := tunnel.NewTunnelPool(selector)
-	publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
+	synctest.Test(t, func(t *testing.T) {
+		db := newMockNetDB()
+		transport := newMockTransportManager()
+		selector := &mockPeerSelector{}
+		pool := tunnel.NewTunnelPool(selector)
+		publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
 
-	// Create test data
-	hash := common.Hash{1, 2, 3, 4, 5, 6, 7, 8}
-	data := []byte("test leaseset data")
-	floodfill := createValidRouterInfo(t)
+		// Create test data
+		hash := common.Hash{1, 2, 3, 4, 5, 6, 7, 8}
+		data := []byte("test leaseset data")
+		floodfill := createValidRouterInfo(t)
 
-	// Should fail with no tunnels
-	_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "no active outbound tunnels")
+		// Should fail with no tunnels
+		_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "no active outbound tunnels")
+	})
 }
 
 func TestSendDatabaseStoreToFloodfill_RouterInfoFallsBackToDirectTransport(t *testing.T) {
@@ -596,67 +599,71 @@ func TestSendDatabaseStoreToFloodfill_AddressesFloodfill(t *testing.T) {
 
 // TestSendDatabaseStoreToFloodfill_TunnelWithNoHops tests error handling for invalid tunnels
 func TestSendDatabaseStoreToFloodfill_TunnelWithNoHops(t *testing.T) {
-	db := newMockNetDB()
-	transport := newMockTransportManager()
+	synctest.Test(t, func(t *testing.T) {
+		db := newMockNetDB()
+		transport := newMockTransportManager()
 
-	selector := &mockPeerSelector{}
-	pool := tunnel.NewTunnelPool(selector)
+		selector := &mockPeerSelector{}
+		pool := tunnel.NewTunnelPool(selector)
 
-	// Add a tunnel with no hops (invalid state)
-	tunnelID := tunnel.TunnelID(12345)
-	tunnelState := &tunnel.TunnelState{
-		ID:        tunnelID,
-		Hops:      []common.Hash{}, // Empty hops - invalid
-		State:     tunnel.TunnelReady,
-		CreatedAt: time.Now(),
-	}
-	pool.AddTunnel(tunnelState)
+		// Add a tunnel with no hops (invalid state)
+		tunnelID := tunnel.TunnelID(12345)
+		tunnelState := &tunnel.TunnelState{
+			ID:        tunnelID,
+			Hops:      []common.Hash{}, // Empty hops - invalid
+			State:     tunnel.TunnelReady,
+			CreatedAt: time.Now(),
+		}
+		pool.AddTunnel(tunnelState)
 
-	publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
+		publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
 
-	// Create test data
-	hash := common.Hash{17, 18, 19, 20, 21, 22, 23, 24}
-	data := []byte("test data")
-	floodfill := createValidRouterInfo(t)
+		// Create test data
+		hash := common.Hash{17, 18, 19, 20, 21, 22, 23, 24}
+		data := []byte("test data")
+		floodfill := createValidRouterInfo(t)
 
-	// Should fail with tunnel that has no hops
-	_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "tunnel has no hops")
+		// Should fail with tunnel that has no hops
+		_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "tunnel has no hops")
+	})
 }
 
 // TestSendDatabaseStoreToFloodfill_GatewayNotInNetDB tests error when gateway RouterInfo is missing
 func TestSendDatabaseStoreToFloodfill_GatewayNotInNetDB(t *testing.T) {
-	db := newMockNetDB()
-	transport := newMockTransportManager()
+	synctest.Test(t, func(t *testing.T) {
+		db := newMockNetDB()
+		transport := newMockTransportManager()
 
-	selector := &mockPeerSelector{}
-	pool := tunnel.NewTunnelPool(selector)
+		selector := &mockPeerSelector{}
+		pool := tunnel.NewTunnelPool(selector)
 
-	// Add tunnel with gateway not in NetDB
-	tunnelID := tunnel.TunnelID(12345)
-	hop1 := common.Hash{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08} // Unknown gateway
+		// Add tunnel with gateway not in NetDB
+		tunnelID := tunnel.TunnelID(12345)
+		hop1 := common.Hash{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08} // Unknown gateway
 
-	tunnelState := &tunnel.TunnelState{
-		ID:        tunnelID,
-		Hops:      []common.Hash{hop1},
-		State:     tunnel.TunnelReady,
-		CreatedAt: time.Now(),
-	}
-	attachTestLayers(tunnelState)
-	pool.AddTunnel(tunnelState)
+		tunnelState := &tunnel.TunnelState{
+			ID:        tunnelID,
+			Hops:      []common.Hash{hop1},
+			State:     tunnel.TunnelReady,
+			CreatedAt: time.Now(),
+		}
+		attachTestLayers(tunnelState)
+		pool.AddTunnel(tunnelState)
 
-	publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
+		publisher := NewPublisher(db, pool, transport, nil, DefaultPublisherConfig())
 
-	// Create test data
-	hash := common.Hash{25, 26, 27, 28, 29, 30, 31, 32}
-	data := []byte("test data")
-	floodfill := createValidRouterInfo(t)
+		// Create test data
+		hash := common.Hash{25, 26, 27, 28, 29, 30, 31, 32}
+		data := []byte("test data")
+		floodfill := createValidRouterInfo(t)
 
-	// Should fail when gateway not found in NetDB
-	_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to retrieve RouterInfo for gateway")
+		// Should fail when gateway not found in NetDB
+		_, err := publisher.sendDatabaseStoreToFloodfill(hash, data, i2np.DatabaseStoreTypeLeaseSet2, floodfill)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to retrieve RouterInfo for gateway")
+	})
 }
 
 // TestSendDatabaseStoreToFloodfill_UnreachableFirstHop checks that a LeaseSet

@@ -38,22 +38,15 @@ import (
 // --- frameSource: a net.Conn whose Read returns the queued frame payloads ---
 
 type frameSource struct {
-	mu       sync.Mutex
-	frames   [][]byte
-	pos      int
-	written  [][]byte
-	closed   bool
-	deadline time.Time
+	mu      sync.Mutex
+	frames  [][]byte
+	pos     int
+	written [][]byte
+	closed  chan struct{}
 }
 
 func newFrameSource(frames ...[]byte) *frameSource {
-	return &frameSource{frames: frames}
-}
-
-func (f *frameSource) queue(frame []byte) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.frames = append(f.frames, frame)
+	return &frameSource{frames: frames, closed: make(chan struct{})}
 }
 
 func (f *frameSource) writtenFrames() [][]byte {
@@ -66,21 +59,21 @@ func (f *frameSource) writtenFrames() [][]byte {
 
 func (f *frameSource) Read(p []byte) (int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.pos >= len(f.frames) {
-		if f.closed {
-			return 0, io.EOF
-		}
-		// Block like a live socket until more frames arrive or close.
-		select {
-		case <-time.After(2 * time.Second):
-			return 0, &mockTimeoutError{}
-		}
+	if f.pos < len(f.frames) {
+		frame := f.frames[f.pos]
+		f.pos++
+		f.mu.Unlock()
+		return copy(p, frame), nil
 	}
-	frame := f.frames[f.pos]
-	f.pos++
-	n := copy(p, frame)
-	return n, nil
+	f.mu.Unlock()
+
+	// Like a full-duplex socket, an idle read must let writes and Close proceed.
+	select {
+	case <-f.closed:
+		return 0, io.EOF
+	case <-time.After(2 * time.Second):
+		return 0, &mockTimeoutError{}
+	}
 }
 
 func (f *frameSource) Write(p []byte) (int, error) {
@@ -95,7 +88,11 @@ func (f *frameSource) Write(p []byte) (int, error) {
 func (f *frameSource) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.closed = true
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
 	return nil
 }
 

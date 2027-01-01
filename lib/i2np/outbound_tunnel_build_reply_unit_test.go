@@ -5,12 +5,6 @@ import (
 	"testing"
 )
 
-// TestOutboundTunnelBuildReplyImplementsTunnelReplyHandler verifies interface satisfaction
-func TestOutboundTunnelBuildReplyImplementsTunnelReplyHandler(t *testing.T) {
-	// This should compile if OutboundTunnelBuildReply implements TunnelReplyHandler
-	var _ TunnelReplyHandler = (*OutboundTunnelBuildReply)(nil)
-}
-
 // TestNewOutboundTunnelBuildReply tests the constructor
 func TestNewOutboundTunnelBuildReply(t *testing.T) {
 	records := []BuildResponseRecord{
@@ -120,6 +114,9 @@ func TestOutboundTunnelBuildReplyProcessReplyNoRecords(t *testing.T) {
 		BuildResponseRecords: []BuildResponseRecord{},
 	}
 
+	if records := reply.GetReplyRecords(); len(records) != 0 {
+		t.Fatalf("expected no reply records, got %d", len(records))
+	}
 	err := reply.ProcessReply()
 
 	if err == nil {

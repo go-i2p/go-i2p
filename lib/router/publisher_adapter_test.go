@@ -13,11 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPublisherNetDBAdapterInterface verifies the adapter satisfies NetworkDatabase.
-func TestPublisherNetDBAdapterInterface(t *testing.T) {
-	var _ netdb.NetworkDatabase = (*publisherNetDBAdapter)(nil)
-}
-
 // TestPublisherNetDBAdapterGetRouterInfo tests pass-through to StdNetDB.
 func TestPublisherNetDBAdapterGetRouterInfo(t *testing.T) {
 	db := netdb.NewStdNetDB(t.TempDir())
@@ -134,11 +129,6 @@ func TestPublisherNetDBAdapterGetAllRouterInfos(t *testing.T) {
 
 	infos := adapter.GetAllRouterInfos()
 	assert.Empty(t, infos)
-}
-
-// TestPublisherTransportAdapterInterface verifies the adapter satisfies TransportManager.
-func TestPublisherTransportAdapterInterface(t *testing.T) {
-	var _ netdb.SessionProvider = (*publisherTransportAdapter)(nil)
 }
 
 // --- mock bootstrapper for reseed test ---

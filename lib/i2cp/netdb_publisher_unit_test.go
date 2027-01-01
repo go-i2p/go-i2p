@@ -52,9 +52,3 @@ func TestNetDBLeaseSetPublisher_DefaultType(t *testing.T) {
 	publisher := NewNetDBLeaseSetPublisher(store)
 	assert.Equal(t, byte(3), publisher.dataType, "default type should be LeaseSet2 (3)")
 }
-
-func TestNetDBLeaseSetPublisher_ImplementsInterface(t *testing.T) {
-	store := newMockNetDBStore()
-	var publisher LeaseSetPublisher = NewNetDBLeaseSetPublisher(store)
-	assert.NotNil(t, publisher)
-}

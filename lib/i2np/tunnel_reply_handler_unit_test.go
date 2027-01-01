@@ -213,16 +213,3 @@ func TestProcessHopResponse_AllReplyCodes(t *testing.T) {
 		})
 	}
 }
-
-// TestTunnelReplyHandler_InterfaceCompliance tests interface satisfaction
-func TestTunnelReplyHandler_InterfaceCompliance(t *testing.T) {
-	// Test OutboundTunnelBuildReply interface compliance
-	var variableHandler TunnelReplyHandler = &OutboundTunnelBuildReply{}
-	assert.NotNil(t, variableHandler, "OutboundTunnelBuildReply should implement TunnelReplyHandler")
-
-	variableRecords := variableHandler.GetReplyRecords()
-	assert.Equal(t, 0, len(variableRecords), "Empty OutboundTunnelBuildReply should return 0 records")
-
-	err := variableHandler.ProcessReply()
-	assert.Error(t, err, "Empty OutboundTunnelBuildReply should fail processing")
-}

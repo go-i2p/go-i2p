@@ -284,11 +284,6 @@ func TestReassembleAndDeliverLocal(t *testing.T) {
 	assert.Equal(t, []byte("local_msg"), received)
 }
 
-// TestMessageForwarderInterface tests that mockForwarder correctly implements the interface.
-func TestMessageForwarderInterface(t *testing.T) {
-	var _ MessageForwarder = (*mockForwarder)(nil)
-}
-
 // TestFragmentAssemblerRoutingFields tests the tunnelID and hash fields on fragmentAssembler.
 func TestFragmentAssemblerRoutingFields(t *testing.T) {
 	var hash [32]byte

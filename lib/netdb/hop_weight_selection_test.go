@@ -124,43 +124,20 @@ func TestWeightedPeerOrder_PrefersReliable(t *testing.T) {
 		"reliable peer should rank first in the weighted order far more often than chance")
 }
 
-// TestHopSelectionWeight_DistanceOrdering verifies the distance term end to
-// end against real signed RouterInfo hashes: given a fixed our-hash, the peer
-// whose actual Kademlia bucket is nearest must receive at least as much weight
-// as the peer whose bucket is farthest.
+// Vary our hash against one signed peer. Random groups can all land in
+// the same bucket, in which case there is no ordering to test.
 func TestHopSelectionWeight_DistanceOrdering(t *testing.T) {
 	db := NewStdNetDB(t.TempDir())
-	db.PeerTracker = nil // isolate the distance term
+	db.PeerTracker = nil
+	peer := *createTestRouterInfoWithOptions(t, map[string]string{"caps": "R"})
+	hash, err := peer.IdentHash()
+	require.NoError(t, err)
 
-	var ourHash common.Hash
-	copy(ourHash[:], []byte("our-router-hash-32-bytes-aaaaa"))
-
-	// Several signed peers with real (random) hashes.
-	peers := make([]router_info.RouterInfo, 0, 6)
-	for i := 0; i < 6; i++ {
-		peers = append(peers, *createTestRouterInfoWithOptions(t, map[string]string{"caps": "R"}))
-	}
-
-	// Find the nearest and farthest by actual bucket distance.
-	nearest, farthest := peers[0], peers[0]
-	minBucket, maxBucket := 1<<30, -1
-	for _, p := range peers {
-		h, err := p.IdentHash()
-		require.NoError(t, err)
-		bucket := findMostSignificantDifferingBit(computeXORDistance(ourHash, h))
-		if bucket < minBucket {
-			minBucket, nearest = bucket, p
-		}
-		if bucket > maxBucket {
-			maxBucket, farthest = bucket, p
-		}
-	}
-	require.NotEqual(t, minBucket, maxBucket, "test needs peers at differing distances")
-
-	wNear := hopSelectionWeight(db, nearest, ourHash, true)
-	wFar := hopSelectionWeight(db, farthest, ourHash, true)
-	assert.GreaterOrEqual(t, wNear, wFar,
-		"the nearest peer must be weighted at least as high as the farthest")
+	first, last := hash, hash
+	first[0] ^= 0x80
+	last[len(last)-1] ^= 1
+	assert.Greater(t, hopSelectionWeight(db, peer, first, true),
+		hopSelectionWeight(db, peer, last, true), "bucket zero should outweigh the last bucket")
 }
 
 // TestSelectRandomPeers_WeightedCountAndUnique verifies the weighted path still

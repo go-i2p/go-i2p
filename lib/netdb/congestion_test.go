@@ -537,11 +537,3 @@ func TestNetDBCongestionTracker_ClearCache(t *testing.T) {
 		t.Errorf("Expected cache size 0 after clear, got %d", tracker.GetCacheSize())
 	}
 }
-
-// TestPeerCongestionInfo_Interface tests that NetDBCongestionTracker implements the interface
-func TestPeerCongestionInfo_Interface(t *testing.T) {
-	db := NewStdNetDB(t.TempDir())
-	cfg := config.CongestionDefaults{}
-
-	var _ PeerCongestionInfo = NewNetDBCongestionTracker(db, cfg)
-}

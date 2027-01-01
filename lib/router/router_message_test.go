@@ -71,70 +71,8 @@ func TestRouteMessageWithoutNetDB(t *testing.T) {
 			// Message routing may succeed or fail depending on internal state,
 			// but the key is that it doesn't panic
 			_ = router.routeMessage(msg, peerHash)
-
-			// If we get here without panicking, the test passes
-			assert.True(t, true, "Message routing completed without panic")
 		})
 	}
-}
-
-// TestRouteMessageSwitchStatement tests that the routing switch statement
-// handles all defined I2NP message type constants without panicking.
-// This is a compile-time validation test.
-func TestRouteMessageSwitchStatement(t *testing.T) {
-	// Create minimal router
-	router := &Router{
-		messageRouter: i2np.NewI2NPMessageDispatcher(i2np.I2NPMessageDispatcherConfig{
-			MaxRetries:     3,
-			DefaultTimeout: 30,
-			EnableLogging:  false,
-		}),
-	}
-
-	peerHash := common.Hash{}
-
-	// Test that database message types are recognized by the switch statement
-	databaseTypes := []byte{
-		i2np.I2NPMessageTypeDatabaseStore,
-		i2np.I2NPMessageTypeDatabaseLookup,
-		i2np.I2NPMessageTypeDatabaseSearchReply,
-	}
-
-	for _, msgType := range databaseTypes {
-		// We can't easily create messages with arbitrary types,
-		// so we'll just verify the constants are defined
-		assert.NotZero(t, msgType, "Database message type constant should be defined")
-	}
-
-	// Test general message types
-	generalTypes := []byte{
-		i2np.I2NPMessageTypeData,
-		i2np.I2NPMessageTypeDeliveryStatus,
-		i2np.I2NPMessageTypeTunnelData,
-	}
-
-	for _, msgType := range generalTypes {
-		assert.NotZero(t, msgType, "General message type constant should be defined")
-	}
-
-	// Test tunnel message types
-	tunnelTypes := []byte{
-		i2np.I2NPMessageTypeVariableTunnelBuild,
-		i2np.I2NPMessageTypeVariableTunnelBuildReply,
-	}
-
-	for _, msgType := range tunnelTypes {
-		assert.NotZero(t, msgType, "Tunnel message type constant should be defined")
-	}
-
-	// Verify router has messageRouter set
-	require.NotNil(t, router.messageRouter, "Router should have messageRouter initialized")
-
-	// Verify routeMessage method exists and can be called
-	msg := i2np.NewDataMessage([]byte("test"))
-	_ = router.routeMessage(msg, peerHash)
-	// If we reach here without panicking, the routing logic is working
-	assert.True(t, true, "routeMessage method exists and can be called")
 }
 
 type panicOnceReader struct {

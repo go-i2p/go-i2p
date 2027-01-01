@@ -276,12 +276,7 @@ func TestEmbeddedRouter_NilConfigConstruction(t *testing.T) {
 // Interface Compliance Tests
 // -----------------------------------------------------------------------------
 
-// TestEmbeddedRouter_InterfaceCompliance verifies interface implementation.
-func TestEmbeddedRouter_InterfaceCompliance(t *testing.T) {
-	skipEmbeddedRouterTestingInCI(t)
-	// Compile-time check that StandardEmbeddedRouter implements EmbeddedRouter
-	var _ EmbeddedRouter = (*StandardEmbeddedRouter)(nil)
-}
+var _ EmbeddedRouter = (*StandardEmbeddedRouter)(nil)
 
 // TestEmbeddedRouter_DefaultConfigSafe tests that default config is reasonable.
 func TestEmbeddedRouter_DefaultConfigSafe(t *testing.T) {
