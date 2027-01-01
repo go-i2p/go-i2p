@@ -1,8 +1,10 @@
 package i2cp
 
 import (
+	"cmp"
 	"encoding/binary"
 	"net"
+	"slices"
 	"time"
 
 	common "github.com/go-i2p/common/data"
@@ -575,10 +577,19 @@ func filterValidTunnels(tunnels []*tunnel.TunnelState) ([]*tunnel.TunnelState, e
 	if len(validTunnels) == 0 {
 		return nil, oops.Errorf("no valid tunnels provided")
 	}
-	if len(validTunnels) > maxTunnelsPerLeaseSet {
-		validTunnels = validTunnels[:maxTunnelsPerLeaseSet]
+	return longestLived(validTunnels), nil
+}
+
+// longestLived returns the tunnels that fit in a LeaseSet, newest first if
+// there are too many.
+func longestLived(tunnels []*tunnel.TunnelState) []*tunnel.TunnelState {
+	if len(tunnels) <= maxTunnelsPerLeaseSet {
+		return tunnels
 	}
-	return validTunnels, nil
+	slices.SortFunc(tunnels, func(a, b *tunnel.TunnelState) int {
+		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	return tunnels[:maxTunnelsPerLeaseSet]
 }
 
 // encodeLeaseSetPayload serializes session ID and validated tunnels into the I2CP

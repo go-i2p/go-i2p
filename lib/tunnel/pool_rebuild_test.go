@@ -140,3 +140,22 @@ func TestPoolRebuild_BacksOff(t *testing.T) {
 		assert.Equal(t, []time.Duration{0, 4 * time.Second, 12 * time.Second, 28 * time.Second}, batches)
 	})
 }
+
+func TestPoolRebuild_ReplacesTunnelsBeforeTheyExpire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, _ := rebuildTestPool(t, func(p *Pool, n int) error {
+			time.AfterFunc(4*time.Second, func() { setTunnelState(p, TunnelID(n), TunnelReady) })
+			return nil
+		})
+		defer pool.Stop()
+		pool.mutex.Lock()
+		pool.config.MaxTunnels = pool.config.MinTunnels
+		pool.mutex.Unlock()
+
+		time.Sleep(5 * time.Second)
+		for range 1800 {
+			time.Sleep(time.Second)
+			require.GreaterOrEqual(t, len(pool.GetActiveTunnels()), 2)
+		}
+	})
+}

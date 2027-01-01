@@ -317,28 +317,11 @@ func (p *Pool) countTunnelsLocked() (active, nearExpiry int) {
 	return active, nearExpiry
 }
 
-// calculateNeededTunnels determines how many tunnels to build
+// calculateNeededTunnels determines how many tunnels to build. Tunnels that
+// expire soon don't count, so a full pool replaces them before they are gone.
 func (p *Pool) calculateNeededTunnels(activeCount, nearExpiry int) int {
-	// Account for tunnels that will soon expire
 	usableCount := activeCount - nearExpiry
-
-	// Build to reach minimum, but don't exceed maximum
-	needed := p.config.MinTunnels - usableCount
-	if needed < 0 {
-		needed = 0
-	}
-
-	// Don't build more than would exceed maximum including currently building
-	// Note: activeCount includes only ready tunnels, not building ones
-	totalAfterBuild := activeCount + needed
-	if totalAfterBuild > p.config.MaxTunnels {
-		needed = p.config.MaxTunnels - activeCount
-		if needed < 0 {
-			needed = 0
-		}
-	}
-
-	return needed
+	return max(min(p.config.MinTunnels, p.config.MaxTunnels)-usableCount, 0)
 }
 
 // buildBackoffLocked returns the delay between builds, based on consecutive

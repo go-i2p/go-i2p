@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	common "github.com/go-i2p/common/data"
+	"github.com/go-i2p/go-i2p/lib/tunnel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,4 +48,25 @@ func TestLeaseSetRenewedWhenTunnelsChange(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, requestedLeases(10*time.Second), "a lost tunnel must no longer be published")
+}
+
+// TestLeaseSetHoldsLongestLivedTunnels verifies that a pool with more tunnels
+// than fit in a LeaseSet publishes those that last longest.
+func TestLeaseSetHoldsLongestLivedTunnels(t *testing.T) {
+	now := time.Now()
+	var tunnels []*tunnel.TunnelState
+	for i := range maxTunnelsPerLeaseSet + 4 {
+		tunnels = append(tunnels, &tunnel.TunnelState{
+			ID:        tunnel.TunnelID(i),
+			Hops:      []common.Hash{{byte(i)}},
+			CreatedAt: now.Add(time.Duration(i/2) * time.Second),
+		})
+	}
+
+	leases, err := filterValidTunnels(tunnels)
+	require.NoError(t, err)
+	require.Len(t, leases, maxTunnelsPerLeaseSet)
+	for _, tun := range leases {
+		assert.GreaterOrEqual(t, int(tun.ID), 4)
+	}
 }
