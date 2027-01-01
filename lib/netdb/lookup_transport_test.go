@@ -6,6 +6,7 @@ package netdb
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,4 +276,88 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("condition not met within timeout")
+}
+
+// blockingProvider connects to the first peer only when released.
+type blockingProvider struct {
+	mockSessionProvider
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (p *blockingProvider) GetSession(ri router_info.RouterInfo) (I2NPSender, error) {
+	if p.calls.Add(1) == 1 {
+		<-p.release
+		return nil, &testError{"peer unreachable"}
+	}
+	return p.mockSessionProvider.GetSession(ri)
+}
+
+// TestDatabaseLookupClient_ConnectingQueryDoesNotTakeReply verifies that a query
+// still connecting to its peer leaves a reply to the query that was sent.
+func TestDatabaseLookupClient_ConnectingQueryDoesNotTakeReply(t *testing.T) {
+	sender := &mockI2NPSender{}
+	provider := &blockingProvider{mockSessionProvider: mockSessionProvider{sender: sender}, release: make(chan struct{})}
+	client := NewDatabaseLookupClient(provider)
+	key := keyFromByte(0x61)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	lookup := func() chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := client.SendDatabaseLookup(ctx, router_info.RouterInfo{}, i2np.NewDatabaseLookup(key, common.Hash{}, i2np.DatabaseLookupFlagTypeRI, nil))
+			done <- err
+		}()
+		return done
+	}
+	connecting := lookup()
+	waitFor(t, func() bool { return provider.calls.Load() == 1 })
+	sent := lookup()
+	waitFor(t, func() bool { return sender.count() == 1 })
+
+	if !client.DeliverLookupReply(key, i2np.I2NPMessageTypeDatabaseStore, []byte("reply")) {
+		t.Fatal("no lookup took the reply")
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatalf("lookup that was sent failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reply did not reach the lookup that was sent")
+	}
+	close(provider.release)
+	if err := <-connecting; err == nil {
+		t.Fatal("lookup to the unreachable peer succeeded")
+	}
+}
+
+// replyingSender answers a query before QueueSendI2NP returns.
+type replyingSender struct {
+	client *DatabaseLookupClient
+	key    common.Hash
+}
+
+func (s *replyingSender) QueueSendI2NP(i2np.Message) error {
+	s.client.DeliverLookupReply(s.key, i2np.I2NPMessageTypeDatabaseStore, []byte("reply"))
+	return nil
+}
+
+func (s *replyingSender) GetSession(router_info.RouterInfo) (I2NPSender, error) { return s, nil }
+
+func (s *replyingSender) ReleaseSession() {}
+
+// TestDatabaseLookupClient_ReplyWhileSending verifies that a reply is not missed
+// if it arrives while the query is still being sent.
+func TestDatabaseLookupClient_ReplyWhileSending(t *testing.T) {
+	peer := &replyingSender{key: keyFromByte(0x62)}
+	peer.client = NewDatabaseLookupClient(peer)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	lookup := i2np.NewDatabaseLookup(peer.key, common.Hash{}, i2np.DatabaseLookupFlagTypeRI, nil)
+	if _, _, err := peer.client.SendDatabaseLookup(ctx, router_info.RouterInfo{}, lookup); err != nil {
+		t.Fatalf("lookup missed its reply: %v", err)
+	}
 }

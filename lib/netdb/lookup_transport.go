@@ -139,13 +139,6 @@ func (c *DatabaseLookupClient) SendDatabaseLookup(ctx context.Context, peerRI ro
 		return nil, 0, oops.Errorf("nil lookup message")
 	}
 
-	// Register a waiter BEFORE sending so a fast reply cannot race ahead of us.
-	ch := c.registry.register(lookup.Key)
-	if ch == nil {
-		return nil, 0, oops.Errorf("too many pending lookups (cap %d)", maxPendingLookups)
-	}
-	defer c.registry.unregister(lookup.Key, ch)
-
 	// Serialize the DatabaseLookup body and wrap it in an I2NP message.
 	body, err := lookup.MarshalBinary()
 	if err != nil {
@@ -160,6 +153,16 @@ func (c *DatabaseLookupClient) SendDatabaseLookup(ctx context.Context, peerRI ro
 		return nil, 0, oops.Errorf("failed to get session to peer: %w", err)
 	}
 	defer c.provider.ReleaseSession() // release slot after send
+
+	// Register a waiter BEFORE sending so a fast reply cannot race ahead of us,
+	// but only once connected, so that a query that was not sent yet does not
+	// take the reply to another one for the same key.
+	ch := c.registry.register(lookup.Key)
+	if ch == nil {
+		return nil, 0, oops.Errorf("too many pending lookups (cap %d)", maxPendingLookups)
+	}
+	defer c.registry.unregister(lookup.Key, ch)
+
 	if err := session.QueueSendI2NP(msg); err != nil {
 		return nil, 0, oops.Errorf("failed to queue DatabaseLookup: %w", err)
 	}
