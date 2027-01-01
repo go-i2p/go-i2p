@@ -13,9 +13,10 @@ const (
 
 // awaitTunnels holds a message until the session can send it and be answered.
 // Clients send as soon as they have a session, which is before its first tunnels
-// are built. They notice a lost message only after seconds. expirationMs is when
-// the message expires, or 0.
-func (s *Session) awaitTunnels(expirationMs uint64) {
+// are built. They notice a lost message only after seconds. The wait counts from
+// queuedAt, as messages that were sent earlier may have waited too. expirationMs is
+// when the message expires, or 0.
+func (s *Session) awaitTunnels(queuedAt time.Time, expirationMs uint64) {
 	if s.canConverse() {
 		return
 	}
@@ -23,7 +24,7 @@ func (s *Session) awaitTunnels(expirationMs uint64) {
 	if s.held.Add(1) > maxHeldMessages {
 		return
 	}
-	wait := tunnelWait
+	wait := time.Until(queuedAt.Add(tunnelWait))
 	if expirationMs != 0 {
 		wait = min(wait, time.Until(time.UnixMilli(int64(expirationMs))))
 	}

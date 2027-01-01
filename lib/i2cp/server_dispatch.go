@@ -1584,9 +1584,11 @@ func (s *Server) handleSendMessage(msg *Message, sessionPtr **Session) (*Message
 	}
 
 	acceptMsg := s.acceptAndRouteMessage(
-		session, destHash, len(sendMsg.Payload), sendMsg.Nonce,
+		session, destHash, sendMsg.Payload, sendMsg.Nonce,
 		logger.Fields{"at": "i2cp.Server.handleSendMessage"},
-		func(messageID uint32) { s.routeMessageWithStatus(session, messageID, sendMsg) },
+		func(messageID uint32, queuedAt time.Time) {
+			s.routeMessageWithStatus(session, messageID, sendMsg, queuedAt)
+		},
 	)
 	return acceptMsg, nil
 }
@@ -1668,9 +1670,10 @@ func (s *Server) validateOutboundPool(session *Session) error {
 }
 
 // acceptAndRouteMessage handles the common accept-and-route flow for send
-// message handlers: generate message ID → log → build acceptance response →
-// launch async routing goroutine. Returns the acceptance response message, or
-// nil when the client asked for no status at all.
+// message handlers: generate message ID → log → queue for async routing → build
+// acceptance response. Returns the acceptance response message, or nil when the
+// client asked for no status at all. A message that finds the queue of its
+// destination full is dropped, and the response says so.
 //
 // i2cp.rst:1417-1419: "As soon as the SendMessageMessage_ arrives fully intact,
 // the router should return a MessageStatusMessage_ stating that it has been
@@ -1687,8 +1690,8 @@ func (s *Server) validateOutboundPool(session *Session) error {
 // i2cp.rst:1431-1437: in a messageReliability=none session a nonzero nonce opts
 // back in to the later success/failure status, but not the "accepted" one.
 func (s *Server) acceptAndRouteMessage(
-	session *Session, destination [32]byte, payloadSize int, nonce uint32,
-	extraFields logger.Fields, routeAsync func(messageID uint32),
+	session *Session, destination [32]byte, payload []byte, nonce uint32,
+	extraFields logger.Fields, routeAsync func(messageID uint32, queuedAt time.Time),
 ) *Message {
 	messageID := s.nextMessageID.Add(1)
 
@@ -1696,33 +1699,54 @@ func (s *Server) acceptAndRouteMessage(
 		"sessionID":   session.ID(),
 		"messageID":   messageID,
 		"destination": logutil.HashPrefixPlain(destination),
-		"payloadSize": payloadSize,
+		"payloadSize": len(payload),
 		"nonce":       nonce,
 	}
 	for k, v := range extraFields {
 		fields[k] = v
 	}
-	log.WithFields(fields).Debug("message_accepted")
 
-	var acceptMsg *Message
-	if sendStatusRequested(nonce, session.MessageReliability(), true) {
-		acceptMsg = buildMessageStatusResponse(
-			session.ID(), messageID, MessageStatusAccepted, uint32(payloadSize), nonce,
-		)
+	queuedAt := time.Now()
+	status := MessageStatusAccepted
+	if s.queueForRouting(session, destination, payload, func() { routeAsync(messageID, queuedAt) }) {
+		log.WithFields(fields).Debug("message_accepted")
+	} else {
+		status = MessageStatusOverflow
+		log.WithFields(fields).Warn("send_queue_full_message_dropped")
 	}
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		// I2P-E-1: routeAsync parses/decrypts client-supplied destination data
+	if !sendStatusRequested(nonce, session.MessageReliability(), status == MessageStatusAccepted) {
+		return nil
+	}
+	return buildMessageStatusResponse(session.ID(), messageID, status, uint32(len(payload)), nonce)
+}
+
+// queueForRouting calls route on another goroutine. A packet of a stream waits until
+// the earlier ones of the session to the destination are routed. It returns false if
+// too many of them wait.
+func (s *Server) queueForRouting(session *Session, destination common.Hash, payload []byte, route func()) bool {
+	send := func() {
+		// I2P-E-1: route parses/decrypts client-supplied destination data
 		// (routeMessageWithStatus) on its own goroutine with no upstream recover
 		// seam; a panic there would crash the whole router process. Recover and
 		// log so one malformed message cannot take down the server.
 		defer s.recoverFromRoutingPanic(session)
-		routeAsync(messageID)
+		route()
+	}
+	run := send
+	if needsOrder(payload) {
+		start, ok := session.sendQueues.add(destination, queuedMessage{size: len(payload), send: send})
+		if !start {
+			return ok
+		}
+		run = func() { session.sendQueues.run(destination) }
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		run()
 	}()
-
-	return acceptMsg
+	return true
 }
 
 // sendStatusRequested decides whether a MessageStatusMessage_ is sent to the
@@ -1777,14 +1801,16 @@ func (s *Server) handleSendMessageExpires(msg *Message, sessionPtr **Session) (*
 	}
 
 	acceptMsg := s.acceptAndRouteMessage(
-		session, destHash, len(sendMsgExpires.Payload), sendMsgExpires.Nonce,
+		session, destHash, sendMsgExpires.Payload, sendMsgExpires.Nonce,
 		logger.Fields{
 			"at":         "i2cp.Server.handleSendMessageExpires",
 			"nonce":      sendMsgExpires.Nonce,
 			"flags":      sendMsgExpires.Flags,
 			"expiration": sendMsgExpires.Expiration,
 		},
-		func(messageID uint32) { s.routeMessageExpiresWithStatus(session, messageID, sendMsgExpires) },
+		func(messageID uint32, queuedAt time.Time) {
+			s.routeMessageExpiresWithStatus(session, messageID, sendMsgExpires, queuedAt)
+		},
 	)
 	return acceptMsg, nil
 }
@@ -1876,7 +1902,7 @@ func validateSendPayloadSizeWithContext(
 
 // routeMessageExpiresWithStatus routes a SendMessageExpires message asynchronously with
 // delivery status tracking and expiration checking.
-func (s *Server) routeMessageExpiresWithStatus(session *Session, messageID uint32, sendMsg *SendMessageExpiresPayload) {
+func (s *Server) routeMessageExpiresWithStatus(session *Session, messageID uint32, sendMsg *SendMessageExpiresPayload, queuedAt time.Time) {
 	// Extract destination hash for routing
 	destHash, err := sendMsg.Destination.Hash()
 	if err != nil {
@@ -1910,7 +1936,7 @@ func (s *Server) routeMessageExpiresWithStatus(session *Session, messageID uint3
 		return
 	}
 
-	s.dispatchToMessageRouter("routeMessageExpiresWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, sendMsg.Expiration, sendMsg.Nonce, sendMsg.Flags, statusCallback)
+	s.dispatchToMessageRouter("routeMessageExpiresWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, sendMsg.Expiration, sendMsg.Nonce, sendMsg.Flags, queuedAt, statusCallback)
 }
 
 // routeMessageWithStatus routes a message asynchronously with delivery status tracking.
@@ -1928,7 +1954,7 @@ func (s *Server) recoverFromRoutingPanic(session *Session) {
 	}
 }
 
-func (s *Server) routeMessageWithStatus(session *Session, messageID uint32, sendMsg *SendMessagePayload) {
+func (s *Server) routeMessageWithStatus(session *Session, messageID uint32, sendMsg *SendMessagePayload, queuedAt time.Time) {
 	// Extract destination hash for routing
 	destHash, err := sendMsg.Destination.Hash()
 	if err != nil {
@@ -1972,7 +1998,7 @@ func (s *Server) routeMessageWithStatus(session *Session, messageID uint32, send
 		return
 	}
 
-	s.dispatchToMessageRouter("routeMessageWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, 0, sendMsg.Nonce, 0, statusCallback)
+	s.dispatchToMessageRouter("routeMessageWithStatus", session, messageID, destHash, destPubKey, sendMsg.Payload, 0, sendMsg.Nonce, 0, queuedAt, statusCallback)
 }
 
 // buildStatusCallback creates a status callback that sends the asynchronous
@@ -2008,7 +2034,7 @@ func logDestinationResolutionFailure(caller string, sessionID uint16, messageID 
 // dispatchToMessageRouter routes a message through the message router if available.
 // Logs routing failures but does not return errors since the status callback
 // is already invoked by RouteOutboundMessage.
-func (s *Server) dispatchToMessageRouter(caller string, session *Session, messageID uint32, destination common.Hash, destPubKey [32]byte, payload []byte, expiration uint64, nonce uint32, flags uint16, statusCallback func(uint32, uint8, uint32, uint32)) {
+func (s *Server) dispatchToMessageRouter(caller string, session *Session, messageID uint32, destination common.Hash, destPubKey [32]byte, payload []byte, expiration uint64, nonce uint32, flags uint16, queuedAt time.Time, statusCallback func(uint32, uint8, uint32, uint32)) {
 	if s.messageRouter == nil {
 		log.WithFields(logger.Fields{
 			"at":          "i2cp.Server." + caller,
@@ -2019,7 +2045,10 @@ func (s *Server) dispatchToMessageRouter(caller string, session *Session, messag
 		return
 	}
 
-	session.awaitTunnels(expiration)
+	if expiration == 0 {
+		expiration = uint64(queuedAt.Add(maxQueueTime).UnixMilli())
+	}
+	session.awaitTunnels(queuedAt, expiration)
 	err := s.messageRouter.RouteOutboundMessage(RouteRequest{
 		Session:           session,
 		MessageID:         messageID,
