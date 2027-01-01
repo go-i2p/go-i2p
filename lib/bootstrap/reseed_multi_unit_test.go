@@ -416,7 +416,7 @@ func TestFetchFromSingleServerHonorsContextTimeout(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	result := rb.fetchFromSingleServer(ctx, server)
+	result := rb.fetchFromSingleServer(ctx, server, nil)
 	elapsed := time.Since(start)
 
 	if result.Error == nil {

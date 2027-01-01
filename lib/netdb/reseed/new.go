@@ -14,21 +14,19 @@ const (
 // NewReseed creates a new Reseed instance with default dial timeout, keep-alive settings,
 // and a persistent HTTP client with connection pooling enabled.
 func NewReseed() *Reseed {
-	dialer := net.Dialer{
+	r := &Reseed{Dialer: net.Dialer{
 		Timeout:   DefaultDialTimeout,
 		KeepAlive: DefaultKeepAlive,
-	}
+	}}
 
 	// Create httpClient with connection pooling
 	// If client creation fails (e.g., system cert pool unavailable), the Reseed
 	// will still be created but will fail on actual reseed attempts.
-	httpClient, err := createReseedHTTPClient(dialer.DialContext)
+	httpClient, err := createReseedHTTPClient(r.dialContext)
 	if err != nil {
 		log.WithError(err).Warn("Failed to create HTTP client during NewReseed; reseed operations will fail")
 	}
 
-	return &Reseed{
-		Dialer:     dialer,
-		httpClient: httpClient,
-	}
+	r.httpClient = httpClient
+	return r
 }

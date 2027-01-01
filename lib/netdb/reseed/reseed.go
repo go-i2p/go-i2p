@@ -36,6 +36,34 @@ type Reseed struct {
 	// Reusing the same client across multiple reseed operations allows TCP connection
 	// reuse and reduces TLS handshake overhead.
 	httpClient *http.Client
+	// OnProgress, if set, is called when a server accepts the connection and each
+	// time data arrives from it.
+	OnProgress func()
+}
+
+// progressConn calls onProgress after each read that returned data. It sits below
+// TLS because on a slow link one TLS record can take seconds to arrive.
+type progressConn struct {
+	net.Conn
+	onProgress func()
+}
+
+func (c progressConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.onProgress()
+	}
+	return n, err
+}
+
+// dialContext connects to a reseed server and reports the progress to OnProgress.
+func (r *Reseed) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := r.Dialer.DialContext(ctx, network, addr)
+	if err != nil || r.OnProgress == nil {
+		return conn, err
+	}
+	r.OnProgress()
+	return progressConn{conn, r.OnProgress}, nil
 }
 
 // SingleReseed fetches and parses an SU3 reseed bundle from the given URI, returning the extracted RouterInfos.
