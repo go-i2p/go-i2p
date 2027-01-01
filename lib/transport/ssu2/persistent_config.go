@@ -104,6 +104,8 @@ func initKeyManagement(t *SSU2Transport, ssu2Config *ssu2noise.SSU2Config) error
 // GetIntroKey returns the current introduction key, or nil if key management is
 // not initialised.
 func (t *SSU2Transport) GetIntroKey() []byte {
+	t.natManagerMu.RLock()
+	defer t.natManagerMu.RUnlock()
 	if t.keyRotationManager == nil {
 		return nil
 	}

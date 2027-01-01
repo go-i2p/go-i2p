@@ -152,3 +152,21 @@ func TestGetIntroKey_NilManager(t *testing.T) {
 	trans := &SSU2Transport{}
 	assert.Nil(t, trans.GetIntroKey())
 }
+
+// TestGetIntroKey_WhileStopping checks that a dial can read the intro key while
+// the transport closes.
+func TestGetIntroKey_WhileStopping(t *testing.T) {
+	tr, _ := newBoundSSU2Transport(t)
+	require.Len(t, tr.GetIntroKey(), introKeySize)
+
+	started, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for tr.GetIntroKey() != nil {
+		}
+	}()
+	<-started
+	require.NoError(t, tr.Close())
+	<-done
+}
